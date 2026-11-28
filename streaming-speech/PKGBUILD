@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 pkgname=enzimos-streaming-speech
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Offline streaming English recognition for enzimOS Voice Typing'
 arch=('x86_64')
 url='https://github.com/enz1m/enzimos-inference-service'
 license=('MIT' 'Apache-2.0' 'LicenseRef-Kroko-Community-CC-BY-SA')
-depends=('glibc' 'gcc-libs' 'pipewire-audio' 'systemd-libs')
+depends=('glibc' 'gcc-libs' 'pipewire-audio' 'systemd-libs' 'libgcc_s.so' 'libstdc++.so' 'libsystemd.so')
 makedepends=('python')
 options=('!debug' '!strip' '!lto')
 _sherpa=v2.0.3
@@ -45,6 +45,9 @@ build() {
 }
 
 package() {
+    local glibc
+    glibc=$(pacman -Q glibc)
+    depends+=("glibc=${glibc#* }")
     local dest="$pkgdir/usr/lib/enzimos-inference/streaming-speech"
     local notices="$pkgdir/usr/share/licenses/$pkgname"
     local units="$pkgdir/usr/lib/systemd/user"
