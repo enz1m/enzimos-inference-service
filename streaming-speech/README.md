@@ -15,7 +15,10 @@ cc -std=c11 -O2 -Wall -Wextra -pthread -I include worker.c -L lib \
 
 On Arch, build the package with `makepkg` from this directory. It includes
 the pinned English model and starts the user service with the Shell session.
-For a manual installation, install the executable, the shared C API and its runtime libraries, and
+The recipe builds the Sherpa C API from the pinned release source against
+Arch's `onnxruntime-cpu` and records the ONNX Runtime package version.
+For a manual installation, install the executable, the shared C API, the
+matching ONNX Runtime package, and
 `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, `tokens.txt`, and
 `silero_vad.onnx` in `/usr/lib/enzimos-inference/streaming-speech`. The unit
 uses that directory as its working directory. Kroko Community assets are
