@@ -13,19 +13,16 @@ cc -std=c11 -O2 -Wall -Wextra -pthread -I include worker.c -L lib \
   -Wl,-rpath,'$ORIGIN' -lsherpa-onnx-c-api -lsystemd -o enzimos-streaming-speech
 ```
 
-On Arch, build the package with `makepkg` from this directory. It includes
-the pinned English model and starts the user service with the Shell session.
-The recipe builds the Sherpa C API from the pinned release source against
-Arch's `onnxruntime-cpu` and records the ONNX Runtime package version.
-For a manual installation, install the executable, the shared C API, the
-matching ONNX Runtime package, and
-`encoder.onnx`, `decoder.onnx`, `joiner.onnx`, `tokens.txt`, and
-`silero_vad.onnx` in `/usr/lib/enzimos-inference/streaming-speech`. The unit
-uses that directory as its working directory. Kroko Community assets are
-distributed separately under CC BY-SA by Banafo. Silero VAD is MIT and
-sherpa-onnx is Apache-2.0. Install the unit in the user unit directory and
-enable it with `systemctl --user enable --now enzimos-streaming-speech.service`
-in the desktop account.
+On Arch, build the package with `makepkg` from this directory. Its user
+unit starts the worker only when both speech assets are present. The verified
+model catalog downloads Kroko English and Silero VAD into
+`${XDG_DATA_HOME:-$HOME/.local/share}/enzimos/streaming-speech`. On upgrading
+a package that carried the weights, the package saves those files under
+`/var/lib/enzimos-streaming-speech` for all accounts to keep using.
+
+Banafo identifies the pinned Kroko Community model as CC BY-SA and does not
+name a version. The catalog redirects to Banafo's official unchanged
+artifact. Silero VAD is MIT and sherpa-onnx is Apache-2.0.
 
 The private user socket accepts a two-byte header. Send ASCII `m` for manual
 or `a` for automatic, followed by one unsigned byte with the maximum speech

@@ -139,11 +139,12 @@ dependencies = [
 
 [[package]]
 name = "enzimos-inference-service"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "enzimos-platform",
  "libc",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

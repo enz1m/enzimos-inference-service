@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub mod catalog;
 pub mod folder;
+pub mod streaming;
 
 /// Where the installed packages put the runtimes.
 pub const RUNTIMES: &str = "/usr/lib/enzimos-inference";
@@ -341,6 +342,8 @@ pub fn add(
                     .map_err(|error| format!("copying the model: {error}"))?;
                 set_mode(&partial, 0o444)?;
                 std::fs::rename(&partial, &kept).map_err(|error| error.to_string())?;
+            } else if policy::file_sha256(&kept).map_err(|error| error.to_string())? != sha {
+                return Err("the stored model's digest does not match its file name".into());
             }
             kept
         }
@@ -479,16 +482,15 @@ fn add_folder(
 /// Downloads and verifies a catalog model before registering it.
 ///
 /// # Errors
-/// The offer or its runtime is unavailable, or the download fails validation.
+/// The runtime is unavailable or the download fails validation.
 pub fn fetch(
     config: &mut Value,
     store: &Path,
     work: &Path,
-    id: &str,
+    offer: &catalog::Offer,
     default: bool,
     download: impl FnOnce(&str, &Path) -> Result<(), String>,
 ) -> Result<String, String> {
-    let offer = catalog::offer(id).ok_or_else(|| format!("no catalog model named {id}"))?;
     if !offer.available(config) {
         return Err("the runtime for this model is not installed".into());
     }
@@ -498,52 +500,69 @@ pub fn fetch(
             let _ = std::fs::remove_dir_all(self.0);
         }
     }
-    std::fs::create_dir_all(work).map_err(|error| error.to_string())?;
+    std::fs::create_dir(work).map_err(|error| error.to_string())?;
     let _scratch = Scratch(work);
     set_mode(work, 0o700)?;
-    let downloaded = work.join("download");
-    download(offer.url, &downloaded)?;
-    let source = match offer.format {
-        catalog::Format::Text => {
-            return add(
-                config,
-                Keep::Copy(store),
-                &downloaded,
-                Some(offer.id),
-                Some(offer.sha256),
-                default,
-            );
-        }
-        catalog::Format::Speech {
+    let downloaded = work.join(offer.filename());
+    download(&offer.url, &downloaded)?;
+    verify_weight(offer, &downloaded)?;
+    let (source, architecture) = match &offer.runtime {
+        catalog::Runtime::LlamaCpu { architecture } => (downloaded, architecture.as_str()),
+        catalog::Runtime::Whisper => (downloaded, "whisper"),
+        catalog::Runtime::SherpaOnnx {
             folder: name,
             architecture,
         } => {
-            let sha = policy::file_sha256(&downloaded)
-                .map_err(|error| format!("reading the download: {error}"))?;
-            if sha != offer.sha256 {
-                return Err(format!(
-                    "the download's SHA-256 does not match the catalog entry for {}; no model was added",
-                    offer.title
-                ));
-            }
             let unpacked = work.join("unpacked");
             std::fs::create_dir(&unpacked).map_err(|error| error.to_string())?;
             folder::unpack(&downloaded, &unpacked)?;
-            let source = unpacked.join(name);
-            if identify(&source)?.architecture.as_deref() != Some(architecture) {
-                return Err("the download is not the speech model the catalog names".into());
-            }
-            source
+            (unpacked.join(name), architecture.as_str())
+        }
+        catalog::Runtime::Kroko | catalog::Runtime::SileroVad => {
+            return Err("streaming assets are installed separately".into());
         }
     };
-    add(
+    let identity = identify(&source)?;
+    let kind = if offer.kind == catalog::Kind::Speech {
+        "speech"
+    } else {
+        "llm"
+    };
+    if identity.kind != kind || identity.architecture.as_deref() != Some(architecture) {
+        return Err("the download's format does not match the catalog".into());
+    }
+    let alias = add(
         config,
         Keep::Copy(store),
         &source,
-        Some(offer.id),
+        Some(&offer.id),
         None,
         default,
-    )
+    )?;
+    config["models"][&alias]["title"] = json!(offer.title);
+    config["models"][&alias]["catalog_download"] = json!(true);
+    Ok(alias)
+}
+
+/// Checks the exact downloaded bytes against a verified catalog offer.
+///
+/// # Errors
+/// The file cannot be read or its size or digest differs.
+pub fn verify_weight(offer: &catalog::Offer, downloaded: &Path) -> Result<(), String> {
+    let size = downloaded
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .len();
+    if size != offer.bytes {
+        return Err("the download size does not match the catalog".into());
+    }
+    let sha = policy::file_sha256(downloaded)
+        .map_err(|error| format!("reading the download: {error}"))?;
+    if !offer.sha256.eq_ignore_ascii_case(&sha) {
+        return Err("the download's SHA-256 does not match the catalog".into());
+    }
+
+    Ok(())
 }
 
 /// Makes model `id` the default of its kind: the text model the service
@@ -1221,62 +1240,33 @@ mod tests {
         );
     }
 
-    /// `fetch` downloads only catalog models, needs the runtime before it
-    /// downloads, and refuses a download whose digest is not the catalog's:
-    /// nothing is added or kept, and its scratch folder is gone.
     #[test]
     fn a_fetched_model_with_another_digest_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
-        let work = store.join(".fetch-moonshine-base");
+        let work = store.join(".catalog-download");
+        std::fs::create_dir(&store).unwrap();
         let mut config = runtimes(dir.path());
-        let gguf = dir.path().join("model.gguf");
-        gguf_file(&gguf, "MiniCPM5", "minicpm");
-        add(&mut config, Keep::Copy(&store), &gguf, None, None, false).unwrap();
+        let whisper = dir.path().join("whisper-cli");
+        std::fs::write(&whisper, b"#!").unwrap();
+        config["speech"]["cli"] = json!(whisper);
+        let offer = serde_json::from_value(json!({
+            "id": "whisper-base", "title": "Whisper Base", "description": "Speech recognition",
+            "kind": "speech", "license": "MIT", "default": true, "bytes": 8,
+            "url": "https://ai.enzim.dev/v1/models/whisper-base/base.bin",
+            "sha256": "0".repeat(64), "runtime": {"engine": "whisper"}
+        }))
+        .unwrap();
         let before = config.clone();
-        let mut asked = Vec::new();
-        let error = fetch(
-            &mut config,
-            &store,
-            &work,
-            "moonshine-base",
-            true,
-            |url, file| {
-                asked.push(url.to_owned());
-                std::fs::write(file, b"not the tarball").map_err(|e| e.to_string())
-            },
-        )
+        let error = fetch(&mut config, &store, &work, &offer, true, |_, file| {
+            std::fs::write(file, b"lmggfake").map_err(|e| e.to_string())
+        })
         .unwrap_err();
-        assert!(error.contains("does not match the catalog"), "{error}");
-        assert_eq!(asked, [catalog::offer("moonshine-base").unwrap().url]);
-        assert_eq!(config, before);
-        assert!(!work.exists(), "the download is deleted");
-        assert_eq!(
-            std::fs::read_dir(&store).unwrap().count(),
-            1,
-            "only the text model is kept"
-        );
-
-        let never = |_: &str, _: &Path| -> Result<(), String> { panic!("nothing is downloaded") };
-        assert!(fetch(&mut config, &store, &work, "whisper-huge", false, never).is_err());
-        let mut bare = config.clone();
-        bare.as_object_mut().unwrap().remove("speech");
         assert!(
-            fetch(
-                &mut bare,
-                &store,
-                &work,
-                "parakeet-tdt-0.6b-v3",
-                false,
-                never
-            )
-            .is_err()
+            error.contains("SHA-256 does not match the catalog"),
+            "{error}"
         );
-        for offer in &catalog::CATALOG {
-            assert!(
-                policy::hex64(offer.sha256) && offer.url.starts_with("https://"),
-                "{offer:?}"
-            );
-        }
+        assert_eq!(config, before);
+        assert!(!work.exists());
     }
 }

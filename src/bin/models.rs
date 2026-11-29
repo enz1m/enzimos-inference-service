@@ -8,17 +8,17 @@
 //! folder), checked, kept read-only under `~/.local/share/enzimos/models` and
 //! registered by its digest. `--system` registers a model the system installed
 //! (root-owned, such as /usr/share/enzimos/models) where it is, without a copy.
-//! Downloads from the built-in catalog are verified before registration. `--default` and `default` choose the text
+//! Downloads from the signed catalog are verified before registration. `--default` and `default` choose the text
 //! model the service answers with, or the speech model dictation uses. The
 //! running service is restarted to pick the change up.
-use enzimos_inference_service::models;
+use enzimos_inference_service::models::{self, catalog, streaming};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID";
+const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID";
 
 fn home(var: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(var)
@@ -28,18 +28,8 @@ fn home(var: &str, fallback: &str) -> Option<PathBuf> {
 }
 
 fn download(url: &str, file: &std::path::Path, bytes: u64) -> Result<(), String> {
-    let mut curl = std::process::Command::new("curl")
+    let mut curl = catalog::curl()
         .args([
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "15",
             "--speed-limit",
             "1024",
             "--speed-time",
@@ -52,7 +42,6 @@ fn download(url: &str, file: &std::path::Path, bytes: u64) -> Result<(), String>
         ])
         .arg(file)
         .arg(url)
-        .stdin(std::process::Stdio::null())
         .spawn()
         .map_err(|error| format!("curl: {error}"))?;
     let mut previous = None;
@@ -90,6 +79,48 @@ fn registry_lock(config_dir: &std::path::Path) -> Result<std::fs::File, String> 
     Ok(lock)
 }
 
+fn unmetered() -> bool {
+    let output = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/busctl")
+            .args([
+                "--system",
+                "--timeout=5s",
+                "get-property",
+                "org.freedesktop.NetworkManager",
+                "/org/freedesktop/NetworkManager",
+                "org.freedesktop.NetworkManager",
+            ])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    output(&["State"])
+        .is_some_and(|state| matches!(state.as_slice(), b"u 50\n" | b"u 60\n" | b"u 70\n"))
+        && output(&["Metered"])
+            .is_some_and(|metered| matches!(metered.as_slice(), b"u 2\n" | b"u 4\n"))
+}
+
+fn report(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("enzimos-inference-models: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn flags(default: bool, removable: bool) -> &'static str {
+    match (default, removable) {
+        (true, true) => "default,removable",
+        (true, false) => "default",
+        (false, true) => "removable",
+        (false, false) => "-",
+    }
+}
+
 fn main() -> ExitCode {
     let mut raw = std::env::args_os().skip(1);
     let first = raw
@@ -114,6 +145,34 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let config_dir = config_home.join("enzimos");
+    let Some(state_home) = home("XDG_STATE_HOME", ".local/state") else {
+        return report(Err("no state directory".into()));
+    };
+    let cache = state_home.join("enzimos-inference/model-catalog.json");
+    let catalog = catalog::Source::default();
+    #[cfg(feature = "catalog-fixture")]
+    let (origin, keyring, signer) = (
+        std::env::var("ENZIMOS_FIXTURE_CATALOG_ORIGIN").ok(),
+        std::env::var_os("ENZIMOS_FIXTURE_CATALOG_KEYRING").map(PathBuf::from),
+        std::env::var("ENZIMOS_FIXTURE_CATALOG_SIGNER").ok(),
+    );
+    #[cfg(feature = "catalog-fixture")]
+    let (catalog, fixture) = match (origin.as_deref(), keyring.as_deref(), signer.as_deref()) {
+        (Some(origin), Some(keyring), Some(signer)) => {
+            (catalog::Source::fixture(origin, keyring, signer), true)
+        }
+        _ => (catalog, false),
+    };
+    #[cfg(not(feature = "catalog-fixture"))]
+    let fixture = false;
+
+    if args == ["refresh-catalog"] {
+        return if fixture || unmetered() {
+            report(catalog.refresh(&cache))
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
     if args == ["setup"] {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -129,7 +188,7 @@ fn main() -> ExitCode {
     }
     let _lock = if matches!(
         args.first().map(String::as_str),
-        Some("add" | "fetch" | "default" | "remove")
+        Some("add" | "fetch" | "default" | "remove" | "discard-partial")
     ) {
         match registry_lock(&config_dir) {
             Ok(lock) => Some(lock),
@@ -143,6 +202,55 @@ fn main() -> ExitCode {
     };
     let path = config_dir.join("inference.json");
     let store = data_home.join("enzimos/models");
+    let streaming_store = data_home.join("enzimos/streaming-speech");
+    if args == ["discard-partial"] {
+        return report(discard_partial(&store));
+    }
+    if let Some(id) = args.get(1)
+        && streaming::ASSETS.iter().any(|(asset, _, _)| *asset == id)
+    {
+        let (installed, removable) = streaming::status(&streaming_store, id);
+        let result = match args.first().map(String::as_str) {
+            Some("fetch") if args.len() == 2 => {
+                if installed {
+                    return ExitCode::SUCCESS;
+                }
+                (|| {
+                    let offers = catalog.offers(&cache)?;
+                    let offer = offers
+                        .iter()
+                        .find(|offer| &offer.id == id && offer.kind == catalog::Kind::Streaming)
+                        .filter(|offer| offer.available(&serde_json::Value::Null))
+                        .ok_or("streaming speech asset or runtime unavailable")?;
+                    std::fs::create_dir_all(&store).map_err(|error| error.to_string())?;
+                    discard_partial(&store)?;
+                    streaming::fetch(
+                        &streaming_store,
+                        &store.join(".catalog-download"),
+                        offer,
+                        |url, path| download(url, path, offer.bytes),
+                    )
+                })()
+            }
+            Some("remove") if args.len() == 2 && removable => {
+                std::fs::remove_dir_all(streaming_store.join(id)).map_err(|error| error.to_string())
+            }
+            _ => Err("invalid streaming speech asset operation".into()),
+        };
+        if result.is_ok() {
+            let _ = std::process::Command::new("/usr/bin/systemctl")
+                .args([
+                    "--user",
+                    "--no-block",
+                    "restart",
+                    "enzimos-streaming-speech.service",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        return report(result);
+    }
     let mut config = match std::fs::read(&path) {
         Ok(raw) => match serde_json::from_slice(&raw) {
             Ok(config) => config,
@@ -163,6 +271,7 @@ fn main() -> ExitCode {
         }
     };
     models::adopt_runtimes(&mut config, std::path::Path::new(models::RUNTIMES));
+    let mut removed = None;
     let result = match args.first().map(String::as_str) {
         Some("list") if args.len() == 1 => {
             let mut out = std::io::stdout();
@@ -236,11 +345,12 @@ fn main() -> ExitCode {
         }
         Some("catalog") if args.len() == 1 => {
             let mut out = std::io::stdout();
-            for offer in models::catalog::CATALOG
-                .iter()
-                .filter(|offer| offer.base_runtime_available(&config))
-            {
-                let state = if config["models"].get(offer.id).is_some() {
+            let offers = catalog.offers(&cache).unwrap_or_default();
+            for offer in &offers {
+                let (bundled_or_downloaded, streaming_removable) =
+                    streaming::status(&streaming_store, &offer.id);
+                let added = bundled_or_downloaded || config["models"].get(&offer.id).is_some();
+                let state = if added {
                     "added"
                 } else if offer.available(&config) {
                     "available"
@@ -249,17 +359,58 @@ fn main() -> ExitCode {
                 };
                 let _ = writeln!(
                     out,
-                    "{}\t{}\t{} MB\t{}\t{state}{}",
+                    "{}\t{}\t{} MB\t{}\t{state}\t{}\t{}",
                     offer.id,
                     offer.title,
-                    offer.bytes / 1_000_000,
+                    offer.bytes.div_ceil(1_000_000),
                     offer.description,
-                    if matches!(offer.format, models::catalog::Format::Text) {
-                        "\ttext"
-                    } else {
-                        ""
-                    }
+                    match offer.kind {
+                        catalog::Kind::Speech => "speech",
+                        catalog::Kind::Streaming => "streaming",
+                        _ => "text",
+                    },
+                    flags(
+                        offer.default,
+                        streaming_removable
+                            || config["models"][&offer.id]["catalog_download"] == true
+                    ),
                 );
+            }
+            for (id, item) in config["models"].as_object().into_iter().flatten() {
+                if offers.iter().any(|offer| &offer.id == id) {
+                    continue;
+                }
+                let title = item["title"].as_str().unwrap_or(id);
+                let size = item["path"]
+                    .as_str()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .filter(|metadata| metadata.is_file())
+                    .map_or_else(
+                        || "—".to_owned(),
+                        |metadata| format!("{} MB", metadata.len().div_ceil(1_000_000)),
+                    );
+                let kind = if item["kind"] == "speech" {
+                    "speech"
+                } else {
+                    "text"
+                };
+                let default =
+                    config["default_model"] == *id || config["default_speech_model"] == *id;
+                let _ = writeln!(
+                    out,
+                    "{id}\t{title}\t{size}\t—\tadded\t{kind}\t{}",
+                    flags(default, item["catalog_download"] == true)
+                );
+            }
+            for (id, title, _) in streaming::ASSETS {
+                let (installed, removable) = streaming::status(&streaming_store, id);
+                if installed && !offers.iter().any(|offer| offer.id == id) {
+                    let _ = writeln!(
+                        out,
+                        "{id}\t{title}\t—\t—\tadded\tstreaming\t{}",
+                        flags(false, removable)
+                    );
+                }
             }
             return ExitCode::SUCCESS;
         }
@@ -272,12 +423,28 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            fetch(&mut config, &store, &args[1], default)
+            fetch(&mut config, &store, &catalog, &cache, &args[1], default)
         }
         Some("default") if args.len() == 2 => {
             models::set_default(&mut config, &args[1]).map(|()| format!("default {}", args[1]))
         }
         Some("remove") if args.len() == 2 => {
+            let item = &config["models"][&args[1]];
+            removed = item["path"].as_str().map(PathBuf::from).filter(|path| {
+                let Some(digest) = item["sha256"]
+                    .as_str()
+                    .filter(|digest| enzimos_inference_service::policy::hex64(digest))
+                else {
+                    return false;
+                };
+                item["catalog_download"] == true
+                    && path.parent() == Some(store.as_path())
+                    && (path.file_name().and_then(|name| name.to_str()) == Some(digest)
+                        || (path.file_stem().and_then(|name| name.to_str()) == Some(digest)
+                            && path.extension().is_some_and(|extension| {
+                                extension == "gguf" || extension == "bin"
+                            })))
+            });
             models::remove(&mut config, &args[1]).map(|()| format!("removed {}", args[1]))
         }
         _ => {
@@ -287,6 +454,28 @@ fn main() -> ExitCode {
     };
     match result.and_then(|message| models::save(&config, &path).map(|()| message)) {
         Ok(message) => {
+            if let Some(path) = removed
+                && config["models"].as_object().is_none_or(|items| {
+                    items
+                        .values()
+                        .all(|item| item["path"].as_str().map(std::path::Path::new) != Some(&path))
+                })
+            {
+                let result = std::fs::symlink_metadata(&path).and_then(|metadata| {
+                    if metadata.is_dir() {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    }
+                });
+                if let Err(error) = result
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("enzimos-inference-models: could not reclaim model storage: {error}");
+                }
+            }
             let _ = writeln!(std::io::stdout(), "{message}");
             // The service reads its registry at start; it may not have been
             // able to start before it had a model.
@@ -307,25 +496,36 @@ fn main() -> ExitCode {
 fn fetch(
     config: &mut serde_json::Value,
     store: &std::path::Path,
+    catalog: &catalog::Source<'_>,
+    cache: &std::path::Path,
     id: &str,
     default: bool,
 ) -> Result<String, String> {
-    let offer = models::catalog::offer(id)
-        .filter(|offer| offer.available(config))
-        .ok_or_else(|| "the selected model or its runtime is unavailable".to_owned())?;
     if config["models"].get(id).is_some() {
         if default {
             models::set_default(config, id)?;
         }
         return Ok(format!("added {id}"));
     }
+    let offers = catalog.offers(cache)?;
+    let offer = offers
+        .iter()
+        .find(|offer| offer.id == id)
+        .filter(|offer| offer.available(config))
+        .ok_or_else(|| "the selected model or its runtime is unavailable".to_owned())?;
     std::fs::create_dir_all(store).map_err(|error| error.to_string())?;
-    let scratch = tempfile::Builder::new()
-        .prefix(".fetch-")
-        .tempdir_in(store)
-        .map_err(|error| error.to_string())?;
-    models::fetch(config, store, scratch.path(), id, default, |url, path| {
+    let scratch = store.join(".catalog-download");
+    discard_partial(store)?;
+    models::fetch(config, store, &scratch, offer, default, |url, path| {
         download(url, path, offer.bytes)
     })
     .map(|alias| format!("added {alias}"))
+}
+
+fn discard_partial(store: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(store.join(".catalog-download")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }

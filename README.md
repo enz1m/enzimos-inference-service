@@ -66,11 +66,13 @@ lines in role order. `--system` uses a root-owned folder in place when it, its
 parent and its files are protected. Folder models need the sherpa-onnx runtime
 (`enzimos-sherpa-onnx-cpu`, `/usr/lib/enzimos-inference/speech-onnx/`).
 
-`fetch ID` downloads an explicit choice from the [built-in catalog](src/models/catalog.rs)
-over HTTPS and verifies its pinned SHA-256 before importing it. The catalog
-offers LFM3-VL-2B for text, MiniCPM5 1B, Parakeet TDT and Moonshine. LFM3
-requires a CPU runtime that declares support for its architecture. Downloads
-use private scratch space on the same filesystem as the model store.
+`enzimos-model-catalog.timer` refreshes the signed catalog from
+`https://ai.enzim.dev/v1/` when NetworkManager reports an unmetered
+connection. `enzimos-inference-models refresh-catalog` runs the same check.
+The client verifies the signature against the installed archive key and
+records the last verified sequence and catalog together. `fetch ID` verifies
+the exact byte count, SHA-256 and model format before registering the model.
+Installed models remain available when an offer disappears from the catalog.
 
 `--default` on a speech model, or `default ID`, records `default_speech_model`;
 `GET /v1/models` marks it, and the default text model, with `"default": true`,

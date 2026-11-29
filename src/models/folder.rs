@@ -152,6 +152,9 @@ pub fn keep_copy(
 ) -> Result<PathBuf, String> {
     let kept = store.join(manifest);
     if kept.is_dir() {
+        if self::manifest(&digests(&kept, layout)?) != manifest {
+            return Err("the stored model folder's digest does not match its name".into());
+        }
         return Ok(kept);
     }
     let partial = store.join(format!(".{manifest}.partial"));

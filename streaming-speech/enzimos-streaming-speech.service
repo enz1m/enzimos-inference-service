@@ -7,8 +7,9 @@ ConditionPathExists=!%E/enzimos/local-ai-disabled
 
 [Service]
 Type=notify
+ExecCondition=/usr/lib/enzimos-inference/streaming-speech/launch --ready
 ExecStartPre=/usr/bin/rm -f %t/enzimos-streaming-speech/service.sock
-ExecStart=/usr/lib/enzimos-inference/streaming-speech/enzimos-streaming-speech %t/enzimos-streaming-speech/service.sock
+ExecStart=/usr/lib/enzimos-inference/streaming-speech/launch %t/enzimos-streaming-speech/service.sock
 WorkingDirectory=/usr/lib/enzimos-inference/streaming-speech
 RuntimeDirectory=enzimos-streaming-speech
 RuntimeDirectoryMode=0700

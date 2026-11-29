@@ -235,8 +235,8 @@ static void *client(void *argument) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || strlen(argv[1]) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
-        fputs("usage: enzimos-streaming-speech SOCKET_PATH\n", stderr);
+    if ((argc != 2 && argc != 3) || strlen(argv[1]) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        fputs("usage: enzimos-streaming-speech SOCKET_PATH [VAD_MODEL]\n", stderr);
         return 2;
     }
     const SherpaOnnxOnlineRecognizerConfig config = {
@@ -248,7 +248,7 @@ int main(int argc, char **argv) {
         .decoding_method = "modified_beam_search", .max_active_paths = 8,
     };
     vad_config = (SherpaOnnxVadModelConfig){
-        .silero_vad = {.model = "silero_vad.onnx", .threshold = 0.5,
+        .silero_vad = {.model = argc == 3 ? argv[2] : "silero_vad.onnx", .threshold = 0.5,
                        .min_speech_duration = 0.2, .min_silence_duration = 0.9,
                        .max_speech_duration = 12, .window_size = FRAME},
         .sample_rate = RATE, .num_threads = 1, .provider = "cpu",

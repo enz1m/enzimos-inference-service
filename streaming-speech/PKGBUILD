@@ -1,31 +1,22 @@
 # SPDX-License-Identifier: MIT
 pkgname=enzimos-streaming-speech
 pkgver=0.1.0
-pkgrel=2
+pkgrel=4
 pkgdesc='Offline streaming English recognition for enzimOS Voice Typing'
 arch=('x86_64')
 url='https://github.com/enz1m/enzimos-inference-service'
-license=('MIT' 'Apache-2.0' 'LicenseRef-Kroko-Community-CC-BY-SA')
-depends=('glibc' 'gcc-libs' 'onnxruntime-cpu' 'pipewire-audio' 'systemd-libs' 'libgcc_s.so' 'libstdc++.so' 'libsystemd.so')
+license=('MIT' 'Apache-2.0')
+depends=('enzimos-inference-service>=0.2.2' 'glibc' 'gcc-libs' 'onnxruntime-cpu' 'pipewire-audio' 'systemd-libs' 'libgcc_s.so' 'libstdc++.so' 'libsystemd.so')
 makedepends=('cmake' 'git' 'ninja' 'patchelf' 'pkgconf' 'python' 'systemd')
 options=('!debug' '!strip' '!lto')
 _sherpa=v2.0.3
 _sherpa_release="sherpa-onnx-${_sherpa#v}"
-_model='https://huggingface.co/Banafo/Kroko-ASR/resolve/d45212aeb212dd66083dd22710c9954f40ff8cc1'
-_bundle='Kroko-EN-Community-64-L-Streaming-001.data'
+install=preserve-weights.install
 source=(
     "$_sherpa_release.tar.gz::https://github.com/k2-fsa/sherpa-onnx/archive/refs/tags/$_sherpa.tar.gz"
-    "$_model/$_bundle"
-    "kroko-model-card.md::$_model/README.md"
-    'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx'
-    'silero-LICENSE::https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1/LICENSE'
 )
 sha256sums=(
     '40e2ded061e16eda9750a49d1dee78ba308d5c37fc544108d8a660611d3b4c8d'
-    '59a1e64cfbe33d35096f69056c484f02778a5d2c0c95016d3e2948588fc72e9c'
-    '5dcbcb53450162e604596fbeffe0d0e22f87ff7294fbdd3f7dd1ae2011e72dc9'
-    '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6'
-    '2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b'
 )
 
 prepare() {
@@ -39,7 +30,6 @@ prepare() {
         -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF \
         -DSHERPA_ONNX_ENABLE_TTS=OFF -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF \
         -DSHERPA_ONNX_BUILD_C_API_EXAMPLES=OFF -DSHERPA_ONNX_LINK_LIBSTDCPP_STATICALLY=OFF
-    python "$startdir/unpack-kroko.py" "$srcdir/$_bundle" "$srcdir/kroko"
 }
 
 build() {
@@ -60,12 +50,11 @@ package() {
     local notices="$pkgdir/usr/share/licenses/$pkgname"
     local units="$pkgdir/usr/lib/systemd/user"
     install -Dm755 "$srcdir/enzimos-streaming-speech" "$dest/enzimos-streaming-speech"
-    install -Dm644 -t "$dest" "$srcdir/kroko/"* "$srcdir/silero_vad.onnx"
+    install -Dm755 "$startdir/launch" "$dest/launch"
     install -Dm755 "$srcdir/sherpa-build/lib/libsherpa-onnx-c-api.so" "$dest/libsherpa-onnx-c-api.so"
     install -Dm644 "$startdir/enzimos-streaming-speech.service" "$units/enzimos-streaming-speech.service"
     install -d "$units/enzui-session-ready.target.wants"
     ln -s ../enzimos-streaming-speech.service "$units/enzui-session-ready.target.wants/enzimos-streaming-speech.service"
-    install -Dm644 -t "$notices" "$srcdir/"{kroko-model-card.md,silero-LICENSE}
     install -Dm644 "$srcdir/$_sherpa_release/LICENSE" "$notices/sherpa-LICENSE"
     install -Dm644 "$startdir/../LICENSE" "$notices/enzimos-inference-service-LICENSE"
 }

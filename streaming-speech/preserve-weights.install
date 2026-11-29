@@ -1,0 +1,15 @@
+# Pacman removes files dropped by a package upgrade. Every account's session
+# service reads the saved copy, so it stays outside the root-only /var/lib/enzimos.
+pre_upgrade() {
+    local source=/usr/lib/enzimos-inference/streaming-speech
+    local destination=/var/lib/enzimos-streaming-speech
+    local file
+    [ -f "$source/encoder.onnx" ] || return 0
+    [ ! -d "$destination" ] || return 0
+    local temporary
+    temporary=$(mktemp -d "$destination.XXXXXXXX") || return 1
+    for file in encoder.onnx decoder.onnx joiner.onnx silero_vad.onnx tokens.txt; do
+        install -o root -g root -m644 "$source/$file" "$temporary/$file" || return 1
+    done
+    chmod 755 "$temporary" && mv -T "$temporary" "$destination"
+}

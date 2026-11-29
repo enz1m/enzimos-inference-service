@@ -1,6 +1,6 @@
 [package]
 name = "enzimos-inference-service"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -9,12 +9,16 @@ publish = false
 [dependencies]
 enzimos-platform = { git = "https://github.com/enz1m/enzimos-packages.git", rev = "bfbc46409befb5bbd67e766a1175f6b0a94774d7" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 libc = "0.2"
 base64 = "0.22"
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "signal", "sync", "process"] }
 tempfile = "3"
+
+[features]
+catalog-fixture = []
 
 [profile.dev]
 debug = "line-tables-only"

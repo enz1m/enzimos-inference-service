@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+runtime=/usr/lib/enzimos-inference/streaming-speech
+migrated=/var/lib/enzimos-streaming-speech
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}/enzimos/streaming-speech
+
+asr=
+for candidate in "$data/kroko-en-streaming" "$migrated" "$runtime"; do
+    if [ -f "$candidate/encoder.onnx" ] && [ -f "$candidate/decoder.onnx" ] &&
+       [ -f "$candidate/joiner.onnx" ] && [ -f "$candidate/tokens.txt" ]; then
+        asr=$candidate
+        break
+    fi
+done
+vad=
+for candidate in "$data/silero-vad" "$migrated" "$runtime"; do
+    if [ -f "$candidate/silero_vad.onnx" ]; then
+        vad=$candidate/silero_vad.onnx
+        break
+    fi
+done
+[ -n "$asr" ] && [ -n "$vad" ] || exit 1
+[ "$1" != "--ready" ] || exit 0
+cd "$asr"
+exec "$runtime/enzimos-streaming-speech" "$1" "$vad"

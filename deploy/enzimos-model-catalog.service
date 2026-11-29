@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the verified enzimOS model catalog
+PartOf=enzui-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/enzimos-inference-models refresh-catalog
+TimeoutStartSec=40s
+NoNewPrivileges=yes
+UMask=0077

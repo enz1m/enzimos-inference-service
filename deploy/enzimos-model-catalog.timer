@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the enzimOS model catalog on unmetered networks
+PartOf=enzui-session.target
+
+[Timer]
+OnActiveSec=5s
+OnUnitActiveSec=30min
+RandomizedDelaySec=15s
+
+[Install]
+WantedBy=enzui-session.target

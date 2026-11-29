@@ -1,123 +1,371 @@
 // SPDX-License-Identifier: MIT
-//! Versioned downloads offered by the model registry.
+//! Verified offers for new downloads. The installed registry is independent of this cache.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
-/// How a downloaded model is registered.
-#[derive(Clone, Copy, Debug)]
-pub enum Format {
-    /// A GGUF used for text generation.
+const ORIGIN: &str = "https://ai.enzim.dev";
+const KEYRING: &str = "/usr/share/pacman/keyrings/enzimos.gpg";
+const SIGNER: &str = "66CEB56F3018F39D2491A3B24C558611AFC55399";
+const MAX_CATALOG: u64 = 64 * 1024;
+const MAX_SIGNATURE: u64 = 8 * 1024;
+
+/// The source and trust anchor for the model catalog.
+pub struct Source<'a> {
+    origin: &'a str,
+    keyring: &'a Path,
+    signer: &'a str,
+}
+
+impl Default for Source<'static> {
+    fn default() -> Self {
+        Self {
+            origin: ORIGIN,
+            keyring: Path::new(KEYRING),
+            signer: SIGNER,
+        }
+    }
+}
+
+#[cfg(feature = "catalog-fixture")]
+impl<'a> Source<'a> {
+    /// Uses throwaway trust material in a fixture build.
+    pub fn fixture(origin: &'a str, keyring: &'a Path, signer: &'a str) -> Self {
+        Self {
+            origin,
+            keyring,
+            signer,
+        }
+    }
+}
+
+/// What the model can do.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Text generation.
     Text,
-    /// A sherpa-onnx speech model in a compressed directory.
-    Speech {
-        /// Directory inside the archive.
-        folder: &'static str,
-        /// Model architecture checked at import.
-        architecture: &'static str,
+    /// Text generation with an optional vision capability.
+    Vision,
+    /// Speech recognition.
+    Speech,
+    /// Streaming recognition or endpoint detection.
+    Streaming,
+}
+
+/// Installed engine required by the offer.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "engine", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Runtime {
+    /// A llama.cpp GGUF, with its architecture identifier.
+    LlamaCpu { architecture: String },
+    /// A whisper.cpp model file.
+    Whisper,
+    /// The Kroko English streaming bundle.
+    Kroko,
+    /// Silero voice activity detection.
+    SileroVad,
+    /// A sherpa-onnx model in a compressed folder.
+    SherpaOnnx {
+        architecture: String,
+        folder: String,
     },
 }
 
-/// One model offered for download.
-#[derive(Debug)]
+/// One offer in the authenticated index.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Offer {
     /// Registry ID.
-    pub id: &'static str,
+    pub id: String,
     /// Display name.
-    pub title: &'static str,
-    /// Catalog description.
-    pub description: &'static str,
-    /// Model format.
-    pub format: Format,
-    /// HTTPS artifact URL.
-    pub url: &'static str,
-    /// SHA-256 of the downloaded bytes.
-    pub sha256: &'static str,
+    pub title: String,
+    /// Description for the model picker.
+    pub description: String,
+    /// Model license.
+    pub license: String,
+    /// Model capability.
+    pub kind: Kind,
+    /// Stable download URL.
+    pub url: String,
+    /// SHA-256 of the distributed bytes.
+    pub sha256: String,
     /// Download size in bytes.
     pub bytes: u64,
-    required_architecture: Option<&'static str>,
+    /// Suggested first model of this kind.
+    pub default: bool,
+    /// Engine and format needed to import the file.
+    pub runtime: Runtime,
+}
+
+fn component(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn label(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && !s.chars().any(char::is_control)
 }
 
 impl Offer {
-    /// Whether the installed runtime can register the offer.
-    #[must_use]
-    pub fn available(&self, config: &Value) -> bool {
-        self.base_runtime_available(config)
-            && self.required_architecture.is_none_or(|architecture| {
-                config["runtimes"]["cpu"]["server"]
-                    .as_str()
-                    .and_then(|path| std::path::Path::new(path).parent())
-                    .is_some_and(|folder| {
-                        folder
-                            .join("supported-architectures")
-                            .join(architecture)
-                            .is_file()
-                    })
-            })
+    fn valid(&self, origin: &str) -> bool {
+        let extension = match (&self.runtime, self.kind) {
+            (Runtime::LlamaCpu { architecture }, Kind::Text | Kind::Vision)
+                if component(architecture) =>
+            {
+                ".gguf"
+            }
+            (Runtime::Kroko, Kind::Streaming) if self.id == "kroko-en-streaming" => ".data",
+            (Runtime::SileroVad, Kind::Streaming) if self.id == "silero-vad" => ".onnx",
+            (Runtime::Whisper, Kind::Speech) => ".bin",
+            (
+                Runtime::SherpaOnnx {
+                    architecture,
+                    folder,
+                },
+                Kind::Speech,
+            ) if component(architecture) && component(folder) => ".tar.bz2",
+            _ => return false,
+        };
+        self.id.len() <= 64
+            && self.id == self.id.to_ascii_lowercase()
+            && component(&self.id)
+            && label(&self.title)
+            && label(&self.description)
+            && label(&self.license)
+            && super::policy::hex64(&self.sha256)
+            && (1..=8 * 1024 * 1024 * 1024).contains(&self.bytes)
+            && self
+                .url
+                .strip_prefix(&format!("{origin}/v1/models/{}/", self.id))
+                .is_some_and(|file| component(file) && file.ends_with(extension))
     }
 
-    /// Whether the main runtime is installed, before checking model-specific capabilities.
+    /// Whether this installation can load the offer.
     #[must_use]
-    pub fn base_runtime_available(&self, config: &Value) -> bool {
-        config["runtimes"]["cpu"].is_object()
-            && match self.format {
-                Format::Text => true,
-                Format::Speech { .. } => config["speech"]["onnx"].is_string(),
+    pub fn available(&self, config: &Value) -> bool {
+        if self.kind == Kind::Streaming {
+            return Path::new(super::streaming::BUNDLED)
+                .join("launch")
+                .is_file();
+        }
+        let Some(server) = config["runtimes"]["cpu"]["server"].as_str() else {
+            return false;
+        };
+        Path::new(server).is_file()
+            && match &self.runtime {
+                Runtime::LlamaCpu { architecture } => {
+                    // Llama is supported by the baseline runtime before architecture markers.
+                    architecture == "llama"
+                        || Path::new(server).parent().is_some_and(|folder| {
+                            folder
+                                .join("supported-architectures")
+                                .join(architecture)
+                                .is_file()
+                        })
+                }
+                Runtime::Kroko | Runtime::SileroVad => false,
+                Runtime::Whisper => config["speech"]["cli"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path).is_file()),
+                Runtime::SherpaOnnx { .. } => config["speech"]["onnx"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path).is_file()),
             }
+    }
+
+    /// The pinned URL's file name. Validated offers always have one.
+    #[must_use]
+    pub fn filename(&self) -> &str {
+        self.url.rsplit('/').next().unwrap_or_default()
     }
 }
 
-/// Downloads shown in Settings when their runtime is available.
-pub const CATALOG: [Offer; 4] = [
-    Offer {
-        id: "lfm3-vl-2b",
-        title: "LFM3-VL-2B",
-        description: "General-purpose text model",
-        format: Format::Text,
-        url: "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/1add221a5ea6c047fcf1eaaf2d247939d7cf8849/LFM3-VL-2B-Q4_K_M.gguf",
-        sha256: "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb",
-        bytes: 1_099_627_808,
-        required_architecture: Some("lfm3"),
-    },
-    Offer {
-        id: "minicpm5-1b",
-        title: "MiniCPM5 1B",
-        description: "Smaller text model for low-memory computers",
-        format: Format::Text,
-        url: "https://huggingface.co/openbmb/MiniCPM5-1B-GGUF/resolve/5385560dd3e232bcc3577fd9442c332cad2facbd/MiniCPM5-1B-Q4_K_M.gguf",
-        sha256: "81b64d05a23b17b34c475f42b3e72fbde62d4b92cc34541f7a8031d0752deafa",
-        bytes: 688_065_920,
-        required_architecture: None,
-    },
-    Offer {
-        id: "parakeet-tdt-0.6b-v3",
-        title: "Parakeet TDT 0.6B v3 (int8)",
-        description: "25 European languages, detected automatically",
-        format: Format::Speech {
-            folder: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
-            architecture: "parakeet-tdt",
-        },
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
-        sha256: "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
-        bytes: 487_211_443,
-        required_architecture: None,
-    },
-    Offer {
-        id: "moonshine-base",
-        title: "Moonshine base (int8)",
-        description: "English",
-        format: Format::Speech {
-            folder: "sherpa-onnx-moonshine-base-en-int8",
-            architecture: "moonshine",
-        },
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-int8.tar.bz2",
-        sha256: "21870cecaa2e44e4e2bf63e02d1072bed183ccd10284871353bd9d24dad14e5e",
-        bytes: 250_807_309,
-        required_architecture: None,
-    },
-];
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    schema: u32,
+    sequence: u64,
+    models: Vec<Offer>,
+}
 
-/// Looks up an exact catalog ID.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Signed {
+    catalog: String,
+    signature: String,
+}
+
+fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("catalog exceeds its size limit".into());
+    }
+    Ok(bytes)
+}
+
+impl Source<'_> {
+    fn verify(&self, signed: &Signed) -> Result<Catalog, String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let signature = STANDARD
+            .decode(&signed.signature)
+            .map_err(|e| e.to_string())?;
+        if signature.len() as u64 > MAX_SIGNATURE || signed.catalog.len() as u64 > MAX_CATALOG {
+            return Err("catalog exceeds its size limit".into());
+        }
+        let mut sig = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        sig.write_all(&signature).map_err(|e| e.to_string())?;
+        let mut document = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        document
+            .write_all(signed.catalog.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let result = Command::new("/usr/bin/gpgv")
+            .args(["--status-fd", "1", "--keyring"])
+            .arg(self.keyring)
+            .args(["--"])
+            .arg(sig.path())
+            .arg(document.path())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("gpgv: {e}"))?;
+        let trusted = String::from_utf8_lossy(&result.stdout).lines().any(|line| {
+            line.strip_prefix("[GNUPG:] VALIDSIG ")
+                .is_some_and(|fields| {
+                    let fields: Vec<_> = fields.split_ascii_whitespace().collect();
+                    fields.len() == 10
+                        && fields[9] == self.signer
+                        && matches!(fields[7], "8" | "9" | "10")
+                })
+        });
+        if !result.status.success() || !trusted {
+            return Err("catalog signature verification failed".into());
+        }
+        let catalog: Catalog = serde_json::from_str(&signed.catalog).map_err(|e| e.to_string())?;
+        let mut ids = BTreeSet::new();
+        let mut defaults = BTreeSet::new();
+        if catalog.schema != 1
+            || catalog.sequence == 0
+            || catalog.models.len() > 16
+            || !catalog.models.iter().all(|offer| {
+                offer.valid(self.origin)
+                    && ids.insert(&offer.id)
+                    && (!offer.default
+                        || (offer.kind != Kind::Streaming
+                            && defaults.insert(offer.kind == Kind::Speech)))
+            })
+        {
+            return Err("invalid signed catalog".into());
+        }
+        Ok(catalog)
+    }
+
+    fn read(&self, cache: &Path) -> Result<(Signed, Catalog), String> {
+        let bytes = bounded_read(cache, 2 * MAX_CATALOG + 2 * MAX_SIGNATURE)?;
+        let signed: Signed = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let verified = self.verify(&signed)?;
+        Ok((signed, verified))
+    }
+
+    /// Opens cached offers after verifying their signature again.
+    ///
+    /// # Errors
+    /// The cache is missing, malformed, or untrusted.
+    pub fn offers(&self, cache: &Path) -> Result<Vec<Offer>, String> {
+        Ok(self.read(cache)?.1.models)
+    }
+
+    /// Fetches and verifies a replacement before atomically publishing it.
+    ///
+    /// # Errors
+    /// Fetch, verification, sequence, or cache publication fails.
+    pub fn refresh(&self, cache: &Path) -> Result<(), String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let parent = cache.parent().ok_or("catalog cache needs a directory")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let lock = std::fs::File::create(parent.join("catalog.lock")).map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|_| "catalog refresh already in progress")?;
+        let staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        let get = |name: &str, limit: u64| -> Result<Vec<u8>, String> {
+            let result = curl()
+                .args([
+                    "--max-time",
+                    "12",
+                    "--max-filesize",
+                    &limit.to_string(),
+                    "--output",
+                ])
+                .arg(staged.path())
+                .arg(format!("{}/v1/{name}", self.origin))
+                .output()
+                .map_err(|e| format!("curl: {e}"))?;
+            if !result.status.success() {
+                return Err(format!(
+                    "catalog fetch failed: {}",
+                    String::from_utf8_lossy(&result.stderr).trim()
+                ));
+            }
+            bounded_read(staged.path(), limit)
+        };
+        let signed = Signed {
+            catalog: String::from_utf8(get("catalog.json", MAX_CATALOG)?)
+                .map_err(|e| e.to_string())?,
+            signature: STANDARD.encode(get("catalog.json.sig", MAX_SIGNATURE)?),
+        };
+        let next = self.verify(&signed)?;
+        if let Ok((previous, current)) = self.read(cache) {
+            if next.sequence < current.sequence
+                || (next.sequence == current.sequence && signed.catalog != previous.catalog)
+            {
+                return Err("catalog sequence has not advanced".into());
+            }
+            if next.sequence == current.sequence {
+                return Ok(());
+            }
+        }
+        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut staged, &signed).map_err(|e| e.to_string())?;
+        staged.as_file().sync_all().map_err(|e| e.to_string())?;
+        staged.persist(cache).map_err(|e| e.to_string())?;
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Creates a curl command restricted to HTTPS, including redirects.
 #[must_use]
-pub fn offer(id: &str) -> Option<&'static Offer> {
-    CATALOG.iter().find(|offer| offer.id == id)
+pub fn curl() -> Command {
+    let mut command = Command::new("/usr/bin/curl");
+    command
+        .args([
+            "--disable",
+            "--fail",
+            "--location",
+            "--max-redirs",
+            "8",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "10",
+        ])
+        .stdin(Stdio::null());
+    command
 }
