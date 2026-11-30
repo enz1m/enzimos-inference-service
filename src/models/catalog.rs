@@ -296,8 +296,7 @@ impl Source<'_> {
         let parent = cache.parent().ok_or("catalog cache needs a directory")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let lock = std::fs::File::create(parent.join("catalog.lock")).map_err(|e| e.to_string())?;
-        lock.try_lock()
-            .map_err(|_| "catalog refresh already in progress")?;
+        lock.lock().map_err(|e| e.to_string())?;
         let staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
         let get = |name: &str, limit: u64| -> Result<Vec<u8>, String> {
             let result = curl()
@@ -368,4 +367,33 @@ pub fn curl() -> Command {
         ])
         .stdin(Stdio::null());
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn refresh_waits_for_the_lock_and_retries_an_empty_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder = std::fs::File::create(dir.path().join("catalog.lock")).unwrap();
+        holder.lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        });
+        let source = Source {
+            origin: "https://127.0.0.1:1",
+            keyring: Path::new("/nonexistent"),
+            signer: SIGNER,
+        };
+        let started = Instant::now();
+        let error = source
+            .refresh(&dir.path().join("model-catalog.json"))
+            .unwrap_err();
+        assert!(error.starts_with("catalog fetch failed:"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        release.join().unwrap();
+    }
 }
