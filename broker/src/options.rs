@@ -13,6 +13,9 @@ use std::collections::HashMap;
 use zbus::zvariant::{OwnedValue, Value};
 
 const MIB: u64 = 1 << 20;
+/// Default detection score. At 0.35, D-FINE labelled a lawn "apple" beside
+/// the dog in a QA photo; detections that clear 0.5 are the real subjects.
+const DETECT_THRESHOLD: f64 = 0.5;
 /// Encoded image bytes.
 pub const MAX_ENCODED_IMAGE: u64 = 32 * MIB;
 /// Decoded pixels.
@@ -426,7 +429,7 @@ pub fn parse(
             let threshold = unit_interval(
                 "threshold",
                 o.d("threshold")?,
-                if detect { 0.35 } else { 0.2 },
+                if detect { DETECT_THRESHOLD } else { 0.2 },
             )?;
             let max = if detect { 100 } else { 20 };
             let max_results = o.u("max_results")?.unwrap_or(if detect { 50 } else { 5 });

@@ -245,7 +245,7 @@
   <!--
     Vision.Detect: objects with boxes.
     image and the format/width/height/stride/region options as OCR.
-    options: threshold d (0..1, default 0.35), max_results u (1..100, default 50)
+    options: threshold d (0..1, default 0.5), max_results u (1..100, default 50)
     results: objects aa{sv} {label s, label_id s, confidence d, box (iiii)},
              vocabulary s, width u, height u, model s
 

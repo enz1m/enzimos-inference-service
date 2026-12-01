@@ -58,7 +58,7 @@ impl Model for Detect {
 
     fn run(&mut self, job: &Job, input: Option<OwnedFd>, ctx: &Ctx) -> Result<Output, Failure> {
         known_options(job, &["threshold", "max_results"])?;
-        let threshold = opt_f64(job, "threshold", 0.35, 0.0, 1.0)? as f32;
+        let threshold = opt_f64(job, "threshold", 0.5, 0.0, 1.0)? as f32;
         let max_results = opt_u64(job, "max_results", 50, 1, 100)? as usize;
         let (whole, frame) = super::image_full(job, input)?;
         let image = intake::to_rgb(&frame.crop(&whole));
