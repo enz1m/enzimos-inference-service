@@ -134,6 +134,11 @@ pub async fn serve(listener: UnixListener, scheduler: Arc<Scheduler>, peers: Pee
     }
 }
 
+enum ControlJob {
+    Install(String, bool, bool),
+    Benchmark(crate::scheduler::benchmark::Benchmark),
+}
+
 /// Serves one connection until it closes; cancels its jobs then.
 pub async fn connection(stream: UnixStream, scheduler: Arc<Scheduler>) {
     let channel = Arc::new(AsyncChannel::new(stream));
@@ -227,17 +232,27 @@ pub async fn connection(stream: UnixStream, scheduler: Arc<Scheduler>) {
                 capability,
                 seconds,
             } => scheduler.keep_warm(caller, &capability, seconds),
-            Message::Control { id, method, args } if method == "InstallModel" => {
+            Message::Control { id, method, args }
+                if matches!(method.as_str(), "InstallModel" | "Benchmark") =>
+            {
                 let duplicate = jobs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .contains_key(&id);
                 let parsed = if duplicate {
                     Err(Failure::new(ErrorName::InvalidInput, "duplicate job id"))
+                } else if jobs_lock(&jobs) >= MAX_JOBS {
+                    Err(Failure::busy("too many jobs", 1000))
+                } else if method == "Benchmark" {
+                    scheduler.benchmark_args(&args).map(ControlJob::Benchmark)
                 } else {
-                    crate::scheduler::model_jobs::install_args(&args)
+                    crate::scheduler::model_jobs::install_args(&args).map(
+                        |(model, select, allow_metered)| {
+                            ControlJob::Install(model, select, allow_metered)
+                        },
+                    )
                 };
-                let (model, select, allow_metered) = match parsed {
+                let job = match parsed {
                     Ok(parsed) => parsed,
                     Err(failure) => {
                         let _ = out.send(Frame::new(Message::ControlReply {
@@ -260,9 +275,16 @@ pub async fn connection(stream: UnixStream, scheduler: Arc<Scheduler>) {
                 let (scheduler, out, jobs) =
                     (Arc::clone(&scheduler), out.clone(), Arc::clone(&jobs));
                 tokio::spawn(async move {
-                    scheduler
-                        .install_job(id, model, select, allow_metered, cancelled, out)
-                        .await;
+                    match job {
+                        ControlJob::Benchmark(benchmark) => {
+                            scheduler.benchmark_job(id, benchmark, cancelled, out).await
+                        }
+                        ControlJob::Install(model, select, allow_metered) => {
+                            scheduler
+                                .install_job(id, model, select, allow_metered, cancelled, out)
+                                .await
+                        }
+                    }
                     jobs.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&id);

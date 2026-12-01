@@ -13,6 +13,9 @@ pub enum Capability {
     /// `embeddings`
     #[serde(rename = "embeddings")]
     Embeddings,
+    /// `text` (Writing Tools)
+    #[serde(rename = "text")]
+    Text,
     /// `speech` (TTS)
     #[serde(rename = "speech")]
     Speech,
@@ -35,9 +38,10 @@ pub enum Capability {
 
 impl Capability {
     /// All public capabilities in API order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Ocr,
         Self::Embeddings,
+        Self::Text,
         Self::Speech,
         Self::Transcription,
         Self::Translation,
@@ -50,6 +54,7 @@ impl Capability {
         match self {
             Self::Ocr => "ocr",
             Self::Embeddings => "embeddings",
+            Self::Text => "text",
             Self::Speech => "speech",
             Self::Transcription => "transcription",
             Self::Translation => "translation",
@@ -352,6 +357,13 @@ pub enum Message {
         phase: Phase,
         /// 0..1 or -1.
         fraction: f64,
+    },
+    /// A coalesced snapshot of a text transform.
+    PartialText {
+        /// Job id.
+        id: u64,
+        /// Generated text so far.
+        text: String,
     },
     /// A job's successful result. `result` follows the XML result keys;
     /// a key whose D-Bus type is `h` holds the index of a frame descriptor.

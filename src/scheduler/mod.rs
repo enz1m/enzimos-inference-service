@@ -8,6 +8,7 @@
 //! and Voice Typing keep their own request paths; they are accounted here
 //! through [`ExternalUsage`] and the dictation reservation.
 pub mod admission;
+pub(crate) mod benchmark;
 pub mod cgroup;
 mod control;
 pub mod memory_policy;
@@ -16,6 +17,7 @@ pub mod profiles;
 pub mod services;
 pub mod transcription;
 pub mod worker;
+pub(crate) mod writing_tools;
 
 use admission::{Candidate, Decision, Snapshot};
 use enzimos_ai_ipc::{Caller, Capability, ErrorName, Failure, Frame, Job, Message, Phase};
@@ -135,6 +137,8 @@ pub struct ExternalUsage {
 pub type UsageHook = Arc<dyn Fn() -> ExternalUsage + Send + Sync>;
 /// `ListServices` entries for `chat` and `dictation`; set by the service binary.
 pub type ServicesHook = Arc<dyn Fn() -> Vec<serde_json::Value> + Send + Sync>;
+/// Supervisor-managed operations for the existing Chat and Voice Typing engine.
+pub type Legacy = std::sync::Weak<crate::supervisor::Supervisor>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaneState {
@@ -188,7 +192,10 @@ pub struct Scheduler {
     delegated: Option<cgroup::Delegated>,
     chat: Mutex<Option<UsageHook>>,
     external_services: Mutex<Option<ServicesHook>>,
+    legacy: Mutex<Option<Legacy>>,
     transcriber: Mutex<Option<transcription::Transcriber>>,
+    writing_tools: Mutex<std::sync::Weak<crate::supervisor::Supervisor>>,
+    writing_tools_active: std::sync::atomic::AtomicBool,
     events: broadcast::Sender<Vec<String>>,
 }
 
@@ -247,7 +254,10 @@ impl Scheduler {
             delegated,
             chat: Mutex::new(None),
             external_services: Mutex::new(None),
+            legacy: Mutex::new(None),
             transcriber: Mutex::new(None),
+            writing_tools: Mutex::default(),
+            writing_tools_active: Default::default(),
             events: broadcast::channel(16).0,
         })
     }
@@ -260,6 +270,28 @@ impl Scheduler {
     /// Installs the `chat` / `dictation` service list hook.
     pub fn set_external_services(&self, hook: ServicesHook) {
         *lock(&self.external_services) = Some(hook);
+    }
+
+    /// Includes the existing Chat and Voice Typing engine in Settings control.
+    pub fn set_legacy(&self, supervisor: Legacy) {
+        *lock(&self.legacy) = Some(supervisor);
+    }
+
+    fn legacy(&self) -> Option<Arc<crate::supervisor::Supervisor>> {
+        lock(&self.legacy).as_ref()?.upgrade()
+    }
+
+    /// The shared idle grace in seconds.
+    pub fn idle_grace_seconds(&self) -> u64 {
+        lock(&self.inner)
+            .policy
+            .stored
+            .idle_unload_seconds
+            .unwrap_or(memory_policy::IDLE_DEFAULT_SECONDS)
+            .clamp(
+                *memory_policy::IDLE_RANGE.start(),
+                *memory_policy::IDLE_RANGE.end(),
+            )
     }
 
     /// Re-reads the model tables after an install or removal.
@@ -296,9 +328,13 @@ impl Scheduler {
         }
     }
 
-    fn dictation_reserve_mib(&self) -> u64 {
+    fn dictation_reserve_mib(&self, reserve_inactive: bool) -> u64 {
         let Some(service) = self.service_cgroup() else {
-            return 0;
+            return if reserve_inactive {
+                self.cfg.dictation_reserve_mib
+            } else {
+                0
+            };
         };
         let sibling = format!(
             "{}/{}",
@@ -307,11 +343,20 @@ impl Scheduler {
         );
         match cgroup::unit_usage(&self.cfg.paths.cgroup_root, &sibling) {
             Some((true, current)) => self.cfg.dictation_reserve_mib.saturating_sub(current),
+            _ if reserve_inactive => self.cfg.dictation_reserve_mib,
             _ => 0,
         }
     }
 
     fn snapshot(&self, inner: &Inner) -> Snapshot {
+        self.snapshot_with_dictation(
+            inner,
+            self.writing_tools_active
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    fn snapshot_with_dictation(&self, inner: &Inner, reserve_inactive: bool) -> Snapshot {
         let headroom = self
             .own_cgroup()
             .and_then(|p| cgroup::headroom(&self.cfg.paths.cgroup_root, &p).mib);
@@ -326,7 +371,7 @@ impl Scheduler {
             cgroup_headroom_mib: headroom,
             host_available_mib: self.cfg.paths.mem_available_mib(),
             psi_some_avg10: self.cfg.paths.psi(),
-            reserved_mib: lanes + chat + self.dictation_reserve_mib(),
+            reserved_mib: lanes + chat + self.dictation_reserve_mib(reserve_inactive),
         }
     }
 
@@ -414,7 +459,7 @@ impl Scheduler {
         out: mpsc::UnboundedSender<Frame>,
     ) {
         let id = job.id;
-        if let Err(failure) = self.execute(job, fds, &mut cancel, &out).await {
+        if let Err(failure) = self.execute(job, fds, &mut cancel, &out, None).await {
             let _ = out.send(Frame::new(Message::Failed { id, failure }));
         }
     }
@@ -425,8 +470,12 @@ impl Scheduler {
         fds: Vec<OwnedFd>,
         cancel: &mut watch::Receiver<bool>,
         out: &mpsc::UnboundedSender<Frame>,
+        benchmark: Option<Model>,
     ) -> Result<(), Failure> {
-        let transcriber = (job.capability == Capability::Transcription)
+        if job.capability == Capability::Text {
+            return self.transform(job, fds, cancel, out).await;
+        }
+        let transcriber = (benchmark.is_none() && job.capability == Capability::Transcription)
             .then(|| lock(&self.transcriber).clone())
             .flatten();
         if let Some(t) = transcriber {
@@ -436,7 +485,11 @@ impl Scheduler {
         let timeout =
             Duration::from_millis(u64::from(job.timeout_ms)).clamp(Duration::from_secs(1), MAX_JOB);
         let deadline = tokio::time::Instant::now() + timeout;
-        let model = Self::select(&lock(&self.inner), job.capability)?;
+        let measuring = benchmark.is_some();
+        let model = match benchmark {
+            Some(model) => model,
+            None => Self::select(&lock(&self.inner), job.capability)?,
+        };
         progress(out, id, Phase::Queued);
         let cancelled = || Failure::new(ErrorName::Cancelled, "cancelled");
         let mut evicting = false;
@@ -470,6 +523,8 @@ impl Scheduler {
             }
         };
         // From here the lane is ours (Loading or Busy) until `finish`.
+        let load_start = Instant::now();
+        let was_loaded = taken.is_some();
         let mut worker = match taken {
             Some(w) => w,
             None => {
@@ -483,6 +538,12 @@ impl Scheduler {
                 }
             }
         };
+        let load = if was_loaded {
+            Duration::ZERO
+        } else {
+            load_start.elapsed()
+        };
+        let started = Instant::now();
         progress(out, id, Phase::Running);
         let keep_warm = job.keep_warm_seconds.min(MAX_KEEP_WARM_SECONDS);
         if worker
@@ -508,7 +569,16 @@ impl Scheduler {
                         if cancelling.is_some() {
                             break Err(cancelled());
                         }
-                        let _ = out.send(Frame::with_fds(Message::Done { id, result }, fds));
+                        if measuring {
+                            let elapsed = started.elapsed();
+                            let (amount, unit) = benchmark::units(model.capability, &result);
+                            let throughput = amount / elapsed.as_secs_f64().max(0.001);
+                            let peak = worker.peak_mib();
+                            let result = benchmark::result(&model.id, "cpu", load, elapsed, peak, throughput, unit);
+                            let _ = out.send(Frame::new(Message::Done { id, result }));
+                        } else {
+                            let _ = out.send(Frame::with_fds(Message::Done { id, result }, fds));
+                        }
                         break Ok(());
                     }
                     Some(Ok(Frame { message: Message::Failed { mut failure, .. }, .. })) => {

@@ -44,6 +44,8 @@ pub struct Peer {
     pub identity: Identity,
     /// Registry key for its requests.
     pub owner: String,
+    /// Cancels Control jobs when this channel closes.
+    pub closed: watch::Sender<bool>,
 }
 
 /// Where a call arrived.
@@ -112,6 +114,9 @@ impl RequestObject {
     }
 
     /// A D-Bus signal of this interface.
+    #[zbus(signal)]
+    async fn partial_text(emitter: &SignalEmitter<'_>, text: &str) -> zbus::Result<()>;
+
     #[zbus(signal)]
     async fn progress(emitter: &SignalEmitter<'_>, phase: &str, fraction: f64) -> zbus::Result<()>;
 
@@ -286,6 +291,7 @@ fn schema(c: Capability) -> &'static Fields {
     match c {
         Capability::Ocr => values::OCR,
         Capability::Embeddings => values::EMBEDDINGS,
+        Capability::Text => values::TEXT,
         Capability::Speech => values::SPEECH,
         Capability::Transcription => values::TRANSCRIPTION,
         Capability::Translation => values::TRANSLATION,
@@ -328,14 +334,30 @@ impl Ctx {
             return Err(AiError::Disabled("local AI is turned off".into()));
         }
         let class = identity.class();
-        let parsed = options::parse(cap, &work.options, class)?;
-        options::texts(cap, &work.texts, work.target.as_deref(), &parsed)?;
+        let mut parsed = options::parse(cap, &work.options, class)?;
+        let target = if cap == Capability::Text {
+            let kind = work
+                .target
+                .as_deref()
+                .filter(|k| enzimos_ai_ipc::TRANSFORM_KINDS.contains(k))
+                .ok_or_else(|| crate::error::unsupported("unknown text transform kind"))?;
+            parsed
+                .options
+                .insert("kind".into(), serde_json::Value::from(kind));
+            None
+        } else {
+            work.target
+        };
+        options::texts(cap, &work.texts, target.as_deref(), &parsed)?;
         let quota_key = identity
             .quota_key()
             .unwrap_or_else(|| format!("role:{}", identity.caller().id));
         let mut ticket = core
             .quotas
             .admit(&quota_key, identity.quota_key().is_none())?;
+        if cap == Capability::Text {
+            ticket.hold(work.texts[0].len() as u64, 0)?;
+        }
         let mut fds = Vec::new();
         let mut input = None;
         match (&parsed.input, work.fd) {
@@ -416,7 +438,7 @@ impl Ctx {
             priority: Priority::Interactive,
             options: parsed.options,
             texts: work.texts,
-            target: work.target,
+            target,
             input,
             timeout_ms: parsed.timeout_ms,
             keep_warm_seconds: parsed.keep_warm_seconds,
@@ -477,6 +499,23 @@ async fn work(
 ) -> Outcome {
     let cap = job.capability;
     let _ = RequestObject::progress(emitter, "queued", -1.0).await;
+    if cap == Capability::Text {
+        let args = Map::from_iter([("capabilities".into(), serde_json::json!([cap.id()]))]);
+        match core
+            .inference
+            .control("GetCapabilities", args, Vec::new())
+            .await
+        {
+            Ok((caps, _)) if caps.get(cap.id()).is_some() => {}
+            Ok(_) => {
+                return Outcome::Failed(Failure::new(
+                    ErrorName::NotInstalled,
+                    "Writing Tools is unavailable",
+                ));
+            }
+            Err(failure) => return Outcome::Failed(failure),
+        }
+    }
     if let Some(ask) = ask {
         match core.grants.lookup(&ask.app_id, cap) {
             Some(true) => {}
@@ -512,6 +551,11 @@ async fn work(
                     -1.0
                 };
                 let _ = RequestObject::progress(emitter, name, fraction).await;
+            }
+            JobEvent::PartialText(text) => {
+                if cap == Capability::Text {
+                    let _ = RequestObject::partial_text(emitter, &text).await;
+                }
             }
             JobEvent::Done(result, fds) => {
                 let mut pool = FdPool::new(fds);
@@ -828,6 +872,38 @@ async fn listing(
     Ok(values::dicts(&v, fields))
 }
 
+/// `org.enzimos.AI1.Text`.
+pub struct Text(Ctx);
+
+#[zbus::interface(name = "org.enzimos.AI1.Text")]
+impl Text {
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        1
+    }
+
+    async fn transform(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        text: String,
+        kind: String,
+        options: HashMap<String, OwnedValue>,
+    ) -> Result<OwnedObjectPath, AiError> {
+        let work = Work {
+            capability: Capability::Text,
+            fd: None,
+            texts: vec![text],
+            target: Some(kind),
+            options,
+        };
+        self.0
+            .start(conn, &header, work, false)
+            .await
+            .map(|(path, _)| path)
+    }
+}
+
 /// `org.enzimos.AI1.Speech`.
 pub struct Speech(Ctx);
 
@@ -967,6 +1043,10 @@ impl Control {
         method: &str,
         args: Map<String, J>,
     ) -> Result<OwnedObjectPath, AiError> {
+        let Channel::Trusted(peer) = &self.0.channel else {
+            return Err(AiError::Denied("a trusted channel is required".into()));
+        };
+        let closed = peer.closed.subscribe();
         let (_, id, events) = self.0.core.inference.control_job(method, args).await?;
         let path = OwnedObjectPath::try_from(format!("{JOB_PREFIX}/{}", self.0.core.next_id()))
             .map_err(|_| AiError::Internal("internal".into()))?;
@@ -988,6 +1068,7 @@ impl Control {
             emitter,
             events,
             path.clone(),
+            closed,
         ));
         Ok(path)
     }
@@ -1293,7 +1374,7 @@ pub struct JobObject(Arc<JobShared>);
 impl JobObject {
     async fn cancel(&self) {
         if lock(&self.0.state).is_none() {
-            self.0.core.inference.cancel(self.0.id).await;
+            self.0.core.inference.cancel_control(self.0.id).await;
         }
     }
 
@@ -1323,10 +1404,19 @@ async fn drive_job(
     emitter: SignalEmitter<'static>,
     mut events: tokio::sync::mpsc::UnboundedReceiver<JobEvent>,
     path: OwnedObjectPath,
+    mut closed: watch::Receiver<bool>,
 ) {
     const SCALE: f64 = 1_000_000.0;
     let (code, results) = loop {
-        match events.recv().await {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            () = async { let _ = closed.wait_for(|closed| *closed).await; } => {
+                shared.core.inference.cancel(shared.id).await;
+                let _ = conn.object_server().remove::<JobObject, _>(&path).await;
+                return;
+            }
+        };
+        match event {
             Some(JobEvent::Progress(_, f)) if f.is_finite() && (0.0..=1.0).contains(&f) => {
                 #[allow(
                     clippy::cast_possible_truncation,
@@ -1336,7 +1426,7 @@ async fn drive_job(
                 let done = (f * SCALE) as u64;
                 let _ = JobObject::progress(&emitter, done, SCALE as u64).await;
             }
-            Some(JobEvent::Progress(..)) => {}
+            Some(JobEvent::Progress(..) | JobEvent::PartialText(_)) => {}
             Some(JobEvent::Done(map, fds)) => {
                 break (
                     0,
@@ -1371,6 +1461,7 @@ pub async fn serve(core: &Arc<Core>, conn: &Connection, channel: Channel) -> zbu
     server.at(OBJECT_PATH, Capabilities(ctx.clone())).await?;
     server.at(OBJECT_PATH, Ocr(ctx.clone())).await?;
     server.at(OBJECT_PATH, Embeddings(ctx.clone())).await?;
+    server.at(OBJECT_PATH, Text(ctx.clone())).await?;
     server.at(OBJECT_PATH, Speech(ctx.clone())).await?;
     server.at(OBJECT_PATH, Transcription(ctx.clone())).await?;
     server.at(OBJECT_PATH, Translation(ctx.clone())).await?;
@@ -1398,6 +1489,7 @@ pub fn serve_builder<'a>(
         .serve_at(OBJECT_PATH, Capabilities(ctx.clone()))?
         .serve_at(OBJECT_PATH, Ocr(ctx.clone()))?
         .serve_at(OBJECT_PATH, Embeddings(ctx.clone()))?
+        .serve_at(OBJECT_PATH, Text(ctx.clone()))?
         .serve_at(OBJECT_PATH, Speech(ctx.clone()))?
         .serve_at(OBJECT_PATH, Transcription(ctx.clone()))?
         .serve_at(OBJECT_PATH, Translation(ctx.clone()))?

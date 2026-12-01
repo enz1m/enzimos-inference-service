@@ -86,7 +86,10 @@ fn main() -> ExitCode {
             }
         };
         hook(&scheduler, Arc::downgrade(&supervisor));
+        scheduler.set_legacy(Arc::downgrade(&supervisor));
+        supervisor.set_idle_policy(Arc::downgrade(&scheduler));
         scheduler.set_transcriber(transcriber(Arc::downgrade(&supervisor)));
+        scheduler.set_writing_tools(Arc::downgrade(&supervisor));
         scheduler.apply_cap().await;
         tokio::spawn(Arc::clone(&scheduler).monitor());
         tokio::spawn(ai_socket::serve(

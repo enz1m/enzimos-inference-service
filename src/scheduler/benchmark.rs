@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+use super::{Scheduler, lock, profiles::Model, until_cancelled};
+use enzimos_ai_ipc::{
+    Caller, Capability, ErrorName, Failure, Frame, Input, Job, Message, Priority,
+};
+use serde_json::{Map, Value, json};
+use std::io::Write as _;
+use std::os::fd::OwnedFd;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+pub(crate) enum Benchmark {
+    Worker(Model),
+    Legacy {
+        supervisor: std::sync::Arc<crate::supervisor::Supervisor>,
+        model: String,
+        runtime: String,
+    },
+}
+
+impl Scheduler {
+    pub(crate) fn benchmark_args(&self, args: &Map<String, Value>) -> Result<Benchmark, Failure> {
+        let invalid = || Failure::new(ErrorName::InvalidInput, "invalid benchmark parameters");
+        let unavailable = || Failure::new(ErrorName::NotInstalled, "model is not installed");
+        let unsupported = || {
+            Failure::new(
+                ErrorName::Unsupported,
+                "runtime is not available for this service",
+            )
+        };
+        let service = args
+            .get("service")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let runtime = args
+            .get("runtime")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let given_model = args
+            .get("options")
+            .and_then(|options| options.get("model"))
+            .and_then(Value::as_str);
+        if matches!(service, "chat" | "dictation" | "transcription")
+            && let Some(supervisor) = self.legacy()
+        {
+            if service == "transcription"
+                && lock(&self.inner)
+                    .services
+                    .choices
+                    .disabled
+                    .contains(service)
+            {
+                return Err(Failure::new(ErrorName::Disabled, "service is disabled"));
+            }
+            let speech = service != "chat";
+            let state = lock(&supervisor.state);
+            let default = if speech {
+                "default_speech_model"
+            } else {
+                "default_model"
+            };
+            let model = given_model
+                .or_else(|| state.config[default].as_str())
+                .ok_or_else(unavailable)?;
+            let valid = state.config["models"].get(model).is_some()
+                && (crate::policy::kind(&state.config, model) == "speech") == speech;
+            if !valid {
+                return Err(unavailable());
+            }
+            if (speech && !matches!(runtime, "cpu" | "auto"))
+                || (!speech && runtime != "auto" && state.config["runtimes"].get(runtime).is_none())
+            {
+                return Err(unsupported());
+            }
+            return Ok(Benchmark::Legacy {
+                supervisor: supervisor.clone(),
+                model: model.to_owned(),
+                runtime: runtime.to_owned(),
+            });
+        }
+        let capability = Capability::from_id(service).ok_or_else(unsupported)?;
+        if !matches!(runtime, "cpu" | "auto") {
+            return Err(unsupported());
+        }
+        let inner = lock(&self.inner);
+        if inner.services.choices.disabled.contains(service) {
+            return Err(Failure::new(ErrorName::Disabled, "service is disabled"));
+        }
+        let model = if let Some(id) = given_model {
+            inner
+                .models
+                .get(id)
+                .filter(|m| m.installed() && m.capability == capability)
+                .cloned()
+                .ok_or_else(unavailable)?
+        } else {
+            Self::select(&inner, capability)?
+        };
+        Ok(Benchmark::Worker(model))
+    }
+
+    pub(crate) async fn benchmark_job(
+        &self,
+        id: u64,
+        benchmark: Benchmark,
+        mut cancel: watch::Receiver<bool>,
+        out: mpsc::UnboundedSender<Frame>,
+    ) {
+        let outcome = match benchmark {
+            Benchmark::Worker(model) => match fixture(id, model.capability) {
+                Ok((job, fds)) => self.execute(job, fds, &mut cancel, &out, Some(model)).await,
+                Err(error) => Err(error),
+            },
+            Benchmark::Legacy {
+                supervisor,
+                model,
+                runtime,
+            } => {
+                let operation = supervisor.control_benchmark(&model, &runtime);
+                let outcome = tokio::select! {
+                    result = tokio::time::timeout(Duration::from_secs(150), operation) =>
+                        result.unwrap_or_else(|_| Err(Failure::internal("timeout"))),
+                    () = until_cancelled(&mut cancel) => Err(Failure::new(ErrorName::Cancelled, "cancelled")),
+                };
+                outcome.map(|result| {
+                    let _ = out.send(Frame::new(Message::Done { id, result }));
+                })
+            }
+        };
+        if let Err(failure) = outcome {
+            let _ = out.send(Frame::new(Message::Failed { id, failure }));
+        }
+    }
+}
+
+fn fixture(id: u64, capability: Capability) -> Result<(Job, Vec<OwnedFd>), Failure> {
+    let mut job = Job {
+        id,
+        capability,
+        caller: Caller::system("settings"),
+        priority: Priority::Interactive,
+        options: Map::new(),
+        texts: Vec::new(),
+        target: None,
+        input: None,
+        timeout_ms: 120_000,
+        keep_warm_seconds: 0,
+    };
+    let assets: Option<(&[u8], &str)> = match capability {
+        Capability::Ocr => Some((
+            include_bytes!("../../workers/onnx/tests/fixtures/ocr-page.png"),
+            "encoded",
+        )),
+        Capability::VisionDetect | Capability::VisionLabels => Some((
+            include_bytes!("../../workers/onnx/tests/fixtures/photo-dog-cat.jpg"),
+            "encoded",
+        )),
+        Capability::RemoveBackground => Some((
+            include_bytes!("../../workers/onnx/tests/fixtures/matte-disc.png"),
+            "encoded",
+        )),
+        Capability::Transcription => Some((include_bytes!("../supervisor/benchmark.wav"), "wav")),
+        Capability::Embeddings | Capability::Speech | Capability::Translation => {
+            job.texts
+                .push("A walk through the park on a sunny day.".into());
+            if capability == Capability::Translation {
+                job.target = Some("fr".into());
+            }
+            None
+        }
+    };
+    if let Some((bytes, format)) = assets {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+        let failure = |_| Failure::internal("benchmark fixture unavailable");
+        let fd = memfd_create(
+            "ai-benchmark",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(failure)?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes)
+            .map_err(|_| Failure::internal("benchmark fixture unavailable"))?;
+        fcntl_add_seals(
+            &file,
+            SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+        )
+        .map_err(failure)?;
+        job.input = Some(Input {
+            format: format.into(),
+            bytes: bytes.len() as u64,
+            width: None,
+            height: None,
+            stride: None,
+            channels: None,
+        });
+        Ok((job, vec![file.into()]))
+    } else {
+        Ok((job, Vec::new()))
+    }
+}
+
+pub(super) fn units(capability: Capability, result: &Map<String, Value>) -> (f64, &'static str) {
+    match capability {
+        Capability::Ocr => (
+            result
+                .get("lines")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len) as f64,
+            "lines/s",
+        ),
+        Capability::Embeddings | Capability::Translation => (1.0, "texts/s"),
+        Capability::Speech | Capability::Transcription => (
+            result
+                .get("duration_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or_default()
+                / 1000.0,
+            "× realtime",
+        ),
+        _ => (1.0, "images/s"),
+    }
+}
+
+pub(crate) fn result(
+    model: &str,
+    runtime: &str,
+    load: Duration,
+    first: Duration,
+    peak: Option<u64>,
+    throughput: f64,
+    unit: &str,
+) -> Map<String, Value> {
+    let millis = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+    Map::from_iter([
+        ("model".into(), json!(model)),
+        ("runtime".into(), json!(runtime)),
+        ("ok".into(), json!(true)),
+        ("load_ms".into(), json!(millis(load))),
+        ("first_result_ms".into(), json!(millis(first))),
+        ("total_ms".into(), json!(millis(load.saturating_add(first)))),
+        ("peak_memory_mib".into(), json!(peak.unwrap_or_default())),
+        ("throughput".into(), json!(throughput)),
+        ("unit".into(), json!(unit)),
+    ])
+}

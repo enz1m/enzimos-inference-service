@@ -22,6 +22,20 @@
 mod frame;
 mod message;
 
+/// Maximum UTF-8 bytes accepted by Text.Transform.
+pub const MAX_TRANSFORM_BYTES: usize = 8192;
+/// Maximum UTF-8 bytes in a transform result or snapshot.
+pub const MAX_TRANSFORM_OUTPUT: usize = 16384;
+/// Accepted Text.Transform task identifiers.
+pub const TRANSFORM_KINDS: [&str; 6] = [
+    "rewrite",
+    "proofread",
+    "summarize",
+    "friendlier",
+    "more_formal",
+    "shorter",
+];
+
 pub use frame::{AsyncChannel, Channel, Error, Frame, MAX_FDS, MAX_FRAME};
 pub use message::*;
 

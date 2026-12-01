@@ -65,7 +65,7 @@
     <property name="Version" type="u" access="read"/>
     <!--
       GetCapabilities: one entry per capability id:
-        "ocr", "embeddings", "speech", "transcription", "translation",
+        "ocr", "embeddings", "text", "speech", "transcription", "translation",
         "vision.detect", "vision.labels", "image.remove-background".
       Unknown ids may appear in later versions; clients must ignore them.
       Each value:
@@ -147,6 +147,22 @@
     <property name="Version" type="u" access="read"/>
     <method name="EmbedText">
       <arg name="texts" type="as" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Text.Transform: rewrite, proofread, summarize, friendlier, more_formal,
+    or shorter. Only common options are accepted.
+    Request.PartialText carries coalesced snapshots of untrusted plain text.
+    Results: text s, model s, prompt_version u.
+  -->
+  <interface name="org.enzimos.AI1.Text">
+    <property name="Version" type="u" access="read"/>
+    <method name="Transform">
+      <arg name="text" type="s" direction="in"/>
+      <arg name="kind" type="s" direction="in"/>
       <arg name="options" type="a{sv}" direction="in"/>
       <arg name="request" type="o" direction="out"/>
     </method>
@@ -300,6 +316,9 @@
         phase: queued | consent | loading | running
         fraction: 0..1 within the phase, or -1 when unknown.
       -->
+      <signal name="PartialText">
+        <arg name="text" type="s"/>
+      </signal>
       <signal name="Progress">
         <arg name="phase" type="s"/>
         <arg name="fraction" type="d"/>

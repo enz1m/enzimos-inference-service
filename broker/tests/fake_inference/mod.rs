@@ -85,6 +85,9 @@ fn result(job: &Job, input: &[u8]) -> (Map<String, Value>, Vec<OwnedFd>) {
         Capability::Translation => {
             json!({"translations": job.texts, "source": "en", "target": job.target, "model": "fake-mt"})
         }
+        Capability::Text => {
+            json!({"text": "Transformed text", "model": "fixture", "prompt_version": 1})
+        }
         Capability::Speech => {
             json!({"sample_rate": 24000, "duration_ms": 10, "voice": "fake", "model": "fake-tts"})
         }

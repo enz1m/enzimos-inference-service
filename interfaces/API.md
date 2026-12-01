@@ -19,6 +19,7 @@ from the XML.
 |---|---|---|
 | `ocr` | `OCR.Recognize` | PP-OCRv5 mobile, English |
 | `embeddings` | `Embeddings.EmbedText` | text embedding model, English |
+| `text` | `Text.Transform` | configured local Assistant model |
 | `speech` | `Speech.Synthesize` | English voice |
 | `transcription` | `Transcription.Transcribe` | the existing speech model |
 | `translation` | `Translation.Translate` | not installed by default |
@@ -52,6 +53,20 @@ implementation.
 
 Only the unique bus name that created a request may call it or receive its
 signals.
+
+### Writing Tools
+
+`Text.Transform(s text, s kind, a{sv} options) → o request` accepts
+`rewrite`, `proofread`, `summarize`, `friendlier`, `more_formal` or
+`shorter`. It accepts the common options. Keep-warm is advisory and does
+not extend the lifetime of the isolated text process.
+
+`Request.PartialText(s text)` carries a bounded series of full snapshots
+of the generated text so far. Replace the previous preview with each
+snapshot. The terminal success has the complete `text`, the `model` id
+and the `prompt_version` (u). Treat all output as untrusted plain text.
+The service uses the local chat model and runtime selected for Assistant.
+An occupied engine or insufficient headroom returns `Busy`.
 
 ## Errors
 
@@ -111,6 +126,7 @@ Returned in `GetCapabilities()[id]["limits"]` and enforced before decoding.
 |---|---|
 | ocr, vision.*, image.remove-background | `max_encoded_bytes` 32 MiB; `max_pixels` 40,000,000 (decoded; header-checked); `max_side` 16384; raw `stride*height` ≤ 160 MiB; `timeout_ms` default 30 s, max 120 s |
 | embeddings | `max_texts` 256; `max_text_bytes` 8 KiB; `max_total_bytes` 512 KiB; `max_inline_texts` 64 |
+| text | `max_text_bytes` 8 KiB; `max_result_bytes` 16 KiB; up to 512 output tokens; `timeout_ms` default and max 120 s |
 | speech | `max_text_bytes` 4 KiB; `sample_rate` 24000; at most 10 min of audio |
 | transcription | `max_encoded_bytes` 25 MiB; `max_seconds` 120 for apps, 600 for the Shell; `timeout_ms` max 300 s |
 | translation | `max_segments` 128; `max_total_bytes` 64 KiB |

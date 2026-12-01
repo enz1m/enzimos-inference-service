@@ -38,6 +38,17 @@ fn inference_failure(failure: Option<String>, fallback: &str) -> Failure {
     }
 }
 
+fn control_failure(error: Failure) -> enzimos_ai_ipc::Failure {
+    use enzimos_ai_ipc::{ErrorName, Failure as ControlFailure};
+    match error {
+        Failure::Bad(message) => ControlFailure::new(ErrorName::InvalidInput, message),
+        Failure::Conflict(message) => ControlFailure::busy(message, 1000),
+        Failure::Unavailable(message) => ControlFailure::new(ErrorName::Internal, message),
+        Failure::ModelLoad(reason) => ControlFailure::internal(reason),
+        Failure::Closed => ControlFailure::new(ErrorName::Cancelled, "cancelled"),
+    }
+}
+
 fn bad(m: impl Into<String>) -> Failure {
     Failure::Bad(m.into())
 }
@@ -116,6 +127,8 @@ pub struct Supervisor {
     uid: u32,
     /// Wakes the monitor as soon as a worker starts.
     started: tokio::sync::Notify,
+    idle_policy: Mutex<std::sync::Weak<crate::scheduler::Scheduler>>,
+    writing_tools_preempt: tokio::sync::Notify,
 }
 
 const IDLE_MEMORY_RESERVE_MIB: f64 = 768.0;
@@ -145,6 +158,7 @@ use process::{driver_ram_mib, spawn};
 pub(crate) use process::{harden, rss_mib};
 mod benchmark;
 mod speech;
+mod writing_tools;
 
 /// Decrements the job count however the request ends, including cancellation.
 struct Job<'a>(&'a Supervisor);
@@ -261,6 +275,8 @@ impl Supervisor {
             preferences: Mutex::new(preferences),
             uid: unsafe { libc::getuid() },
             started: tokio::sync::Notify::new(),
+            idle_policy: Mutex::new(std::sync::Weak::new()),
+            writing_tools_preempt: tokio::sync::Notify::new(),
         }))
     }
 
@@ -335,15 +351,25 @@ impl Supervisor {
 
     /// Load `model`, falling back from a GPU backend to CPU if it cannot start.
     pub async fn start(&self, engine: &mut Engine, model: &str) -> Result<(), Failure> {
+        self.start_on(engine, model, None).await
+    }
+
+    async fn start_on(
+        &self,
+        engine: &mut Engine,
+        model: &str,
+        runtime: Option<&str>,
+    ) -> Result<(), Failure> {
         let alive = engine
             .child
             .as_mut()
             .is_some_and(|c| c.try_wait().ok().flatten().is_none());
-        if alive && self.state.lock().unwrap().loaded.as_deref() == Some(model) {
+        if runtime.is_none() && alive && self.state.lock().unwrap().loaded.as_deref() == Some(model)
+        {
             return Ok(());
         }
         self.stop(engine).await;
-        let (config, hw) = {
+        let (mut config, hw) = {
             let s = self.state.lock().unwrap();
             (s.config.clone(), s.hw.clone())
         };
@@ -358,10 +384,13 @@ impl Supervisor {
         {
             return Err(unavailable("model file changed since it was verified"));
         }
+        if let Some(runtime) = runtime {
+            config["backend"] = json!(runtime);
+        }
         let plan = execution_plan(&config, model, &hw).map_err(bad)?;
         let selected = plan["backend"].as_str().unwrap_or("cpu").to_owned();
         let mut candidates = vec![selected.clone()];
-        if selected != "cpu" {
+        if selected != "cpu" && runtime.is_none() {
             candidates.push("cpu".into());
         }
         let cpus = self.worker_cpus();
@@ -733,6 +762,7 @@ impl Supervisor {
         let Ok(_job) = self.admit() else {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         };
+        self.writing_tools_preempt.notify_waiters();
         let cli = plan.cli().to_owned();
         let mut engine = self.engine.lock().await;
         self.stop(&mut engine).await;
@@ -855,6 +885,13 @@ impl Supervisor {
                 }
                 (over, policy::get_u64(&s.config, "idle_seconds", 60))
             };
+            let idle_seconds = self
+                .idle_policy
+                .lock()
+                .unwrap()
+                .upgrade()
+                .map(|scheduler| scheduler.idle_grace_seconds())
+                .unwrap_or(idle_seconds);
             if over {
                 self.kill_worker();
                 // Reap the killed worker and remove its socket when no job holds the engine.
@@ -879,6 +916,58 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// Shares the scheduler's idle grace with the legacy Chat runtime.
+    pub fn set_idle_policy(&self, scheduler: std::sync::Weak<crate::scheduler::Scheduler>) {
+        *self.idle_policy.lock().unwrap() = scheduler;
+    }
+
+    pub(crate) async fn control_preference(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<Value, enzimos_ai_ipc::Failure> {
+        let revision = self.preferences.lock().unwrap().revision.clone();
+        let body = Map::from_iter([
+            ("schema_version".into(), json!(1)),
+            ("revision".into(), json!(revision)),
+            ("preferences".into(), json!({key: value})),
+        ]);
+        match self.configure(&body).await {
+            Ok(Some((200, _))) => Ok(json!({})),
+            Ok(Some((409, message))) => Err(enzimos_ai_ipc::Failure::busy(
+                message["error"].as_str().unwrap_or("inference busy"),
+                1000,
+            )),
+            Err(error) => Err(control_failure(error)),
+            _ => Err(enzimos_ai_ipc::Failure::internal("internal")),
+        }
+    }
+
+    pub(crate) fn control_models(&self, service: Option<&str>) -> Vec<Value> {
+        let state = self.state.lock().unwrap();
+        let config = &state.config;
+        config["models"].as_object().into_iter().flatten().filter_map(|(id, model)| {
+            let speech = policy::kind(config, id) == "speech";
+            let services: &[&str] = if speech { &["transcription", "dictation"] } else { &["chat"] };
+            if service.is_some_and(|s| !services.contains(&s)) {
+                return None;
+            }
+            let default = if speech { "default_speech_model" } else { "default_model" };
+            let runtimes = if speech {
+                vec!["cpu".to_owned()]
+            } else {
+                config["runtimes"].as_object().into_iter().flatten().map(|(key, _)| key.clone()).collect()
+            };
+            let source = if model["path"].as_str().is_some_and(|path| path.starts_with("/usr/")) { "system" } else { "user" };
+            Some(json!({
+                "id": id, "title": model["title"].as_str().unwrap_or(id),
+                "services": services, "installed": true, "downloadable": false, "source": source,
+                "selected_for": if config[default] == *id { services } else { &[] },
+                "runtimes": runtimes, "removable": false,
+            }))
+        }).collect()
     }
 
     async fn configure(&self, body: &Map<String, Value>) -> Result<Option<(u16, Value)>, Failure> {

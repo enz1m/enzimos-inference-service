@@ -12,6 +12,14 @@ fn main() {
     if std::env::var("FAKE_MODE").as_deref() == Ok("fail") {
         std::process::exit(1);
     }
+    if let Some(output) = args.iter().position(|arg| arg == "-of") {
+        std::fs::write(
+            format!("{}.json", args[output + 1]),
+            r#"{"transcription":[{"text":"Voice fixture"}]}"#,
+        )
+        .expect("write fixture transcript");
+        return;
+    }
     let socket = args
         .iter()
         .position(|a| a == "--host")
@@ -68,6 +76,27 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_millis(delay));
         let request = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+        if request["stream"] == true
+            && request["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("in the source language."))
+        {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            let pieces = [
+                "data: {\"choices\":[{\"delta\":{\"content\":\"A clearer \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"sentence.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ];
+            for piece in pieces {
+                let (head, tail) = piece.split_at(18);
+                for part in [head, tail] {
+                    let _ = write!(stream, "{:x}\r\n{part}\r\n", part.len());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(160));
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+            continue;
+        }
         if request["messages"][1]["content"] == "rejected by native" {
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}");
             continue;

@@ -22,6 +22,7 @@ fn title(capability: Capability) -> &'static str {
     match capability {
         Capability::Ocr => "Text recognition",
         Capability::Embeddings => "Text embeddings",
+        Capability::Text => "Writing Tools",
         Capability::Speech => "Speech synthesis",
         Capability::Transcription => "Transcription",
         Capability::Translation => "Translation",
@@ -43,6 +44,8 @@ fn limits(capability: Capability) -> Value {
         Capability::Embeddings => json!({
             "max_texts": 256, "max_text_bytes": 8192, "max_total_bytes": 512 * 1024,
             "max_inline_texts": 64}),
+        Capability::Text => json!({"max_text_bytes": enzimos_ai_ipc::MAX_TRANSFORM_BYTES,
+            "max_result_bytes": enzimos_ai_ipc::MAX_TRANSFORM_OUTPUT, "timeout_ms": 120_000, "max_timeout_ms": 120_000}),
         Capability::Speech => {
             json!({"max_text_bytes": 4096, "sample_rate": 24_000, "max_seconds": 600})
         }
@@ -67,6 +70,11 @@ impl Scheduler {
             "GetCapabilities" => Ok(self.capabilities(args)),
             "ListServices" => Ok(self.list_services()),
             "ListModels" => Ok(self.list_models(args)),
+            "SelectModel" | "SetRuntime"
+                if args.get("service").and_then(Value::as_str) == Some("chat") =>
+            {
+                self.control_chat(method, args).await
+            }
             "SelectModel" => self.select_model(args),
             "SetRuntime" => self.set_runtime(args),
             "SetServiceEnabled" => self.set_enabled(args),
@@ -79,15 +87,22 @@ impl Scheduler {
             "InstallModel" | "AddLocalModel" => Err(unsupported(
                 "model management is not available on this path",
             )),
-            // TODO: run the fixture input through a temporary lane and report
-            // load/first-result time and memory.peak.
-            "Benchmark" => Err(unsupported("benchmarks are not available in this build")),
+            "Benchmark" => Err(unsupported("benchmarks require a job channel")),
             // Grants and activity are the broker's.
             _ => Err(unsupported("unknown control method")),
         }
     }
 
     fn state_of(&self, inner: &Inner, capability: Capability) -> &'static str {
+        if capability == Capability::Text {
+            return if inner.services.choices.disabled.contains(capability.id()) {
+                "disabled"
+            } else if self.writing_tools_model().is_some() {
+                "ready"
+            } else {
+                "unavailable"
+            };
+        }
         if capability == Capability::Transcription
             && self.transcription_model().is_some()
             && !inner.services.choices.disabled.contains(capability.id())
@@ -133,6 +148,11 @@ impl Scheduler {
                 entry["model"] = json!({"id": model.id, "title": model.title,
                                         "license": model.license, "bytes": model.bytes()});
             }
+            if capability == Capability::Text
+                && let Some(id) = self.writing_tools_model()
+            {
+                entry["model"] = json!({"id": id, "title": id});
+            }
             out.insert(capability.id().into(), entry);
         }
         Value::Object(out)
@@ -144,6 +164,19 @@ impl Scheduler {
         let inner = lock(&self.inner);
         for capability in Capability::ALL {
             let id = capability.id();
+            if capability == Capability::Text {
+                let mut entry = services
+                    .iter()
+                    .find(|row| row["id"] == "chat")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"runtimes": [], "languages": []}));
+                entry["id"] = json!(id);
+                entry["title"] = json!(title(capability));
+                entry["state"] = json!(self.state_of(&inner, capability));
+                entry["enabled"] = json!(!inner.services.choices.disabled.contains(id));
+                services.push(entry);
+                continue;
+            }
             let model = Self::select(&inner, capability).ok();
             let external = (capability == Capability::Transcription && model.is_none())
                 .then(|| self.transcription_model())
@@ -205,7 +238,14 @@ impl Scheduler {
     }
 
     fn list_models(&self, args: &Map<String, Value>) -> Value {
-        let service = args.get("service").and_then(Value::as_str);
+        let service = args
+            .get("options")
+            .and_then(|options| options.get("service"))
+            .or_else(|| args.get("service"))
+            .and_then(Value::as_str);
+        let legacy = self
+            .legacy()
+            .map_or_else(Vec::new, |legacy| legacy.control_models(service));
         let offers = super::model_jobs::offers();
         let inner = lock(&self.inner);
         let mut out: Vec<Value> = inner
@@ -214,6 +254,7 @@ impl Scheduler {
             .filter(|m| service.is_none_or(|s| s == m.capability.id()))
             .map(|m| Self::model_entry(&inner, m))
             .collect();
+        out.extend(legacy);
         for offer in offers {
             let installed = inner
                 .models
@@ -233,6 +274,24 @@ impl Scheduler {
             }));
         }
         Value::Array(out)
+    }
+
+    async fn control_chat(
+        &self,
+        method: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, Failure> {
+        let supervisor = self
+            .legacy()
+            .ok_or_else(|| unsupported("chat engine unavailable"))?;
+        let (key, value) = if method == "SetRuntime" {
+            ("backend", arg_str(args, "runtime")?)
+        } else {
+            ("default_model", arg_str(args, "model")?)
+        };
+        let result = supervisor.control_preference(key, value).await?;
+        self.emit(&["services", "models"]);
+        Ok(result)
     }
 
     fn select_model(&self, args: &Map<String, Value>) -> Result<Value, Failure> {
@@ -263,7 +322,11 @@ impl Scheduler {
     fn set_runtime(&self, args: &Map<String, Value>) -> Result<Value, Failure> {
         let service = arg_str(args, "service")?;
         let runtime = arg_str(args, "runtime")?;
-        // TODO: "chat" runtimes stay on the HTTP preferences path for now.
+        if service == Capability::Text.id() {
+            return Err(unsupported(
+                "Writing Tools uses the Assistant's local runtime",
+            ));
+        }
         worker_service(service).ok_or_else(|| unsupported("service not managed here"))?;
         if !matches!(runtime, "auto" | "cpu") {
             return Err(unsupported("runtime not installed for this service"));

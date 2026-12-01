@@ -252,6 +252,8 @@ pub const EMBEDDINGS: &Fields = &[
     ("vectors_fd", Ty::H),
     ("truncated", Ty::Ab),
 ];
+/// `Text.Transform` results.
+pub const TEXT: &Fields = &[("text", Ty::S), ("model", Ty::S), ("prompt_version", Ty::U)];
 /// `Speech.Synthesize` results.
 pub const SPEECH: &Fields = &[
     ("sample_rate", Ty::U),

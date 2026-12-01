@@ -26,6 +26,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum JobEvent {
     /// Progress.
     Progress(Phase, f64),
+    /// Generated text so far.
+    PartialText(String),
     /// Success; `h` keys index the descriptors.
     Done(Map<String, Value>, Vec<OwnedFd>),
     /// Failure.
@@ -78,6 +80,13 @@ impl Conn {
             } => {
                 if let Some(tx) = lock(&self.jobs).get(&id) {
                     let _ = tx.send(JobEvent::Progress(phase, fraction));
+                }
+            }
+            Message::PartialText { id, text } => {
+                if text.len() <= enzimos_ai_ipc::MAX_TRANSFORM_OUTPUT
+                    && let Some(tx) = lock(&self.jobs).get(&id)
+                {
+                    let _ = tx.send(JobEvent::PartialText(text));
                 }
             }
             Message::Done { id, result } => {
@@ -250,9 +259,19 @@ impl Inference {
 
     /// Cancels a job. Best effort and idempotent.
     pub async fn cancel(&self, id: u64) {
+        self.send_cancel(id, true).await;
+    }
+
+    pub(crate) async fn cancel_control(&self, id: u64) {
+        self.send_cancel(id, false).await;
+    }
+
+    async fn send_cancel(&self, id: u64, detach: bool) {
         let conn = self.conn.lock().await.clone();
         if let Some(conn) = conn {
-            lock(&conn.jobs).remove(&id);
+            if detach {
+                lock(&conn.jobs).remove(&id);
+            }
             let _ = conn.send(Frame::new(Message::Cancel { id })).await;
         }
     }

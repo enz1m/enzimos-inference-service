@@ -199,6 +199,7 @@ async fn serve_channel(
             pidfd: pidfd.map(Arc::new),
         },
         owner: format!("p2p{}", core.next_id()),
+        closed: tokio::sync::watch::channel(false).0,
     });
     let guid = zbus::Guid::generate();
     let builder = zbus::connection::Builder::unix_stream(stream)
@@ -211,6 +212,7 @@ async fn serve_channel(
     log(&format!("trusted channel open: {}", role.name()));
     core.add_trusted(Arc::clone(&peer), conn.clone());
     let _ = tokio::task::spawn_blocking(move || wait_hangup(&watch)).await;
+    peer.closed.send_replace(true);
     core.owner_left(&conn, &peer.owner).await;
     log(&format!("trusted channel closed: {}", role.name()));
     Ok(())

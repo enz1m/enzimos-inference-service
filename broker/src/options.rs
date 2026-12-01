@@ -83,6 +83,7 @@ pub enum InputSpec {
 /// Default and maximum `timeout_ms`.
 pub fn timeouts(cap: Capability) -> (u32, u32) {
     match cap {
+        Capability::Text => (120_000, 120_000),
         Capability::Speech => (120_000, 600_000),
         Capability::Transcription => (120_000, 300_000),
         _ => (30_000, 120_000),
@@ -111,6 +112,10 @@ pub fn limits(cap: Capability, class: Class) -> Map<String, J> {
             "max_texts": 256, "max_text_bytes": 8192,
             "max_total_bytes": 524_288, "max_inline_texts": 64,
         }),
+        Capability::Text => json!({
+            "max_text_bytes": enzimos_ai_ipc::MAX_TRANSFORM_BYTES,
+            "max_result_bytes": enzimos_ai_ipc::MAX_TRANSFORM_OUTPUT,
+        }),
         Capability::Speech => json!({
             "max_text_bytes": 4096, "sample_rate": 24000, "max_seconds": 600,
         }),
@@ -122,7 +127,7 @@ pub fn limits(cap: Capability, class: Class) -> Map<String, J> {
     if let Some(m) = m.as_object_mut() {
         m.insert("timeout_ms".into(), json!(default_timeout));
         m.insert("max_timeout_ms".into(), json!(max_timeout));
-        m.insert("max_result_bytes".into(), json!(4 * MIB));
+        m.entry("max_result_bytes").or_insert(json!(4 * MIB));
         m.insert("max_output_fd_bytes".into(), json!(256 * MIB));
     }
     match m {
@@ -155,6 +160,7 @@ fn keys(cap: Capability) -> &'static [&'static str] {
             "format", "width", "height", "stride", "region", "output", "crop",
         ],
         Capability::Embeddings => &["kind", "output"],
+        Capability::Text => &[],
         Capability::Speech => &["voice", "rate"],
         Capability::Transcription => &[
             "format",
@@ -463,6 +469,7 @@ pub fn parse(
                 )?),
             );
         }
+        Capability::Text => {}
         Capability::Speech => {
             if let Some(voice) = o.s("voice")? {
                 if voice.is_empty()
@@ -620,6 +627,14 @@ pub fn texts(
                 && texts.len() > 64
             {
                 return Err(too_large("more than max_inline_texts; use output=fd"));
+            }
+        }
+        Capability::Text => {
+            if texts.len() != 1 || texts[0].trim().is_empty() {
+                return Err(invalid("one nonempty text is required"));
+            }
+            if total > enzimos_ai_ipc::MAX_TRANSFORM_BYTES {
+                return Err(too_large("text over max_text_bytes"));
             }
         }
         Capability::Speech => {

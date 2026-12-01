@@ -133,10 +133,12 @@
 
     <!--
       Benchmark: measure a service's selected (or given) model on a runtime
-      with a built-in fixture input. Returns a Job; its result holds:
+      with a built-in fixture input. An already-loaded worker reports
+      load_ms = 0. Chat measures a cold load and does not fall back if an
+      explicit runtime cannot load the model. Returns a Job; its result holds:
         runtime s, model s, ok b, load_ms u, first_result_ms u,
         total_ms u, peak_memory_mib u, throughput d, unit s
-        (unit: "lines/s", "texts/s", "x realtime", "images/s").
+        (unit: "lines/s", "texts/s", "× realtime", "images/s", "tokens/s").
       options: model (s)
     -->
     <method name="Benchmark">
