@@ -1,0 +1,343 @@
+{
+  "_note": "Catalog v2 source for ai.enzim.dev/v2. Pins from M4 workers/README.md (2026-12-01). memory values are workstation-measured peaks + 25% (requalify on the Surface); qualification is empty until Surface runs. Build with build-catalog.py; never sign with the archive key.",
+  "offers": [
+    {
+      "id": "pp-ocrv5-mobile-en",
+      "revision": 1,
+      "title": "Text recognition (English)",
+      "description": "PP-OCRv5 mobile detection and English recognition",
+      "capabilities": [
+        "ocr"
+      ],
+      "profile": "ocr-ppocr-v5",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "scripts": [
+        "Latn"
+      ],
+      "files": [
+        {
+          "role": "det",
+          "name": "det.onnx",
+          "bytes": 4826518,
+          "sha256": "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+          "upstream": "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx"
+        },
+        {
+          "role": "rec",
+          "name": "rec.onnx",
+          "bytes": 7848423,
+          "sha256": "b5f833dfc5d0eb71da397b4efa06ebeee9b431b690a47d6af40d77d8eabc557f",
+          "upstream": "https://huggingface.co/PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx/resolve/3fafbc3b5dcf93dd72add9f48368be8a3a2cd33b/inference.onnx"
+        },
+        {
+          "role": "dict",
+          "name": "rec.yml",
+          "bytes": 3964,
+          "sha256": "27e91d0582f40168aa218303c76e184bc78fa7a5d105aad0cfbad8458b441067",
+          "upstream": "https://huggingface.co/PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx/resolve/3fafbc3b5dcf93dd72add9f48368be8a3a2cd33b/inference.yml"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "attribution": "PP-OCRv5 by PaddlePaddle (Baidu), Apache License 2.0",
+      "source_url": "https://github.com/PaddlePaddle/PaddleOCR",
+      "memory": {
+        "resident_mib": 66,
+        "peak_mib": 800,
+        "threads": 2
+      },
+      "_memory": "measured memory.peak + 25% on the workstation, 2 cores (workers/README.md); requalify on the Surface",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "ocr"
+      ]
+    },
+    {
+      "id": "bge-small-en-v1.5",
+      "revision": 1,
+      "title": "Text embeddings (English)",
+      "description": "BGE small English v1.5 sentence embeddings, 384 dimensions",
+      "capabilities": [
+        "embeddings"
+      ],
+      "profile": "embed-bert-cls",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "files": [
+        {
+          "role": "model",
+          "name": "model.onnx",
+          "bytes": 133093490,
+          "sha256": "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35",
+          "upstream": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/onnx/model.onnx"
+        },
+        {
+          "role": "vocab",
+          "name": "vocab.txt",
+          "bytes": 231508,
+          "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+          "upstream": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/vocab.txt"
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://opensource.org/license/mit",
+      "attribution": "BGE by the Beijing Academy of Artificial Intelligence (BAAI), MIT License",
+      "source_url": "https://huggingface.co/BAAI/bge-small-en-v1.5",
+      "memory": {
+        "resident_mib": 216,
+        "peak_mib": 420,
+        "threads": 2
+      },
+      "_memory": "measured memory.peak + 25% on the workstation, 2 cores (workers/README.md); requalify on the Surface",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "embeddings"
+      ]
+    },
+    {
+      "id": "d-fine-s-coco",
+      "revision": 1,
+      "title": "Object detection",
+      "description": "D-FINE small object detector, 80 COCO classes",
+      "capabilities": [
+        "vision.detect"
+      ],
+      "profile": "detect-dfine",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "files": [
+        {
+          "role": "model",
+          "name": "model.onnx",
+          "bytes": 41535197,
+          "sha256": "cd8a49a945feda6d28c6304ae8ae85c2759ba1d78a5a83a22c5ce8db82ef7238",
+          "upstream": "https://huggingface.co/onnx-community/dfine_s_coco-ONNX/resolve/a3cf03147a9b86c78475139115c8ac142577352d/onnx/model.onnx"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 6656,
+          "sha256": "9338ef3863d6e95627d4ab06009fa85b1dd523b346b5c3595de2b08862136e99",
+          "upstream": "https://huggingface.co/onnx-community/dfine_s_coco-ONNX/resolve/a3cf03147a9b86c78475139115c8ac142577352d/config.json"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "attribution": "D-FINE by Peterande et al. (ustc-community/dfine-small-coco), Apache License 2.0",
+      "source_url": "https://github.com/Peterande/D-FINE",
+      "memory": {
+        "resident_mib": 117,
+        "peak_mib": 270,
+        "threads": 2
+      },
+      "_memory": "measured memory.peak + 25% on the workstation, 2 cores (workers/README.md); requalify on the Surface",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "vision.detect"
+      ]
+    },
+    {
+      "id": "mobilenetv4-conv-medium-in1k",
+      "revision": 1,
+      "title": "Image labels",
+      "description": "MobileNetV4 medium image classifier, 1000 ImageNet classes",
+      "capabilities": [
+        "vision.labels"
+      ],
+      "profile": "labels-imagenet",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "files": [
+        {
+          "role": "model",
+          "name": "model.onnx",
+          "bytes": 38790007,
+          "sha256": "f67257da6f91c00cd1d063a61a377718f004305c1299360a5c077e4c2b02b67a",
+          "upstream": "https://huggingface.co/onnx-community/mobilenetv4_conv_medium.e500_r256_in1k/resolve/46483fa826d2e19a097d182e35d1988f51c2180b/onnx/model.onnx"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 69894,
+          "sha256": "a0090e6ae4a15aefd9c8e7cab0c4e410874affc9d8a3e9aedbf8939ce3a1a052",
+          "upstream": "https://huggingface.co/onnx-community/mobilenetv4_conv_medium.e500_r256_in1k/resolve/46483fa826d2e19a097d182e35d1988f51c2180b/config.json"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "attribution": "MobileNetV4 weights from timm (Ross Wightman), Apache License 2.0",
+      "source_url": "https://huggingface.co/timm/mobilenetv4_conv_medium.e500_r256_in1k",
+      "memory": {
+        "resident_mib": 136,
+        "peak_mib": 210,
+        "threads": 2
+      },
+      "_memory": "measured memory.peak + 25% on the workstation, 2 cores (workers/README.md); requalify on the Surface",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "vision.labels"
+      ]
+    },
+    {
+      "id": "isnet-general-use",
+      "revision": 1,
+      "title": "Background removal",
+      "description": "IS-Net general-use salient-object matting (DIS) for cutouts",
+      "capabilities": [
+        "image.remove-background"
+      ],
+      "profile": "matte-isnet",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "files": [
+        {
+          "role": "model",
+          "name": "isnet-general-use.onnx",
+          "bytes": 178648008,
+          "sha256": "60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a",
+          "upstream": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "attribution": "IS-Net (DIS) by Xuebin Qin et al., Apache License 2.0; ONNX export by rembg (MIT)",
+      "source_url": "https://github.com/xuebinqin/DIS",
+      "memory": {
+        "resident_mib": 412,
+        "peak_mib": 960,
+        "threads": 2
+      },
+      "_memory": "measured memory.peak + 25% on the workstation, 2 cores (workers/README.md); requalify on the Surface",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "image.remove-background"
+      ]
+    },
+    {
+      "id": "u2netp",
+      "revision": 1,
+      "title": "Background removal (small)",
+      "description": "U2-Net small salient-object segmentation",
+      "capabilities": [
+        "image.remove-background"
+      ],
+      "profile": "matte-u2net",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "files": [
+        {
+          "role": "model",
+          "name": "u2netp.onnx",
+          "bytes": 4574861,
+          "sha256": "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
+          "upstream": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "attribution": "U-2-Net by Xuebin Qin et al., Apache License 2.0",
+      "source_url": "https://github.com/xuebinqin/U-2-Net",
+      "memory": {
+        "resident_mib": 48,
+        "peak_mib": 380,
+        "threads": 2
+      },
+      "_memory": "measured memory.peak + 25% on the workstation, 2 cores (workers/README.md); requalify on the Surface",
+      "quality": "basic",
+      "qualification": [],
+      "default_for": []
+    },
+    {
+      "id": "piper-en-us-ljspeech-medium",
+      "revision": 1,
+      "title": "English voice (LJ Speech)",
+      "description": "Piper medium-quality US English voice",
+      "capabilities": [
+        "speech"
+      ],
+      "profile": "tts-piper",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "files": [
+        {
+          "role": "model",
+          "name": "voice.onnx",
+          "bytes": 63531379,
+          "sha256": "6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22",
+          "upstream": "https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx"
+        },
+        {
+          "role": "config",
+          "name": "voice.onnx.json",
+          "bytes": 4972,
+          "sha256": "141d612cc0a95ed7efc1ca936b845c2364967f2e9217c5dbfcf69fc4d6c65860",
+          "upstream": "https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json"
+        },
+        {
+          "role": "lexicon",
+          "name": "cmudict.dict",
+          "bytes": 3618488,
+          "sha256": "81917843c7f44ce2b094ac63873c2c7a4cf802040792c455ba3ca406891c3d22",
+          "upstream": "https://raw.githubusercontent.com/cmusphinx/cmudict/74790861f652b15e4ac49015a90074ad62a27690/cmudict.dict"
+        }
+      ],
+      "license": "MIT AND BSD-2-Clause",
+      "license_url": "https://opensource.org/license/mit",
+      "attribution": "Piper voice by Michael Hansen (rhasspy), MIT License; trained on the public-domain LJ Speech dataset; CMU Pronouncing Dictionary, BSD-style license",
+      "source_url": "https://github.com/rhasspy/piper",
+      "memory": {
+        "resident_mib": 178,
+        "peak_mib": 320,
+        "threads": 2
+      },
+      "_memory": "measured memory.peak + 25% on the workstation, 2 cores (workers/README.md); requalify on the Surface",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "speech"
+      ]
+    }
+  ],
+  "revoked": []
+}

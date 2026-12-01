@@ -1,0 +1,33 @@
+[package]
+name = "enzimos-ai-onnx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "Confined ONNX Runtime worker host for the enzimOS AI services (OCR, embeddings, vision, background removal, speech)."
+
+[dependencies]
+enzimos-ai-ipc = { path = "../../crates/ai-ipc" }
+enzimos-ai-confine = { path = "../confine" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "mm", "process", "pipe", "param", "event", "net"] }
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+libc = "0.2"
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"

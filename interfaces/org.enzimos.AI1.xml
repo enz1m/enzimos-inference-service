@@ -1,0 +1,313 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  SPDX-License-Identifier: MIT
+
+  org.enzimos.AI1: on-device AI services for apps and the enzimOS Shell.
+  Interface version 1 (preview). See API.md next to this file for the
+  request lifecycle, limits, consent rules and the result dictionaries.
+
+  Bus name:  org.enzimos.AI1 on the session bus (owned by enzimos-ai-broker).
+             Flatpak apps need finish-args: talk-name=org.enzimos.AI1.
+  Object:    /org/enzimos/AI1
+  Requests:  /org/enzimos/AI1/request/SENDER/TOKEN, where SENDER is the
+             caller's unique name with the leading ':' removed and '.'
+             replaced by '_', and TOKEN is the handle_token option (or a
+             service-chosen token when omitted).
+
+  Every work method returns a Request object path immediately. The result
+  arrives as exactly one Response signal on that object, sent only to the
+  caller. A caller that subscribes late calls Request.GetResult().
+
+  Response codes: 0 success, 1 cancelled, 2 failed.
+  On failure results["error"] holds one of the error names below (without
+  the "org.enzimos.AI1.Error." prefix) and results["message"] a short
+  non-localized diagnostic. Calls refused before a request exists fail with
+  the D-Bus error of the same name.
+
+  Errors (org.enzimos.AI1.Error.*):
+    NotInstalled   No model is installed for the capability. results carry
+                   installable (b) and download_bytes (t) when a catalog
+                   offer exists.
+    Disabled       Local AI is turned off, or the capability is disabled in
+                   Settings.
+    Denied         The user declined, a grant was revoked, or the caller's
+                   identity could not be verified.
+    Unsupported    An option, option value, format or language is not
+                   supported. Unknown options always fail with this error.
+    InvalidInput   The fd type, seals, encoding or content is wrong, or a
+                   value is out of range.
+    TooLarge       The input or the result exceeds a limit from
+                   Capabilities.GetCapabilities()["limits"].
+    Busy           Quota, queue or memory headroom is exhausted. results carry
+                   retry_after_ms (u). The D-Bus error message is
+                   "retry_after_ms=N".
+    Cancelled      The caller or the system cancelled the request.
+    Internal       The worker failed (crash, timeout, out of memory) or
+                   another internal error. results carry reason (s).
+
+  Common options accepted by every work method:
+    handle_token       s  Token for the request path, [A-Za-z0-9_]{1,64}.
+    timeout_ms         u  Upper bound on the whole request (default and
+                          maximum are per capability, see limits).
+    keep_warm_seconds  u  Advisory: keep this capability's model loaded for
+                          up to N seconds (max 300) after the request. A
+                          request for another model or memory pressure
+                          overrides it.
+    parent_window      s  "wayland:HANDLE" from xdg-foreign, used to place a
+                          consent prompt over the caller's window.
+-->
+<node name="/org/enzimos/AI1">
+
+  <!-- Discovery. Never loads a model and never reveals other apps' activity. -->
+  <interface name="org.enzimos.AI1.Capabilities">
+    <property name="Version" type="u" access="read"/>
+    <!--
+      GetCapabilities: one entry per capability id:
+        "ocr", "embeddings", "speech", "transcription", "translation",
+        "vision.detect", "vision.labels", "image.remove-background".
+      Unknown ids may appear in later versions; clients must ignore them.
+      Each value:
+        state       s   ready | installable | unavailable | disabled | denied
+        version     u   interface version of the capability
+        languages   as  BCP 47 tags of installed models ("en" in v1)
+        quality     s   basic | standard | high
+        speed       s   fast | medium | slow (local benchmark when present)
+        model       a{sv} id s, title s, license s, bytes t (installed model)
+        download_bytes t  (state = installable)
+        limits      a{sv} see API.md "Limits"
+      options: capabilities (as) restricts the reply to those ids.
+    -->
+    <method name="GetCapabilities">
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="capabilities" type="a{sa{sv}}" direction="out"/>
+    </method>
+    <!--
+      KeepWarm: advisory hint that the caller will use a capability again
+      soon. Loads nothing by itself. seconds is clamped to 300; 0 clears the
+      caller's hint.
+    -->
+    <method name="KeepWarm">
+      <arg name="capability" type="s" direction="in"/>
+      <arg name="seconds" type="u" direction="in"/>
+    </method>
+    <signal name="CapabilitiesChanged"/>
+  </interface>
+
+  <!--
+    OCR.Recognize: text with boxes and reading order.
+    image: sealed memfd or regular file (see API.md "Input descriptors").
+    options:
+      format  s   "encoded" (default: PNG, JPEG or WebP) | "rgba8" | "bgra8"
+      width   u   raw formats only
+      height  u   raw formats only
+      stride  u   raw formats only, bytes per row
+      region  (iiii) x, y, width, height in image pixels; crop before OCR
+      level   s   "lines" (default) | "words"
+      languages as  hint; only "en" is accepted in v1
+    results:
+      text      s   all lines in reading order, blocks separated by "\n\n"
+      width     u   image width after EXIF orientation
+      height    u   image height after EXIF orientation
+      lines     aa{sv} in reading order:
+                  text s, box (iiii) x y w h in image pixels,
+                  confidence d (0..1), block u (paragraph index),
+                  words aa{sv} {text s, box (iiii), confidence d} (level=words)
+      language  s
+      model     s   model id that produced the result
+  -->
+  <interface name="org.enzimos.AI1.OCR">
+    <property name="Version" type="u" access="read"/>
+    <method name="Recognize">
+      <arg name="image" type="h" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Embeddings.EmbedText: sentence embeddings for search and clustering.
+    texts: 1..256 UTF-8 strings, each at most 8 KiB (truncated to the model's
+           token limit; results["truncated"] marks which).
+    options:
+      kind   s  "document" (default) | "query"
+      output s  "inline" (default, at most 64 texts) | "fd"
+    results:
+      space      s   opaque id of the vector space, stable for one model
+                     revision; vectors from different spaces are not comparable
+      dimensions u
+      count      u
+      vectors    aad   (output=inline) L2-normalized
+      vectors_fd h     (output=fd) sealed memfd, count*dimensions
+                       little-endian f32, row-major, L2-normalized
+      truncated  ab
+  -->
+  <interface name="org.enzimos.AI1.Embeddings">
+    <property name="Version" type="u" access="read"/>
+    <method name="EmbedText">
+      <arg name="texts" type="as" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Speech.Synthesize: text to speech, streamed.
+    The service creates a pipe and returns its read end. PCM starts flowing
+    once the request is running: mono signed 16-bit little-endian at
+    results/limits sample_rate (24000 in v1). EOF ends the audio. Closing the
+    read end early cancels the request.
+    text: at most 4 KiB UTF-8.
+    options:
+      voice  s   voice id from ListVoices (default voice when omitted)
+      rate   d   0.5..2.0 (default 1.0)
+    Progress phase "running" fractions report sentences done.
+    results: sample_rate u, duration_ms u, voice s, model s
+  -->
+  <interface name="org.enzimos.AI1.Speech">
+    <property name="Version" type="u" access="read"/>
+    <method name="Synthesize">
+      <arg name="text" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+      <arg name="pcm" type="h" direction="out"/>
+    </method>
+    <!-- voices: id s, title s, language s, installed b, sample_rate u -->
+    <method name="ListVoices">
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="voices" type="aa{sv}" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Transcription.Transcribe: batch speech to text.
+    audio: sealed memfd or regular file holding a WAV (PCM s16le, any of
+           8/16/22.05/24/32/44.1/48 kHz, mono or stereo) or raw PCM.
+    options:
+      format       s  "wav" (default) | "s16le"
+      sample_rate  u  raw only
+      channels     u  raw only (1 or 2)
+      language     s  "en" (default) or "auto"
+      timestamps   b  include segments (default false)
+    results: text s, language s, model s,
+             segments aa{sv} {start_ms u, end_ms u, text s} (timestamps=true)
+  -->
+  <interface name="org.enzimos.AI1.Transcription">
+    <property name="Version" type="u" access="read"/>
+    <method name="Transcribe">
+      <arg name="audio" type="h" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Translation.Translate: text translation between installed pairs.
+    texts: 1..128 segments, at most 64 KiB in total.
+    target: BCP 47 language tag.
+    options:
+      source  s   BCP 47 tag; "en" by default in v1
+    results: translations as (same order), source s, target s, model s
+    When no pair is installed the request fails with NotInstalled.
+  -->
+  <interface name="org.enzimos.AI1.Translation">
+    <property name="Version" type="u" access="read"/>
+    <method name="Translate">
+      <arg name="texts" type="as" direction="in"/>
+      <arg name="target" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+    <!-- pairs: source s, target s, installed b, model s -->
+    <method name="ListLanguagePairs">
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="pairs" type="aa{sv}" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Vision.Detect: objects with boxes.
+    image and the format/width/height/stride/region options as OCR.
+    options: threshold d (0..1, default 0.35), max_results u (1..100, default 50)
+    results: objects aa{sv} {label s, label_id s, confidence d, box (iiii)},
+             vocabulary s, width u, height u, model s
+
+    Vision.Labels: whole-image labels (what the picture shows).
+    options: max_results u (1..20, default 5), threshold d (default 0.2)
+    results: labels aa{sv} {label s, label_id s, confidence d},
+             vocabulary s, model s
+    label_id values are stable within a vocabulary; label is English text.
+  -->
+  <interface name="org.enzimos.AI1.Vision">
+    <property name="Version" type="u" access="read"/>
+    <method name="Detect">
+      <arg name="image" type="h" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+    <method name="Labels">
+      <arg name="image" type="h" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Image.RemoveBackground: subject segmentation.
+    image and the format/width/height/stride/region options as OCR.
+    options:
+      output  s  "cutout" (default) | "mask" | "both"
+      crop    b  crop the cutout to the subject's bounding box (default false)
+    results:
+      cutout  h  (cutout|both) sealed memfd: PNG, RGBA, transparent background,
+                 the full image size unless crop=true
+      mask    h  (mask|both) sealed memfd: PNG, 8-bit grey alpha matte at
+                 full image size
+      box     (iiii) subject bounding box in image pixels (0,0,0,0 when no
+                 subject was found)
+      width   u
+      height  u
+      model   s
+  -->
+  <interface name="org.enzimos.AI1.Image">
+    <property name="Version" type="u" access="read"/>
+    <method name="RemoveBackground">
+      <arg name="image" type="h" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
+    Request objects live at /org/enzimos/AI1/request/SENDER/TOKEN and accept
+    calls only from the unique name that created them. They disappear 60 s
+    after the terminal Response or when the caller leaves the bus.
+  -->
+  <node name="request">
+    <interface name="org.enzimos.AI1.Request">
+      <!-- Idempotent. A finished request ignores it. -->
+      <method name="Cancel"/>
+      <!--
+        Returns the terminal (code, results). Fails with
+        org.enzimos.AI1.Error.Busy (retry_after_ms=…) while still running.
+      -->
+      <method name="GetResult">
+        <arg name="code" type="u" direction="out"/>
+        <arg name="results" type="a{sv}" direction="out"/>
+      </method>
+      <!--
+        phase: queued | consent | loading | running
+        fraction: 0..1 within the phase, or -1 when unknown.
+      -->
+      <signal name="Progress">
+        <arg name="phase" type="s"/>
+        <arg name="fraction" type="d"/>
+      </signal>
+      <signal name="Response">
+        <arg name="code" type="u"/>
+        <arg name="results" type="a{sv}"/>
+      </signal>
+    </interface>
+  </node>
+</node>

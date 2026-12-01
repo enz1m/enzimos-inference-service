@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  SPDX-License-Identifier: MIT
+
+  org.enzimos.AI1.Control: the Settings control interface for local AI.
+  Interface version 1. See API.md "Settings control interface".
+
+  It is served only on a trusted channel whose role is "settings" (all
+  methods) or "shell" (the read-only methods). The public bus name refuses
+  every Control call with org.enzimos.AI1.Error.Denied. A trusted channel is
+  a peer-to-peer D-Bus connection to enzimos-ai-broker; the client obtains it
+  from ENZIMOS_AI_CHANNEL_FD or from $XDG_RUNTIME_DIR/enzimos-ai/trusted.sock
+  (API.md "Trusted channels"). Object: /org/enzimos/AI1.
+
+  Service ids: "chat", "dictation", "transcription", "ocr", "embeddings",
+  "speech", "translation", "vision.detect", "vision.labels",
+  "image.remove-background". "chat" and "dictation" are the Assistant and
+  Voice Typing routes; they keep their own request paths and appear here so
+  Settings can show one list. Unknown ids may appear later; ignore them.
+
+  Runtime ids: "cpu", "vulkan", "cuda", "sycl", "openvino". Only runtimes that
+  are installed for the service are listed.
+
+  Errors are the org.enzimos.AI1.Error.* names. A stale revision fails with
+  Busy and the message "stale-revision"; re-read and retry.
+-->
+<node name="/org/enzimos/AI1">
+  <interface name="org.enzimos.AI1.Control">
+    <property name="Version" type="u" access="read"/>
+
+    <!--
+      ListServices: the "AI services" list, one entry per service:
+        id           s   service id
+        title        s   English title ("Text recognition")
+        state        s   ready | installable | unavailable | disabled
+        enabled      b   the user has not disabled it
+        model        s   selected model id ("" when none is installed)
+        runtime      s   selected runtime id
+        runtimes     aa{sv} id s, available b, qualified b (a benchmark on
+                     this device showed it works), selected b
+        resident     b   a model is loaded now (trusted callers only)
+        memory_mib   u   expected peak memory of the selected model
+        languages    as
+    -->
+    <method name="ListServices">
+      <arg name="services" type="aa{sv}" direction="out"/>
+    </method>
+
+    <!--
+      ListModels: installed and downloadable models.
+      options: service (s) filters to one service.
+      Each entry:
+        id           s
+        title        s
+        services     as   services this model can serve
+        installed    b
+        downloadable b    a signed catalog offer exists and it is not installed
+        source       s    system | catalog | user
+        selected_for as   services that use it now
+        bytes        t    download or installed size
+        memory_mib   u    expected peak memory (measured locally when known)
+        license      s    SPDX id, or "user-provided"
+        license_url  s
+        attribution  s
+        runtimes     as   runtime ids it can run on
+        languages    as
+        quality      s    basic | standard | high
+        removable    b    false for system models
+    -->
+    <method name="ListModels">
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="models" type="aa{sv}" direction="out"/>
+    </method>
+
+    <!-- SelectModel: use an installed model for a service. -->
+    <method name="SelectModel">
+      <arg name="service" type="s" direction="in"/>
+      <arg name="model" type="s" direction="in"/>
+    </method>
+
+    <!--
+      InstallModel: download a catalog model, verify every file and register
+      it. Returns a Job object path at /org/enzimos/AI1/job/N.
+      options: select (b) selects it for its services when done.
+      Refused on metered networks unless options["allow_metered"] = true.
+    -->
+    <method name="InstallModel">
+      <arg name="model" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="job" type="o" direction="out"/>
+    </method>
+
+    <!--
+      AddLocalModel: register a model the user picked. Settings opens the
+      file or folder (from the FileChooser portal) and passes its fd.
+      file: O_RDONLY regular file, or O_RDONLY|O_DIRECTORY folder for
+            multi-file models. Symlinks, devices and sockets are refused.
+      service: which service it is for (the format must suit it).
+      options:
+        sha256  s  expected SHA-256 (file) or folder digest; refused on mismatch
+        title   s  display name, at most 80 characters
+        select  b  select it when added
+      Verification rules (API.md "Adding a local model"): exact format check
+      per service, size limits, no custom operator libraries, ONNX external
+      data only inside the folder, copied read-only into the content store.
+      Returns: id s, title s, bytes t, sha256 s, services as
+    -->
+    <method name="AddLocalModel">
+      <arg name="file" type="h" direction="in"/>
+      <arg name="service" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="model" type="a{sv}" direction="out"/>
+    </method>
+
+    <!-- RemoveModel: remove a catalog or user model (not system models). -->
+    <method name="RemoveModel">
+      <arg name="model" type="s" direction="in"/>
+    </method>
+
+    <!-- SetRuntime: choose the runtime for a service ("auto" = policy choice). -->
+    <method name="SetRuntime">
+      <arg name="service" type="s" direction="in"/>
+      <arg name="runtime" type="s" direction="in"/>
+    </method>
+
+    <!-- SetServiceEnabled: turn one service off or on. -->
+    <method name="SetServiceEnabled">
+      <arg name="service" type="s" direction="in"/>
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
+
+    <!--
+      Benchmark: measure a service's selected (or given) model on a runtime
+      with a built-in fixture input. Returns a Job; its result holds:
+        runtime s, model s, ok b, load_ms u, first_result_ms u,
+        total_ms u, peak_memory_mib u, throughput d, unit s
+        (unit: "lines/s", "texts/s", "x realtime", "images/s").
+      options: model (s)
+    -->
+    <method name="Benchmark">
+      <arg name="service" type="s" direction="in"/>
+      <arg name="runtime" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="job" type="o" direction="out"/>
+    </method>
+
+    <!--
+      GetMemoryPolicy:
+        revision            s
+        cap_mib             u   current AI memory cap (all AI services)
+        default_cap_mib     u   default for this machine
+        min_cap_mib         u
+        safe_max_cap_mib    u   largest cap Settings may offer
+        ram_total_mib       u
+        ram_available_mib   u
+        gpus                aa{sv} name s, vram_total_mib u, vram_free_mib u,
+                                   unified b (shares system RAM)
+        gpu_cap_mib         u   VRAM budget for GPU runtimes (0: none)
+        gpu_safe_max_mib    u
+        used_mib            u   AI memory in use now
+        idle_unload_seconds u   grace period before an idle model unloads
+        idle_unload_min     u
+        idle_unload_max     u
+    -->
+    <method name="GetMemoryPolicy">
+      <arg name="policy" type="a{sv}" direction="out"/>
+    </method>
+    <!--
+      SetMemoryPolicy: changes holds any of cap_mib, gpu_cap_mib,
+      idle_unload_seconds. Values outside min..safe_max fail with
+      InvalidInput. Returns the new policy (as GetMemoryPolicy).
+    -->
+    <method name="SetMemoryPolicy">
+      <arg name="changes" type="a{sv}" direction="in"/>
+      <arg name="revision" type="s" direction="in"/>
+      <arg name="policy" type="a{sv}" direction="out"/>
+    </method>
+
+    <!--
+      ListGrants: remembered Flatpak consent grants.
+        app_id s, capability s, granted b, last_used_unix t
+    -->
+    <method name="ListGrants">
+      <arg name="grants" type="aa{sv}" direction="out"/>
+    </method>
+    <!-- RevokeGrant: forget a grant and cancel the app's queued and running work. -->
+    <method name="RevokeGrant">
+      <arg name="app_id" type="s" direction="in"/>
+      <arg name="capability" type="s" direction="in"/>
+    </method>
+
+    <!--
+      GetActivity: this session's usage, kept in memory only.
+        app_id s ("" for unidentified native apps, exe name in title),
+        title s, capability s, requests u, failures u, last_unix t
+    -->
+    <method name="GetActivity">
+      <arg name="activity" type="aa{sv}" direction="out"/>
+    </method>
+
+    <!-- what: "services" | "models" | "memory" | "grants" -->
+    <signal name="Changed">
+      <arg name="what" type="as"/>
+    </signal>
+  </interface>
+
+  <!-- Install and benchmark jobs: /org/enzimos/AI1/job/N, caller-owned. -->
+  <node name="job">
+    <interface name="org.enzimos.AI1.Control.Job">
+      <method name="Cancel"/>
+      <!-- Fails with Busy while running. -->
+      <method name="GetResult">
+        <arg name="code" type="u" direction="out"/>
+        <arg name="results" type="a{sv}" direction="out"/>
+      </method>
+      <!-- done/total in bytes for installs, steps for benchmarks. -->
+      <signal name="Progress">
+        <arg name="done" type="t"/>
+        <arg name="total" type="t"/>
+      </signal>
+      <!-- code: 0 success, 1 cancelled, 2 failed (results error, message). -->
+      <signal name="Finished">
+        <arg name="code" type="u"/>
+        <arg name="results" type="a{sv}"/>
+      </signal>
+    </interface>
+  </node>
+</node>

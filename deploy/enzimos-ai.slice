@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# One memory budget for all local AI: enzimos-inference (chat, transcription
+# and the worker-hosted services) and Voice Typing's streaming speech unit.
+# enzimos-inference re-applies the user's cap from
+# %S/enzimos-inference/ai-memory.json at every start with
+# `SetUnitProperties(enzimos-ai.slice, runtime=true, MemoryHigh, MemoryMax)`;
+# the values below are the 8 GB default (cap 2400 MiB, max = cap + 12.5%).
+[Unit]
+Description=enzimOS local AI
+
+[Slice]
+MemoryHigh=2400M
+MemoryMax=2700M
+MemorySwapMax=0
+# systemd-oomd (when running) may kill inside this slice first under
+# sustained pressure. ManagedOOMPreference=avoid/omit is honoured only for
+# root-owned units; there is no "prefer" for user units, so the preference
+# for AI is expressed through oom_score_adj and earlyoom --prefer instead.
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=50%

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID";
+const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID | catalog-v2 refresh | catalog-v2 install ID [--allow-metered] | catalog-v2 remove ID";
 
 fn home(var: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(var)
@@ -172,6 +172,13 @@ fn main() -> ExitCode {
         } else {
             ExitCode::SUCCESS
         };
+    }
+    if args.first().map(String::as_str) == Some("catalog-v2") {
+        return report(catalog_v2_command(
+            &args[1..],
+            &state_home,
+            fixture || unmetered(),
+        ));
     }
     if args == ["setup"] {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -529,3 +536,75 @@ fn discard_partial(store: &std::path::Path) -> Result<(), String> {
         Err(error) => Err(error.to_string()),
     }
 }
+
+/// `catalog-v2 refresh | install ID | remove ID`. Runs outside the inference
+/// sandbox (inference has no network and a read-only home): inference starts
+/// it in a transient unit for `Control.InstallModel` / `RemoveModel`.
+/// `install` prints `progress DONE TOTAL` lines (bytes) on stdout.
+fn catalog_v2_command(
+    args: &[String],
+    state_home: &std::path::Path,
+    may_download: bool,
+) -> Result<(), String> {
+    use enzimos_inference_service::models::catalog_v2;
+    #[cfg(feature = "catalog-fixture")]
+    let fixture = (
+        std::env::var("ENZIMOS_FIXTURE_CATALOG_V2_ORIGIN").ok(),
+        std::env::var_os("ENZIMOS_FIXTURE_CATALOG_V2_KEYRING").map(PathBuf::from),
+        std::env::var("ENZIMOS_FIXTURE_CATALOG_V2_SIGNER").ok(),
+    );
+    #[cfg(feature = "catalog-fixture")]
+    let signers: Vec<&str> = fixture.2.as_deref().into_iter().collect();
+    #[cfg(feature = "catalog-fixture")]
+    let source = match (&fixture.0, &fixture.1) {
+        (Some(origin), Some(keyring)) => catalog_v2::Source::fixture(origin, keyring, &signers),
+        _ => catalog_v2::Source::default(),
+    };
+    #[cfg(not(feature = "catalog-fixture"))]
+    let source = catalog_v2::Source::default();
+    let cache = state_home
+        .join("enzimos-inference")
+        .join(catalog_v2::install::CACHE);
+    let now = catalog_v2::now();
+    let store = catalog_v2::Store::for_user()?;
+    match args {
+        [cmd] if cmd == "refresh" => {
+            if !may_download {
+                return Ok(());
+            }
+            let verified = source.refresh(&cache, now).map_err(|e| e.to_string())?;
+            store.apply_revocations(&verified).map(|_| ())
+        }
+        [cmd, id, rest @ ..]
+            if cmd == "install" && (rest.is_empty() || rest == ["--allow-metered"]) =>
+        {
+            if rest.is_empty() && !may_download {
+                return Err("metered network: downloads need allow_metered".into());
+            }
+            let verified = match source.open(&cache, now) {
+                Ok(v) if !v.expired => v,
+                _ => source.refresh(&cache, now).map_err(|e| e.to_string())?,
+            };
+            let total: u64 = verified
+                .offer(id, CLIENT_VERSION)
+                .map_or(0, catalog_v2::Offer::bytes);
+            let mut done = 0u64;
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "progress 0 {total}");
+            store
+                .install(&verified, id, CLIENT_VERSION, |file, dest| {
+                    catalog_v2::install::curl_download(file, dest)?;
+                    done += file.bytes;
+                    let _ = writeln!(out, "progress {done} {total}");
+                    let _ = out.flush();
+                    Ok(())
+                })
+                .map(|_| ())
+        }
+        [cmd, id] if cmd == "remove" => store.remove(id),
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// The client version compared with offers' `min_client`.
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -16,7 +16,11 @@ RuntimeDirectoryMode=0700
 UMask=0077
 Nice=10
 CPUQuota=100%
+# Shares the AI budget; enzimos-inference reserves this unit's MemoryMax
+# while it runs so other AI work cannot take Voice Typing's memory.
+Slice=enzimos-ai.slice
 MemoryMax=512M
+OOMScoreAdjust=500
 MemorySwapMax=0
 TasksMax=32
 LimitAS=768M
@@ -25,6 +29,7 @@ ProtectSystem=strict
 ProtectHome=read-only
 RestrictAddressFamilies=AF_UNIX
 Restart=on-failure
+RestartForceExitStatus=SIGTERM
 
 [Install]
 WantedBy=enzui-session-ready.target

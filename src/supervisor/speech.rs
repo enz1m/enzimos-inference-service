@@ -3,7 +3,7 @@
 //! sherpa-onnx's `sherpa-onnx-offline` for Parakeet TDT and Moonshine folders.
 
 use super::*;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, Write as _};
 
 /// The languages Parakeet TDT 0.6B v3 transcribes (it detects which itself).
 const PARAKEET_LANGUAGES: [&str; 25] = [
@@ -73,6 +73,30 @@ impl Plan {
     pub(super) fn cli(&self) -> &str {
         match self {
             Self::Whisper { cli, .. } | Self::Sherpa { cli, .. } => cli,
+        }
+    }
+
+    pub(super) fn input(&self, audio: &[u8], scratch: &Path) -> std::io::Result<(PathBuf, Stdio)> {
+        match self {
+            Self::Whisper { .. } => {
+                use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+                let mut file = std::fs::File::from(memfd_create(
+                    "whisper-audio",
+                    MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+                )?);
+                file.write_all(audio)?;
+                file.rewind()?;
+                fcntl_add_seals(
+                    &file,
+                    SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+                )?;
+                Ok((PathBuf::from("/proc/self/fd/0"), Stdio::from(file)))
+            }
+            Self::Sherpa { .. } => {
+                let wav = scratch.join("audio.wav");
+                std::fs::write(&wav, audio)?;
+                Ok((wav, Stdio::null()))
+            }
         }
     }
 
@@ -183,6 +207,25 @@ pub(super) fn sherpa_text(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_reads_audio_from_child_memfd() {
+        let scratch = tempfile::tempdir().unwrap();
+        let plan = Plan::Whisper {
+            cli: String::new(),
+            language: "en".into(),
+        };
+        let audio = include_bytes!("benchmark.wav");
+        let (path, input) = plan.input(audio, scratch.path()).unwrap();
+        let output = std::process::Command::new("cat")
+            .arg(path)
+            .stdin(input)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, audio);
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+    }
 
     fn config(dir: &Path) -> Value {
         let whisper = dir.join("whisper-cli");

@@ -1,6 +1,10 @@
+[workspace]
+members = [".", "crates/ai-ipc", "broker", "workers/confine", "workers/onnx"]
+resolver = "3"
+
 [package]
 name = "enzimos-inference-service"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -16,6 +20,8 @@ base64 = "0.22"
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "signal", "sync", "process"] }
 tempfile = "3"
+enzimos-ai-ipc = { path = "crates/ai-ipc" }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [features]
 catalog-fixture = []

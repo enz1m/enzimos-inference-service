@@ -1,0 +1,43 @@
+[package]
+name = "enzimos-ai-broker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "The app-facing front of the enzimOS local AI services: org.enzimos.AI1 on the session bus."
+
+[features]
+# Lets the binary read a role table, /proc root and inference socket from
+# the environment. Never enabled for installed builds.
+test-fixtures = []
+
+[dependencies]
+enzimos-ai-ipc = { path = "../crates/ai-ipc" }
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio", "p2p"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "pipe", "net", "event"] }
+libc = "0.2"
+futures-lite = { version = "2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+manual_let_else = "warn"
+uninlined_format_args = "warn"
+semicolon_if_nothing_returned = "warn"
+redundant_clone = "warn"
+clone_on_ref_ptr = "warn"

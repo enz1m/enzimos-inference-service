@@ -11,6 +11,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub mod catalog;
+pub mod catalog_v2;
 pub mod folder;
 pub mod streaming;
 

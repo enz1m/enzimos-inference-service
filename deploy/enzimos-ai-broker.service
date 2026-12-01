@@ -1,0 +1,44 @@
+[Unit]
+Description=enzimOS local AI broker (org.enzimos.AI1)
+Documentation=file:///usr/share/dbus-1/interfaces/org.enzimos.AI1.xml
+After=enzimos-inference.service
+PartOf=enzui-session.target
+
+[Service]
+# Activated on the bus name and started with the session so the trusted
+# channel sockets exist before the Shell and Settings connect.
+Type=dbus
+BusName=org.enzimos.AI1
+ExecStart=/usr/lib/enzimos-ai/enzimos-ai-broker
+RuntimeDirectory=enzimos-ai
+RuntimeDirectoryMode=0700
+UMask=0077
+Nice=5
+MemoryHigh=96M
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=48
+LimitNOFILE=512
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# No mount-namespace options (PrivateTmp, ProtectSystem, ProtectHome, …):
+# in a user unit they imply a user namespace, and from inside it the
+# broker can no longer read callers' /proc/PID/exe or the Flatpak proxy's
+# /proc/PID/root/.flatpak-info, so every Flatpak and trusted caller would
+# be refused. The broker opens no paths of its own beyond its runtime
+# directory; the seccomp-based options above stay.
+KillMode=control-group
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=enzui-session.target

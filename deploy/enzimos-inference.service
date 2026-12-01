@@ -7,7 +7,7 @@ PartOf=enzui-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/enzimos-inference --config "%E/enzimos/inference.json" --preferences %S/enzimos-inference/preferences.json --socket %t/enzimos-inference/service.sock
+ExecStart=/usr/bin/enzimos-inference --config "%E/enzimos/inference.json" --preferences %S/enzimos-inference/preferences.json --state %S/enzimos-inference --socket %t/enzimos-inference/service.sock
 RuntimeDirectory=enzimos-inference
 RuntimeDirectoryMode=0700
 StateDirectory=enzimos-inference
@@ -17,9 +17,17 @@ Nice=15
 CPUWeight=20
 CPUQuota=200%
 IOWeight=10
-MemoryHigh=2400M
-MemoryMax=2688M
+# The AI memory cap (MemoryHigh/MemoryMax) is on enzimos-ai.slice, shared
+# with Voice Typing, and follows the user's setting.
+Slice=enzimos-ai.slice
 MemorySwapMax=0
+# The supervisor moves itself into a "supervisor" leaf and each worker into
+# "workers/<model>" with its own memory.max and no swap.
+Delegate=yes
+# Workers hold the model memory and run with oom_score_adj 1000. The
+# supervisor holds almost none: a high value here made earlyoom kill it
+# (freeing ~10 MiB) before the process actually exhausting memory.
+OOMScoreAdjust=100
 TasksMax=64
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX
@@ -30,5 +38,8 @@ ReadWritePaths=%t/enzimos-inference
 KillMode=control-group
 TimeoutStopSec=10
 Restart=on-failure
+# earlyoom and systemd-oomd stop with SIGTERM, which systemd counts as clean.
+RestartForceExitStatus=SIGTERM
+RestartSec=2
 [Install]
 WantedBy=enzui-session.target

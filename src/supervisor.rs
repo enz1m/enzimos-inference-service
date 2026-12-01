@@ -141,7 +141,8 @@ const PREFERENCE_KEYS: [&str; 6] = [
 mod power_boost;
 use power_boost::Boost;
 mod process;
-use process::{driver_ram_mib, rss_mib, spawn};
+use process::{driver_ram_mib, spawn};
+pub(crate) use process::{harden, rss_mib};
 mod benchmark;
 mod speech;
 
@@ -435,7 +436,7 @@ impl Supervisor {
                 )),
                 None => env.push(("MESA_SHADER_CACHE_DISABLE".into(), "true".into())),
             }
-            let mut child = spawn(&args, &env, cpus.clone(), None, true)
+            let mut child = spawn(&args, &env, cpus.clone(), Stdio::null(), None, true)
                 .map_err(|_| unavailable("runtime could not start"))?;
             let diagnostic = child
                 .stderr
@@ -744,8 +745,8 @@ impl Supervisor {
             scratch: scratch.clone(),
         };
         async {
-            let wav = scratch.join("audio.wav");
-            std::fs::write(&wav, &audio)
+            let (wav, input) = plan
+                .input(&audio, &scratch)
                 .map_err(|_| unavailable("speech workspace unavailable"))?;
             let cpus = self.worker_cpus();
             let args = plan.args(&config["models"][&model], &wav, &scratch, cpus.len());
@@ -764,8 +765,15 @@ impl Supervisor {
                 ),
                 ("OMP_NUM_THREADS".to_owned(), cpus.len().to_string()),
             ];
-            let mut child = spawn(&args, &env, cpus, plan.output(&scratch).as_deref(), false)
-                .map_err(|_| unavailable("speech runtime could not start"))?;
+            let mut child = spawn(
+                &args,
+                &env,
+                cpus,
+                input,
+                plan.output(&scratch).as_deref(),
+                false,
+            )
+            .map_err(|_| unavailable("speech runtime could not start"))?;
             {
                 let mut s = self.state.lock().unwrap();
                 s.pid = child.id();

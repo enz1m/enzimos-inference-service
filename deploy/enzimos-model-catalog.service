@@ -5,6 +5,9 @@ PartOf=enzui-session.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/enzimos-inference-models refresh-catalog
+# Catalog v2 is accepted only once its signer ships; a failure must not
+# mark the v1 refresh failed.
+ExecStart=-/usr/bin/enzimos-inference-models catalog-v2 refresh
 TimeoutStartSec=40s
 NoNewPrivileges=yes
 UMask=0077

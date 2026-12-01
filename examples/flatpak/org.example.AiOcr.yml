@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# A Flatpak that uses the enzimOS local AI services.
+#
+#   flatpak-builder --user --install build org.example.AiOcr.yml
+#   flatpak run org.example.AiOcr ~/Pictures/scan.png
+#
+# The only permission AI needs is the bus name. Every request from a
+# Flatpak shows a consent prompt ("Allow once" / "Deny") with the app id
+# the broker verified from the sandbox metadata.
+app-id: org.example.AiOcr
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: ocr-gio
+finish-args:
+  - --talk-name=org.enzimos.AI1
+  # Only for this command-line example, which takes a path. A graphical app
+  # opens images through the FileChooser portal instead and needs no
+  # filesystem access: the portal's descriptor is passed on as is.
+  - --filesystem=xdg-pictures:ro
+modules:
+  - name: ocr-gio
+    buildsystem: simple
+    build-commands:
+      - cc -O2 -o /app/bin/ocr-gio ocr-gio.c $(pkg-config --cflags --libs gio-unix-2.0)
+    sources:
+      - type: file
+        path: ../ocr-gio.c

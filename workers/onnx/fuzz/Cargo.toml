@@ -1,0 +1,33 @@
+[package]
+name = "enzimos-ai-onnx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+enzimos-ai-onnx = { path = ".." }
+enzimos-ai-ipc = { path = "../../../crates/ai-ipc" }
+serde_json = "1"
+
+# Standalone: not part of the service workspace (needs nightly).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "image_intake"
+path = "fuzz_targets/image_intake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wav_intake"
+path = "fuzz_targets/wav_intake.rs"
+test = false
+doc = false
+bench = false

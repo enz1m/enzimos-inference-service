@@ -3,11 +3,14 @@
 use super::*;
 
 /// Applied in the child before exec: limits exist before native threads start.
+///
+/// Every native AI child gets `oom_score_adj` 1000, so the kernel OOM killer
+/// and earlyoom pick AI processes before anything else in the session.
 #[allow(
     unsafe_code,
     reason = "Linux syscall ABI (CPU_SET, getppid, nice, prctl and others)."
 )]
-fn harden(cpus: Vec<u32>, parent: i32) -> impl FnMut() -> std::io::Result<()> {
+pub(crate) fn harden(cpus: Vec<u32>, parent: i32) -> impl FnMut() -> std::io::Result<()> {
     move || unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         for cpu in &cpus {
@@ -29,6 +32,16 @@ fn harden(cpus: Vec<u32>, parent: i32) -> impl FnMut() -> std::io::Result<()> {
             return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
         }
         libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        // Raising the score needs no privilege; failure would leave the
+        // child as killable as the Shell, so it is fatal.
+        let adj = libc::open(
+            c"/proc/self/oom_score_adj".as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        );
+        if adj < 0 || libc::write(adj, b"1000".as_ptr().cast(), 4) != 4 {
+            return Err(std::io::Error::last_os_error());
+        }
+        libc::close(adj);
         Ok(())
     }
 }
@@ -38,6 +51,7 @@ pub(super) fn spawn(
     args: &[String],
     env: &[(String, String)],
     cpus: Vec<u32>,
+    input: Stdio,
     output: Option<&Path>,
     capture_errors: bool,
 ) -> std::io::Result<Child> {
@@ -59,7 +73,7 @@ pub(super) fn spawn(
         .args(&args[1..])
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(stdout)
         .stderr(if capture_errors {
             Stdio::piped()
@@ -71,7 +85,7 @@ pub(super) fn spawn(
     command.spawn()
 }
 
-pub(super) fn rss_mib(pid: u32) -> f64 {
+pub(crate) fn rss_mib(pid: u32) -> f64 {
     std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|t| {

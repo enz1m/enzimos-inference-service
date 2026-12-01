@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.enzimos.AI1
+Exec=/usr/lib/enzimos-ai/enzimos-ai-broker
+SystemdService=enzimos-ai-broker.service
