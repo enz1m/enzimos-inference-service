@@ -46,16 +46,19 @@ pub struct RoleTable {
 impl RoleTable {
     /// The installed executables.
     pub fn installed() -> Self {
+        let shell = ["/usr/lib/enzui/bin/enzui-shell", "/usr/bin/enzui-shell"];
         Self {
             roles: vec![
-                (Role::Shell, "/usr/bin/enzui-shell".into()),
+                (Role::Shell, shell[0].into()),
+                (Role::Shell, shell[1].into()),
+                (Role::Settings, "/usr/lib/enzui/bin/enzui-settings".into()),
                 (Role::Settings, "/usr/bin/enzui-settings".into()),
                 (Role::Dictation, "/usr/bin/enzimos-dictation".into()),
             ],
-            launchers: vec![(
-                "/usr/bin/enzui-shell".into(),
-                vec![Role::Settings, Role::Dictation],
-            )],
+            launchers: shell
+                .into_iter()
+                .map(|path| (path.into(), vec![Role::Settings, Role::Dictation]))
+                .collect(),
         }
     }
 
