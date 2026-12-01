@@ -4,7 +4,8 @@
 //! v1 offers "Allow once" and "Deny" for every Flatpak request. The prompt
 //! is the Shell's Access dialog (`org.freedesktop.impl.portal.Access` on
 //! `org.freedesktop.impl.portal.desktop.enzui`), always with the broker's
-//! fixed wording and the verified app id; nothing the caller supplies is
+//! fixed wording, the verified app id and the name from that app's
+//! installed desktop file; nothing the caller supplies in the request is
 //! shown except the validated `parent_window` handle. One prompt is shown
 //! at a time; the answer is bound to the one request that asked.
 use enzimos_ai_ipc::Capability;
@@ -111,11 +112,66 @@ fn verb(c: Capability) -> &'static str {
     }
 }
 
+/// The installed app's name from its exported desktop file, or `None`.
+///
+/// Only the system and user Flatpak exports are read, by the verified id.
+pub fn app_name(app_id: &str) -> Option<String> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        });
+    let file = format!("{app_id}.desktop");
+    data_home
+        .map(|d| d.join("flatpak/exports/share/applications"))
+        .into_iter()
+        .chain([std::path::PathBuf::from(
+            "/var/lib/flatpak/exports/share/applications",
+        )])
+        .find_map(|dir| {
+            use std::io::Read as _;
+            let mut text = String::new();
+            std::fs::File::open(dir.join(&file))
+                .ok()?
+                .take(64 * 1024)
+                .read_to_string(&mut text)
+                .ok()?;
+            desktop_name(&text)
+        })
+}
+
+/// `Name=` of the `[Desktop Entry]` group, if it is a short plain label.
+fn desktop_name(text: &str) -> Option<String> {
+    let mut entry = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            entry = line == "[Desktop Entry]";
+        } else if entry && let Some(name) = line.strip_prefix("Name=") {
+            let name = name.trim();
+            let plain = !name.is_empty()
+                && name.chars().count() <= 60
+                && !name.chars().any(|c| c.is_control() || c == '\\');
+            return plain.then(|| name.to_owned());
+        }
+    }
+    None
+}
+
 /// The fixed dialog wording: (title, subtitle, body).
 pub fn wording(ask: &Ask) -> (String, String, String) {
+    wording_named(ask, app_name(&ask.app_id).as_deref())
+}
+
+fn wording_named(ask: &Ask, name: Option<&str>) -> (String, String, String) {
+    let (who, whom) = match name {
+        Some(name) => (name.to_owned(), format!("{name} ({})", ask.app_id)),
+        None => (ask.app_id.clone(), ask.app_id.clone()),
+    };
     (
-        format!("Allow {} to use on-device AI?", ask.app_id),
-        format!("{} wants to {}.", ask.app_id, verb(ask.capability)),
+        format!("Allow {who} to use on-device AI?"),
+        format!("{whom} wants to {}.", verb(ask.capability)),
         "The data stays on this device and is not stored. You will be asked again next time."
             .to_owned(),
     )
@@ -232,13 +288,32 @@ mod tests {
 
     #[test]
     fn wording_is_fixed_and_names_the_verified_app() {
-        let (t, s, b) = wording(&Ask {
+        let ask = Ask {
             app_id: "org.example.App".into(),
             capability: Capability::Ocr,
             parent_window: "wayland:abc".into(),
-        });
+        };
+        let (t, s, b) = wording_named(&ask, None);
         assert!(t.contains("org.example.App"), "title");
         assert!(s.contains("recognize text"), "subtitle");
         assert!(!b.contains("wayland"), "no caller text");
+        let (t, s, _) = wording_named(&ask, Some("Photos"));
+        assert_eq!(t, "Allow Photos to use on-device AI?");
+        assert_eq!(
+            s,
+            "Photos (org.example.App) wants to recognize text in an image."
+        );
+    }
+
+    #[test]
+    fn desktop_name_reads_only_the_main_group() {
+        let text = "[Desktop Action new]\nName=New\n[Desktop Entry]\nName[de]=Fotos\nName=Photos\n";
+        assert_eq!(desktop_name(text).as_deref(), Some("Photos"));
+        assert_eq!(desktop_name("[Desktop Entry]\nName=\n"), None);
+        assert_eq!(
+            desktop_name(&format!("[Desktop Entry]\nName={}\n", "x".repeat(61))),
+            None
+        );
+        assert_eq!(desktop_name("[Other]\nName=Photos\n"), None);
     }
 }
