@@ -41,6 +41,17 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Measured peaks get this margin before they are used for admission.
 const MEASURED_MARGIN_PERCENT: u64 = 10;
 
+/// A worker's `memory.max`: half again its expected peak, and never below
+/// the peak its verified manifest declares. A peak measured on small inputs
+/// must not cap a later, larger one below what the model is known to need.
+/// The AI memory cap bounds it.
+fn worker_limit_mib(expected: u64, model: &Model, cap: u64) -> u64 {
+    (expected * 3 / 2)
+        .max(model.fallback_peak_mib())
+        .max(256)
+        .min(cap)
+}
+
 /// Paths and switches; [`Config::installed`] for the real service.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -690,7 +701,7 @@ impl Scheduler {
             )
         };
         let leaf = self.delegated.as_ref().and_then(|d| {
-            d.worker_leaf(&model.id, (expected * 3 / 2).max(256).min(cap))
+            d.worker_leaf(&model.id, worker_limit_mib(expected, model, cap))
                 .map_err(|e| eprintln!("inference: worker cgroup unavailable: {e}"))
                 .ok()
         });
@@ -920,6 +931,19 @@ async fn set_memory_properties(unit: &str, cap_mib: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_limit_follows_the_declared_peak() {
+        let body = serde_json::json!({"schema": 1, "models": {"pp-ocrv5-mobile-en": {
+            "capability": "ocr", "host": "onnx", "profile": "ocr-ppocr-v5", "memory_mib": 800,
+            "files": [{"role": "det", "path": "/x/det.onnx", "sha256": "a".repeat(64)}]}}});
+        let model = &profiles::parse(body.to_string().as_bytes(), "catalog").unwrap()[0];
+        // A small measured peak no longer sets a 256 MiB limit.
+        assert_eq!(worker_limit_mib(110, model, 2400), 1000);
+        // A larger measurement raises it; the AI cap bounds it.
+        assert_eq!(worker_limit_mib(900, model, 2400), 1350);
+        assert_eq!(worker_limit_mib(900, model, 1024), 1024);
+    }
 
     #[test]
     fn cap_targets() {

@@ -119,3 +119,29 @@ fn region_boxes_are_in_image_pixels() {
     assert!((470..=490).contains(&b[0].as_i64().expect("x")), "{b:?}");
     assert!((105..=118).contains(&b[1].as_i64().expect("y")), "{b:?}");
 }
+
+#[test]
+fn phone_photo_of_a_page_reads_the_same_text() {
+    let Some(mut w) = spawn(MODEL) else { return };
+    // The page filling a 12 MP 4:3 frame, as a phone photographs it.
+    let page = image::load_from_memory(&fixture("ocr-page.png"))
+        .expect("png")
+        .resize_exact(4032, 2330, image::imageops::FilterType::Triangle)
+        .into_rgb8();
+    let mut photo = image::RgbImage::from_pixel(4032, 3024, image::Rgb([255, 255, 255]));
+    image::imageops::overlay(&mut photo, &page, 0, 347);
+    let mut jpeg = Vec::new();
+    photo
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("jpeg");
+    let r = ocr(&mut w, 1, &jpeg, false);
+    let expected = String::from_utf8(fixture("ocr-page.txt")).expect("utf8");
+    assert_eq!(r["text"].as_str().expect("text").trim(), expected.trim());
+    assert_eq!(
+        (r["width"].as_u64(), r["height"].as_u64()),
+        (Some(4032), Some(3024))
+    );
+}

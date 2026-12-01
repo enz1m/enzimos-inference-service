@@ -18,6 +18,10 @@ use std::os::fd::OwnedFd;
 /// Longest side fed to the detector. Screenshots up to 1080p run at full
 /// resolution; larger photos are scaled down.
 const DET_MAX_SIDE: f32 = 1920.0;
+/// Most pixels fed to the detector: a 1080p frame after rounding to 32.
+/// Detector memory grows with its input area, so a 4:3 photo capped only by
+/// its longest side (1920 x 1440) needs a third more than a screenshot.
+const DET_MAX_PIXELS: f32 = 1920.0 * 1088.0;
 /// Shortest side fed to the detector (PaddleX `limit_side_len` 64, `min`).
 const DET_MIN_SIDE: f32 = 64.0;
 const DET_THRESH: f32 = 0.3;
@@ -112,7 +116,10 @@ impl Ocr {
         chars.push(" ".into());
         Ok(Self {
             model: model.to_owned(),
-            det: runtime::session(env, det, threads)?,
+            // The detector's input size changes with every image, so an
+            // arena sized for one photo stays resident for the next: without
+            // it a 12 MP photo peaks about 100 MiB lower, at ~0.3 s more.
+            det: runtime::session_with(env, det, threads, true)?,
             rec: runtime::session(env, rec, threads)?,
             chars,
         })
@@ -501,12 +508,7 @@ pub struct Line {
 impl Ocr {
     fn detect(&mut self, image: &RgbImage, ctx: &Ctx) -> Result<Vec<RotRect>, Failure> {
         let (w, h) = (image.width() as f32, image.height() as f32);
-        let mut ratio = (DET_MAX_SIDE / w.max(h)).min(1.0);
-        if w.min(h) * ratio < DET_MIN_SIDE {
-            ratio = DET_MIN_SIDE / w.min(h);
-        }
-        let round32 = |v: f32| (((v / 32.0).round() as u32).max(1) * 32).min(4000);
-        let (rw, rh) = (round32(w * ratio), round32(h * ratio));
+        let (rw, rh) = detector_size(image.width(), image.height());
         let resized = super::resize_rgb(image, rw, rh);
         // PaddleOCR feeds BGR with the ImageNet means in B, G, R order.
         let bgr = swap_rb(&resized);
@@ -682,6 +684,20 @@ impl Ocr {
     }
 }
 
+/// The detector's input size: within [`DET_MAX_SIDE`] and
+/// [`DET_MAX_PIXELS`], at least [`DET_MIN_SIDE`], in multiples of 32.
+fn detector_size(width: u32, height: u32) -> (u32, u32) {
+    let (w, h) = (width as f32, height as f32);
+    let mut ratio = (DET_MAX_SIDE / w.max(h))
+        .min((DET_MAX_PIXELS / (w * h)).sqrt())
+        .min(1.0);
+    if w.min(h) * ratio < DET_MIN_SIDE {
+        ratio = DET_MIN_SIDE / w.min(h);
+    }
+    let round32 = |v: f32| (((v / 32.0).round() as u32).max(1) * 32).min(4000);
+    (round32(w * ratio), round32(h * ratio))
+}
+
 fn swap_rb(image: &RgbImage) -> RgbImage {
     let mut out = image.clone();
     for px in out.pixels_mut() {
@@ -826,6 +842,28 @@ fn xy_cut(items: Vec<usize>, boxes: &[BBox], out: &mut Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detector_input_area_is_bounded() {
+        // Screenshots up to 1080p keep their resolution.
+        assert_eq!(detector_size(1920, 1080), (1920, 1088));
+        assert_eq!(detector_size(1280, 800), (1280, 800));
+        // Photos of any aspect scale to about a 1080p frame's area.
+        for (w, h) in [
+            (1600, 1200),
+            (1546, 1213),
+            (3000, 2000),
+            (4032, 3024),
+            (3024, 4032),
+            (8000, 8000),
+        ] {
+            let (rw, rh) = detector_size(w, h);
+            assert!(rw * rh <= 1920 * 1088 + 32 * 1920, "{w}x{h} -> {rw}x{rh}");
+            assert!(rw * rh >= 1_800_000, "{w}x{h} -> {rw}x{rh}");
+        }
+        // Thin strips still reach the minimum side.
+        assert_eq!(detector_size(2000, 20).1, 64);
+    }
 
     #[test]
     fn dict_parsing() {

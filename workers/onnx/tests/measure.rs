@@ -89,8 +89,13 @@ fn tiled(w: u32, h: u32) -> Vec<u8> {
 
 /// A photo fixture upscaled to 4000×3000 (12 MP) JPEG.
 fn big_photo(name: &str) -> Vec<u8> {
+    photo(name, 4000, 3000)
+}
+
+/// A photo fixture resized to `w`×`h` JPEG.
+fn photo(name: &str, w: u32, h: u32) -> Vec<u8> {
     let img = image::load_from_memory(&fixture(name)).expect("jpeg");
-    let big = img.resize_exact(4000, 3000, image::imageops::FilterType::Triangle);
+    let big = img.resize_exact(w, h, image::imageops::FilterType::Triangle);
     let mut out = Vec::new();
     big.write_to(
         &mut std::io::Cursor::new(&mut out),
@@ -116,6 +121,13 @@ fn measure_profiles() {
             "4000x3000 page tiles",
             &image(Capability::Ocr, tiled(4000, 3000)),
         );
+        for (w, h) in [(1600, 1200), (4032, 3024), (3024, 4032)] {
+            measure(
+                "pp-ocrv5-mobile-en",
+                &format!("{w}x{h} photo"),
+                &image(Capability::Ocr, photo("photo-tabby.jpg", w, h)),
+            );
+        }
     }
     if !want("rest") {
         return;
