@@ -35,14 +35,15 @@ use std::{
 pub use install::{CapabilityModels, Installed, Registry, Store, inventory, user_inventory};
 pub use time::{now, parse_utc};
 
-/// Production origin. `/v2/` is not published yet.
+/// Production origin.
 pub const ORIGIN: &str = "https://ai.enzim.dev";
 /// Keyring holding the v2 catalog key, shipped by a signed OS update.
 pub const KEYRING: &str = "/usr/share/enzimos/keys/ai-catalog-v2.gpg";
-/// Fingerprints accepted for v2. Empty until the dedicated catalog key is
-/// created and reviewed, so production fails closed. A rotation lists the
-/// old and the new fingerprint for one release.
-pub const SIGNERS: &[&str] = &[];
+/// Primary-key fingerprints accepted for v2: the dedicated catalog key, whose
+/// public keyring `deploy/keys/ai-catalog-v2.gpg` is installed at
+/// [`KEYRING`]. A signature from any other key is refused. A rotation lists
+/// the old and the new fingerprint for one release.
+pub const SIGNERS: &[&str] = &["BB0393B866531B8E90983457E6D1B022DDFE7D72"];
 /// This client's version, compared with an offer's `min_client`.
 pub const CLIENT: &str = env!("CARGO_PKG_VERSION");
 

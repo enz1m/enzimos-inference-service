@@ -254,6 +254,61 @@ fn a_good_signature_verifies() {
     );
 }
 
+/// The production trust anchor: the keyring the package installs at
+/// [`KEYRING`] and the pinned [`SIGNERS`].
+fn production() -> Source<'static> {
+    Source {
+        origin: ORIGIN,
+        keyring: Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/deploy/keys/ai-catalog-v2.gpg"
+        )),
+        signers: SIGNERS,
+    }
+}
+
+const PRODUCTION: &[u8] = include_bytes!("testdata/production-1.json");
+const PRODUCTION_SIG: &[u8] = include_bytes!("testdata/production-1.json.sig");
+
+#[test]
+fn the_shipped_keyring_verifies_the_production_catalog() {
+    let verified = production()
+        .verify(PRODUCTION, PRODUCTION_SIG, at("2026-12-02T00:00:00Z"))
+        .unwrap();
+    assert_eq!(verified.catalog.sequence, 1);
+    assert!(!verified.expired);
+    assert_eq!(verified.offers(CLIENT).count(), 7, "all seven offers");
+
+    // Once expired, it still verifies for its revocations, but a refresh
+    // refuses it.
+    let late = at("2026-12-31T07:55:00Z");
+    assert!(
+        production()
+            .verify(PRODUCTION, PRODUCTION_SIG, late)
+            .unwrap()
+            .expired
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("catalog-v2.json");
+    let refreshed = production().refresh_with(&cache, late, |name, _| {
+        Ok(match name {
+            "catalog.json" => PRODUCTION.to_vec(),
+            _ => PRODUCTION_SIG.to_vec(),
+        })
+    });
+    assert_eq!(refreshed.err(), Some(Error::Expired));
+    assert!(!cache.exists(), "nothing cached");
+
+    // Another key's signature over the same document is refused.
+    let other = sign(&keys()[0], PRODUCTION);
+    assert_eq!(
+        production()
+            .verify(PRODUCTION, &other, at("2026-12-02T00:00:00Z"))
+            .err(),
+        Some(Error::Signature)
+    );
+}
+
 #[test]
 fn bad_signatures_are_refused() {
     let trust = Trust::new();
