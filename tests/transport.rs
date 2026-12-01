@@ -505,3 +505,22 @@ async fn stale_stored_preference_falls_back_per_field() {
         "{body}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn serves_before_any_model_is_added() {
+    let running = start(|config, _| {
+        *config = enzimos_inference_service::models::fresh_config(Path::new("/nonexistent"));
+    })
+    .await;
+    let status = status(&running.socket).await;
+    assert_eq!(status["loaded"], Value::Null, "{status}");
+    let out = send(
+        &running.socket,
+        post(
+            "/v1/chat/completions",
+            &json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    )
+    .await;
+    assert!(!out.starts_with("HTTP/1.1 200"), "{out}");
+}

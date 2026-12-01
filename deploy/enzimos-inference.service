@@ -1,7 +1,8 @@
 [Unit]
 Description=enzimOS local inference supervisor
 After=enzimos-ai-setup.service
-ConditionPathExists=%E/enzimos/inference.json
+# Runs without a model registry too: the catalog workers (OCR, speech,
+# image models) need the service before any chat model is added.
 ConditionPathExists=!%E/enzimos/local-ai-disabled
 PartOf=enzui-session.target
 

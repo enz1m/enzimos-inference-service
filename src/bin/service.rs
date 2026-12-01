@@ -35,9 +35,19 @@ fn main() -> ExitCode {
     let (Some(config), Some(socket)) = (config, socket) else {
         return usage();
     };
-    let Ok(Ok(config)) =
-        std::fs::read(&config).map(|raw| serde_json::from_slice::<serde_json::Value>(&raw))
-    else {
+    // Before the first chat or speech model is added there is no registry
+    // yet: serve the catalog workers with an empty one. Adding a model
+    // restarts the service.
+    let config = match std::fs::read(&config) {
+        Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(enzimos_inference_service::models::fresh_config(
+                std::path::Path::new(enzimos_inference_service::models::RUNTIMES),
+            ))
+        }
+        Err(_) => None,
+    };
+    let Some(config) = config else {
         eprintln!("inference: configuration unavailable");
         return ExitCode::FAILURE;
     };

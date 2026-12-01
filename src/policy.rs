@@ -289,13 +289,14 @@ pub fn validate(config: &Value, verify: bool) -> Result<(), String> {
             return Err("invalid runtime".into());
         }
     }
-    if !runtimes.contains_key("cpu") {
-        return Err("CPU fallback required".into());
-    }
+    // An empty registry serves the catalog workers before any chat or speech
+    // model is added; models need the CPU engine as their fallback.
     let models = config["models"]
         .as_object()
-        .filter(|m| !m.is_empty())
         .ok_or("explicit model registry required")?;
+    if !models.is_empty() && !runtimes.contains_key("cpu") {
+        return Err("CPU fallback required".into());
+    }
     for (name, item) in models {
         if !alias(name) {
             return Err("invalid model alias".into());
