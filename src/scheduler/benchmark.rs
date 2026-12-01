@@ -40,10 +40,10 @@ impl Scheduler {
             .get("options")
             .and_then(|options| options.get("model"))
             .and_then(Value::as_str);
-        if matches!(service, "chat" | "dictation" | "transcription")
+        if matches!(service, "chat" | "text" | "dictation" | "transcription")
             && let Some(supervisor) = self.legacy()
         {
-            if service == "transcription"
+            if matches!(service, "transcription" | "text")
                 && lock(&self.inner)
                     .services
                     .choices
@@ -52,7 +52,7 @@ impl Scheduler {
             {
                 return Err(Failure::new(ErrorName::Disabled, "service is disabled"));
             }
-            let speech = service != "chat";
+            let speech = matches!(service, "transcription" | "dictation");
             let state = lock(&supervisor.state);
             let default = if speech {
                 "default_speech_model"
@@ -147,6 +147,12 @@ fn fixture(id: u64, capability: Capability) -> Result<(Job, Vec<OwnedFd>), Failu
         keep_warm_seconds: 0,
     };
     let assets: Option<(&[u8], &str)> = match capability {
+        Capability::Text => {
+            return Err(Failure::new(
+                ErrorName::Unsupported,
+                "Writing Tools uses the Assistant benchmark",
+            ));
+        }
         Capability::Ocr => Some((
             include_bytes!("../../workers/onnx/tests/fixtures/ocr-page.png"),
             "encoded",
