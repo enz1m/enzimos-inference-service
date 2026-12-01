@@ -65,12 +65,14 @@ pub fn prepare(job: &Job, fds: Vec<OwnedFd>) -> Result<(Vec<u8>, String), Failur
     if !matches!(language.as_str(), "en" | "auto") {
         return Err(unsupported("language"));
     }
-    let raw = match opt("format").and_then(Value::as_str).unwrap_or("wav") {
+    let input = job
+        .input
+        .as_ref()
+        .ok_or_else(|| Failure::new(ErrorName::InvalidInput, "audio metadata missing"))?;
+    let raw = match input.format.as_str() {
         "wav" => false,
         "s16le" => {
-            if opt("sample_rate").and_then(Value::as_u64) != Some(16_000)
-                || opt("channels").and_then(Value::as_u64).unwrap_or(1) != 1
-            {
+            if input.stride != Some(16_000) || input.channels != Some(1) {
                 return Err(unsupported("16 kHz mono audio required by this model"));
             }
             true
@@ -87,6 +89,15 @@ pub fn prepare(job: &Job, fds: Vec<OwnedFd>) -> Result<(Vec<u8>, String), Failur
         .map_err(|_| Failure::new(ErrorName::InvalidInput, "audio descriptor"))?
         .len();
     if len > MAX_AUDIO_BYTES {
+        return Err(Failure::new(ErrorName::TooLarge, "at most 60 s of audio"));
+    }
+    if len == 0 || len != input.bytes || (raw && !len.is_multiple_of(2)) {
+        return Err(Failure::new(
+            ErrorName::InvalidInput,
+            "audio size does not match its format",
+        ));
+    }
+    if raw && len > 60 * 32_000 {
         return Err(Failure::new(ErrorName::TooLarge, "at most 60 s of audio"));
     }
     let mut body = Vec::with_capacity(len as usize + 44);
@@ -152,10 +163,10 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use enzimos_ai_ipc::{Caller, Capability, Priority};
+    use enzimos_ai_ipc::{Caller, Capability, Input, Priority};
     use serde_json::json;
 
-    fn job(options: Value) -> Job {
+    fn job(options: Value, format: &str, bytes: u64, rate: Option<u32>) -> Job {
         Job {
             id: 1,
             capability: Capability::Transcription,
@@ -164,7 +175,14 @@ mod tests {
             options: options.as_object().cloned().unwrap_or_default(),
             texts: Vec::new(),
             target: None,
-            input: None,
+            input: Some(Input {
+                format: format.into(),
+                bytes,
+                width: None,
+                height: None,
+                stride: rate,
+                channels: rate.map(|_| 1),
+            }),
             timeout_ms: 1000,
             keep_warm_seconds: 0,
         }
@@ -179,7 +197,7 @@ mod tests {
     #[test]
     fn raw_pcm_gets_a_header_and_options_are_strict() {
         let (wav, lang) = prepare(
-            &job(json!({"format": "s16le", "sample_rate": 16000, "channels": 1})),
+            &job(json!({}), "s16le", 4, Some(16_000)),
             vec![memfd(&[1, 0, 2, 0])],
         )
         .unwrap();
@@ -188,18 +206,28 @@ mod tests {
         assert_eq!(&wav[40..44], &4u32.to_le_bytes());
         assert_eq!(&wav[44..], &[1, 0, 2, 0]);
         for bad in [
-            json!({"format": "s16le", "sample_rate": 48000}),
-            json!({"timestamps": true}),
-            json!({"language": "de"}),
-            json!({"format": "mp3"}),
+            job(json!({}), "s16le", 4, Some(48_000)),
+            job(json!({"timestamps": true}), "wav", 4, None),
+            job(json!({"language": "de"}), "wav", 4, None),
+            job(json!({}), "mp3", 4, None),
         ] {
-            let e = prepare(&job(bad.clone()), vec![memfd(b"x")]).unwrap_err();
-            assert_eq!(e.error, ErrorName::Unsupported, "{bad}");
+            let e = prepare(&bad, vec![memfd(&[1, 0, 2, 0])]).unwrap_err();
+            assert_eq!(e.error, ErrorName::Unsupported);
         }
+        let odd = prepare(
+            &job(json!({}), "s16le", 3, Some(16_000)),
+            vec![memfd(&[1, 0, 2])],
+        )
+        .unwrap_err();
+        assert_eq!(odd.error, ErrorName::InvalidInput);
         let big = vec![0u8; MAX_AUDIO_BYTES as usize + 1];
-        let e = prepare(&job(json!({})), vec![memfd(&big)]).unwrap_err();
+        let e = prepare(
+            &job(json!({}), "wav", big.len() as u64, None),
+            vec![memfd(&big)],
+        )
+        .unwrap_err();
         assert_eq!(e.error, ErrorName::TooLarge);
-        let e = prepare(&job(json!({})), Vec::new()).unwrap_err();
+        let e = prepare(&job(json!({}), "wav", 4, None), Vec::new()).unwrap_err();
         assert_eq!(e.error, ErrorName::InvalidInput);
     }
 }

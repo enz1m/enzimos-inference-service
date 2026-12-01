@@ -206,6 +206,17 @@ impl Broker {
     async fn submit(&mut self, capability: Capability, options: Value, keep_warm: u32) -> u64 {
         let id = self.next;
         self.next += 1;
+        let audio_rate = (capability == Capability::Transcription)
+            .then(|| options.get("fixture_sample_rate").and_then(Value::as_u64))
+            .flatten()
+            .map(|rate| rate as u32);
+        let (format, bytes): (&str, &[u8]) = match (capability, audio_rate) {
+            (Capability::Transcription, Some(_)) => ("s16le", &[1, 0, 2, 0]),
+            (Capability::Transcription, None) => ("wav", b"fixture"),
+            _ => ("encoded", b"image"),
+        };
+        let mut options = options.as_object().cloned().unwrap_or_default();
+        options.remove("fixture_sample_rate");
         let job = Job {
             id,
             capability,
@@ -214,22 +225,22 @@ impl Broker {
                 id: "test".into(),
             },
             priority: Priority::Interactive,
-            options: options.as_object().cloned().unwrap_or_default(),
+            options,
             texts: Vec::new(),
             target: None,
             input: Some(Input {
-                format: "encoded".into(),
-                bytes: 5,
+                format: format.into(),
+                bytes: bytes.len() as u64,
                 width: None,
                 height: None,
-                stride: None,
-                channels: None,
+                stride: audio_rate,
+                channels: audio_rate.map(|_| 1),
             }),
             timeout_ms: 20_000,
             keep_warm_seconds: keep_warm,
         };
         self.channel
-            .send(Frame::with_fds(Message::Submit(job), vec![memfd(b"image")]))
+            .send(Frame::with_fds(Message::Submit(job), vec![memfd(bytes)]))
             .await
             .unwrap();
         id
@@ -691,17 +702,16 @@ async fn transcription_uses_the_existing_speech_path() {
     let raw = b
         .run(
             Capability::Transcription,
-            json!({"format": "s16le", "sample_rate": 16000, "channels": 1}),
+            json!({"fixture_sample_rate": 16000}),
         )
         .await;
     let (result, _) = raw.result.unwrap();
-    // 5 bytes of PCM plus the 44-byte header the path requires.
-    assert_eq!(result["text"], "49 bytes");
+    assert_eq!(result["text"], "48 bytes");
     assert!(raw.phases.contains(&Phase::Running));
     let wrong = b
         .run(
             Capability::Transcription,
-            json!({"format": "s16le", "sample_rate": 48000}),
+            json!({"fixture_sample_rate": 48000}),
         )
         .await;
     assert_eq!(failure(&wrong).error, ErrorName::Unsupported);
