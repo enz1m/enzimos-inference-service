@@ -66,6 +66,8 @@ async fn setup(root: &std::path::Path, edit: impl FnOnce(&mut Config, &std::path
         proc_root: "/proc".into(),
         roles: RoleTable::default(),
         linger: Duration::from_secs(2),
+        grants_file: Some(dir.join("grants.json")),
+        consent_follow_up: Duration::ZERO,
     };
     edit(&mut config, &dir);
     let bus = Connection::session().await.expect("bus");
@@ -717,6 +719,10 @@ async fn trusted_connect_from_an_unlisted_executable_is_closed() {
 struct FakeAccess {
     answer: Arc<Mutex<u32>>,
     seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    /// Check the always-allow choice when answering.
+    always: Arc<Mutex<bool>>,
+    /// How long the person takes to answer.
+    delay: Arc<Mutex<Duration>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Access")]
@@ -730,13 +736,35 @@ impl FakeAccess {
         title: &str,
         _subtitle: &str,
         _body: &str,
-        _options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
         self.seen
             .lock()
             .expect("seen")
             .push((app_id.into(), parent_window.into(), title.into()));
-        (*self.answer.lock().expect("answer"), HashMap::new())
+        let delay = *self.delay.lock().expect("delay");
+        tokio::time::sleep(delay).await;
+        let offered = options
+            .get("choices")
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| {
+                Vec::<(String, String, Vec<(String, String)>, String)>::try_from(value).ok()
+            })
+            .is_some_and(|choices| choices.iter().any(|choice| choice.0 == "always"));
+        let mut results = HashMap::new();
+        if offered {
+            let value = if *self.always.lock().expect("always") {
+                "true"
+            } else {
+                "false"
+            };
+            let choices = vec![("always".to_owned(), value.to_owned())];
+            results.insert(
+                "choices".to_owned(),
+                OwnedValue::try_from(Value::from(choices)).expect("choices"),
+            );
+        }
+        (*self.answer.lock().expect("answer"), results)
     }
 }
 
@@ -783,6 +811,8 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
 
     let answer = Arc::new(Mutex::new(0u32));
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let always = Arc::new(Mutex::new(false));
+    let delay = Arc::new(Mutex::new(Duration::ZERO));
     let _portal = zbus::connection::Builder::session()
         .expect("builder")
         .name("org.freedesktop.impl.portal.desktop.enzui")
@@ -792,6 +822,8 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
             FakeAccess {
                 answer: Arc::clone(&answer),
                 seen: Arc::clone(&seen),
+                always: Arc::clone(&always),
+                delay: Arc::clone(&delay),
             },
         )
         .expect("serve")
@@ -912,7 +944,66 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
         .await
         .expect("grants");
     let grants: Vec<HashMap<String, OwnedValue>> = reply.body().deserialize().expect("grants");
-    assert!(grants.is_empty(), "v1 remembers nothing");
+    assert!(
+        grants.is_empty(),
+        "an Allow without the choice is not remembered"
+    );
+
+    // The request's time limit starts after the person answers.
+    *delay.lock().expect("delay") = Duration::from_secs(3);
+    let mut o = Opts::new();
+    o.insert("timeout_ms", Value::from(300u32));
+    let path = ocr(&env, &fd, &o).await.expect("submitted");
+    let (code, results, _) = response(&mut stream, path.as_str()).await;
+    assert_eq!(code, 0, "a slow answer is not a timeout: {results:?}");
+    *delay.lock().expect("delay") = Duration::ZERO;
+
+    // Always allow is remembered, listed and saved until Settings revokes it.
+    *always.lock().expect("always") = true;
+    let path = ocr(&env, &fd, &Opts::new()).await.expect("submitted");
+    assert_eq!(response(&mut stream, path.as_str()).await.0, 0);
+    let asked = seen.lock().expect("seen").len();
+    let path = ocr(&env, &fd, &Opts::new()).await.expect("submitted");
+    assert_eq!(response(&mut stream, path.as_str()).await.0, 0);
+    assert_eq!(seen.lock().expect("seen").len(), asked, "not asked again");
+    let reply = settings
+        .call_method(
+            None::<&str>,
+            OBJ,
+            Some("org.enzimos.AI1.Control"),
+            "ListGrants",
+            &(),
+        )
+        .await
+        .expect("grants");
+    let grants: Vec<HashMap<String, OwnedValue>> = reply.body().deserialize().expect("grants");
+    assert_eq!(grants.len(), 1);
+    assert_eq!(s(&grants[0]["app_id"]), "org.example.Fixture");
+    assert_eq!(s(&grants[0]["capability"]), "ocr");
+    let saved = std::fs::read_to_string(env.dir.join("grants.json")).expect("saved");
+    assert!(saved.contains("org.example.Fixture"), "{saved}");
+    settings
+        .call_method(
+            None::<&str>,
+            OBJ,
+            Some("org.enzimos.AI1.Control"),
+            "RevokeGrant",
+            &("org.example.Fixture", "ocr"),
+        )
+        .await
+        .expect("revoke");
+    let saved = std::fs::read_to_string(env.dir.join("grants.json")).expect("saved");
+    assert!(!saved.contains("org.example.Fixture"), "{saved}");
+    *always.lock().expect("always") = false;
+    *answer.lock().expect("answer") = 1;
+    let path = ocr(&env, &fd, &Opts::new()).await.expect("submitted");
+    let (code, results, _) = response(&mut stream, path.as_str()).await;
+    assert_eq!(
+        (code, s(&results["error"])),
+        (2, "Denied".into()),
+        "asked again"
+    );
+    assert_eq!(seen.lock().expect("seen").len(), asked + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

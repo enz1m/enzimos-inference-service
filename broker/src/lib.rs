@@ -122,6 +122,11 @@ pub struct Config {
     pub roles: RoleTable,
     /// How long finished request objects stay (60 s).
     pub linger: Duration,
+    /// Where apps that are always allowed are remembered, or `None` to keep
+    /// them only in memory.
+    pub grants_file: Option<PathBuf>,
+    /// How long an Allow covers an app's follow-up requests.
+    pub consent_follow_up: Duration,
 }
 
 impl Config {
@@ -134,6 +139,8 @@ impl Config {
             proc_root: "/proc".into(),
             roles: RoleTable::installed(),
             linger: Duration::from_secs(60),
+            grants_file: Some(config_dir.join("enzimos/ai-app-grants.json")),
+            consent_follow_up: consent::FOLLOW_UP,
         }
     }
 

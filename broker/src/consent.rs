@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
 //! Consent prompts for Flatpak callers.
 //!
-//! The Shell Access dialog offers Allow once or Deny. The broker supplies the
-//! verified app identity and fixed wording, and binds consent to one request.
+//! The Shell Access dialog offers Allow or Deny, with a choice to always
+//! allow the app. The broker supplies the verified app identity and fixed
+//! wording. An app that is always allowed is remembered until Settings
+//! revokes it; otherwise an answer covers the app's follow-up requests for
+//! the same capability only while they keep arriving within a short window.
 use enzimos_ai_ipc::Capability;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 /// Bus name of the Shell's portal backend.
@@ -18,6 +22,16 @@ const ACCESS: &str = "org.freedesktop.impl.portal.Access";
 const REQUEST: &str = "org.freedesktop.impl.portal.Request";
 /// An unanswered prompt counts as a denial after this long.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long an Allow keeps covering an app's further requests for the same
+/// capability after its last one, so one question with several model calls
+/// is asked about once.
+pub const FOLLOW_UP: Duration = Duration::from_secs(60);
+/// The longest an Allow covers follow-up requests in total.
+const FOLLOW_UP_LIMIT: Duration = Duration::from_secs(600);
+/// The dialog choice that remembers an Allow.
+const ALWAYS: &str = "always";
+/// Most remembered apps and capabilities.
+const MAX_GRANTS: usize = 512;
 
 /// What to ask about.
 #[derive(Debug, Clone)]
@@ -33,13 +47,15 @@ pub struct Ask {
 /// The user's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// Allow this one request.
+    /// Allow this request and its immediate follow-ups.
     AllowOnce,
+    /// Allow this app until Settings revokes it.
+    AllowAlways,
     /// Deny (also: dismissed, timed out, no dialog available).
     Deny,
 }
 
-/// A decision for one app and capability. Flatpak requests require one-time consent.
+/// A remembered decision for one app and capability.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     /// Flatpak app id.
@@ -52,35 +68,185 @@ pub struct Grant {
     pub last_used_unix: u64,
 }
 
-/// Remembered grants, kept in memory.
 #[derive(Debug, Default)]
-pub struct Grants(std::sync::Mutex<Vec<Grant>>);
+struct Remembered {
+    grants: Vec<Grant>,
+    /// Recent Allow answers: (app, capability) -> (first allowed, last used).
+    recent: HashMap<(String, String), (Instant, Instant)>,
+}
+
+/// Remembered grants, saved to `file` when there is one.
+#[derive(Debug)]
+pub struct Grants {
+    state: std::sync::Mutex<Remembered>,
+    file: Option<PathBuf>,
+    follow_up: Duration,
+}
+
+impl Default for Grants {
+    fn default() -> Self {
+        Self::new(None, FOLLOW_UP)
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 impl Grants {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Grant>> {
-        self.0
+    /// Loads the grants saved in `file`, if any; a missing or malformed file
+    /// remembers nothing.
+    pub fn new(file: Option<PathBuf>, follow_up: Duration) -> Self {
+        let grants = file
+            .as_deref()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|bytes| parse_grants(&bytes))
+            .unwrap_or_default();
+        Self {
+            state: std::sync::Mutex::new(Remembered {
+                grants,
+                recent: HashMap::new(),
+            }),
+            file,
+            follow_up,
+        }
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Remembered> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// All grants.
+    /// All remembered grants.
     pub fn list(&self) -> Vec<Grant> {
-        self.lock().clone()
+        self.lock().grants.clone()
     }
-    /// The remembered answer, if any.
+    /// The remembered answer, if any; a recent Allow counts as allowed.
+    /// An allowed lookup counts as a use.
     pub fn lookup(&self, app_id: &str, capability: Capability) -> Option<bool> {
-        self.lock()
-            .iter()
+        let mut state = self.lock();
+        let now = Instant::now();
+        let follow_up = self.follow_up;
+        state.recent.retain(|_, (first, last)| {
+            now.duration_since(*last) < follow_up && now.duration_since(*first) < FOLLOW_UP_LIMIT
+        });
+        if let Some(grant) = state
+            .grants
+            .iter_mut()
             .find(|g| g.app_id == app_id && g.capability == capability.id())
-            .map(|g| g.granted)
+        {
+            if grant.granted {
+                grant.last_used_unix = now_unix();
+            }
+            return Some(grant.granted);
+        }
+        let key = (app_id.to_owned(), capability.id().to_owned());
+        state.recent.get_mut(&key).map(|(_, last)| {
+            *last = now;
+            true
+        })
+    }
+    /// Records an Allow: remembered for good when `always`, otherwise for
+    /// the app's immediate follow-up requests.
+    pub fn allow(&self, app_id: &str, capability: Capability, always: bool) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        if self.follow_up > Duration::ZERO {
+            state
+                .recent
+                .insert((app_id.to_owned(), capability.id().to_owned()), (now, now));
+        }
+        if !always {
+            return;
+        }
+        state
+            .grants
+            .retain(|g| !(g.app_id == app_id && g.capability == capability.id()));
+        if state.grants.len() >= MAX_GRANTS {
+            crate::log("too many remembered AI grants; not remembering another");
+            return;
+        }
+        state.grants.push(Grant {
+            app_id: app_id.to_owned(),
+            capability: capability.id().to_owned(),
+            granted: true,
+            last_used_unix: now_unix(),
+        });
+        self.save(&state.grants);
     }
     /// Forgets grants of an app (one capability, or all when `None`);
-    /// returns how many were removed.
+    /// returns how many remembered grants were removed.
     pub fn revoke(&self, app_id: &str, capability: Option<Capability>) -> usize {
-        let mut g = self.lock();
-        let before = g.len();
-        g.retain(|g| !(g.app_id == app_id && capability.is_none_or(|c| g.capability == c.id())));
-        before - g.len()
+        let mut state = self.lock();
+        let before = state.grants.len();
+        state
+            .grants
+            .retain(|g| !(g.app_id == app_id && capability.is_none_or(|c| g.capability == c.id())));
+        state
+            .recent
+            .retain(|(app, cap), _| !(app == app_id && capability.is_none_or(|c| cap == c.id())));
+        let removed = before - state.grants.len();
+        if removed > 0 {
+            self.save(&state.grants);
+        }
+        removed
     }
+    fn save(&self, grants: &[Grant]) {
+        let Some(path) = &self.file else { return };
+        if let Err(error) = write_grants(path, grants) {
+            crate::log(&format!("saving AI grants: {error}"));
+        }
+    }
+}
+
+fn parse_grants(bytes: &[u8]) -> Vec<Grant> {
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_slice(bytes) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let app_id = row["app_id"].as_str()?;
+            let capability = Capability::from_id(row["capability"].as_str()?)?;
+            (row["granted"] == true && crate::identity::valid_app_id(app_id)).then(|| Grant {
+                app_id: app_id.to_owned(),
+                capability: capability.id().to_owned(),
+                granted: true,
+                last_used_unix: row["last_used_unix"].as_u64().unwrap_or(0),
+            })
+        })
+        .take(MAX_GRANTS)
+        .collect()
+}
+
+fn write_grants(path: &std::path::Path, grants: &[Grant]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let rows: Vec<serde_json::Value> = grants
+        .iter()
+        .map(|g| {
+            serde_json::json!({"app_id": g.app_id, "capability": g.capability,
+                "granted": g.granted, "last_used_unix": g.last_used_unix})
+        })
+        .collect();
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!(
+        ".{}.{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("grants"),
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(serde_json::Value::Array(rows).to_string().as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, path)
 }
 
 /// A consent prompt implementation.
@@ -164,7 +330,7 @@ fn wording_named(ask: &Ask, name: Option<&str>) -> (String, String, String) {
     (
         format!("Allow {who} to use on-device AI?"),
         format!("{whom} wants to {}.", verb(ask.capability)),
-        "The data stays on this device and is not stored. You will be asked again next time."
+        "The data stays on this device and is not stored. You can change this in Settings \u{203a} AI."
             .to_owned(),
     )
 }
@@ -206,9 +372,16 @@ impl PortalConsent {
         };
         let (title, subtitle, body) = wording(&ask);
         let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-        options.insert("grant_label", Value::from("Allow once"));
+        options.insert("grant_label", Value::from("Allow"));
         options.insert("deny_label", Value::from("Deny"));
         options.insert("modal", Value::from(true));
+        let choices = vec![(
+            ALWAYS,
+            "Always allow for this app",
+            Vec::<(&str, &str)>::new(),
+            "false",
+        )];
+        options.insert("choices", Value::from(choices));
         // Closes the dialog if this future is dropped before an answer.
         let mut guard = CloseOnDrop {
             conn: self.conn.clone(),
@@ -231,6 +404,7 @@ impl PortalConsent {
                 .body()
                 .deserialize::<(u32, HashMap<String, OwnedValue>)>()
             {
+                Ok((0, results)) if always_chosen(&results) => Answer::AllowAlways,
                 Ok((0, _)) => Answer::AllowOnce,
                 _ => Answer::Deny,
             },
@@ -240,11 +414,24 @@ impl PortalConsent {
             }
             Err(_) => Answer::Deny,
         };
-        if answer == Answer::AllowOnce {
+        if answer != Answer::Deny {
             guard.handle = None;
         }
         answer
     }
+}
+
+/// Whether the dialog's results check the always-allow choice.
+fn always_chosen(results: &HashMap<String, OwnedValue>) -> bool {
+    results
+        .get("choices")
+        .and_then(|value| value.try_clone().ok())
+        .and_then(|value| Vec::<(String, String)>::try_from(value).ok())
+        .is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|(id, value)| id == ALWAYS && value == "true")
+        })
 }
 
 impl Consent for PortalConsent {
@@ -295,6 +482,86 @@ mod tests {
             s,
             "Photos (org.example.App) wants to recognize text in an image."
         );
+    }
+
+    #[test]
+    fn an_allow_covers_only_quick_follow_ups_for_the_same_capability() {
+        let grants = Grants::new(None, Duration::from_millis(200));
+        assert_eq!(grants.lookup("org.example.App", Capability::Chat), None);
+        grants.allow("org.example.App", Capability::Chat, false);
+        assert_eq!(
+            grants.lookup("org.example.App", Capability::Chat),
+            Some(true)
+        );
+        assert_eq!(grants.lookup("org.example.App", Capability::Ocr), None);
+        assert_eq!(grants.lookup("org.example.Other", Capability::Chat), None);
+        assert!(grants.list().is_empty(), "not remembered");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(grants.lookup("org.example.App", Capability::Chat), None);
+
+        grants.allow("org.example.App", Capability::Chat, false);
+        assert_eq!(grants.revoke("org.example.App", None), 0);
+        assert_eq!(
+            grants.lookup("org.example.App", Capability::Chat),
+            None,
+            "revoked"
+        );
+    }
+
+    #[test]
+    fn always_allow_is_saved_privately_and_revocable() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("state/grants.json");
+        let grants = Grants::new(Some(file.clone()), Duration::ZERO);
+        grants.allow("org.example.App", Capability::Chat, true);
+        assert_eq!(
+            grants.lookup("org.example.App", Capability::Chat),
+            Some(true)
+        );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file)
+                .expect("saved")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let reloaded = Grants::new(Some(file.clone()), Duration::ZERO);
+        assert_eq!(
+            reloaded.lookup("org.example.App", Capability::Chat),
+            Some(true)
+        );
+        assert_eq!(reloaded.lookup("org.example.App", Capability::Ocr), None);
+        assert_eq!(
+            reloaded.revoke("org.example.App", Some(Capability::Chat)),
+            1
+        );
+        let reloaded = Grants::new(Some(file), Duration::ZERO);
+        assert!(reloaded.list().is_empty());
+    }
+
+    #[test]
+    fn saved_grants_keep_only_valid_allowed_rows() {
+        let rows = br#"[{"app_id":"org.example.App","capability":"chat","granted":true},
+            {"app_id":"bad id","capability":"chat","granted":true},
+            {"app_id":"org.example.App","capability":"unknown","granted":true},
+            {"app_id":"org.example.Other","capability":"ocr","granted":false}]"#;
+        let grants = parse_grants(rows);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].capability, "chat");
+        assert!(parse_grants(b"not json").is_empty());
+    }
+
+    #[test]
+    fn the_always_choice_is_read_from_the_dialog_results() {
+        let mut results = HashMap::new();
+        assert!(!always_chosen(&results));
+        let choices = vec![("always".to_owned(), "true".to_owned())];
+        results.insert(
+            "choices".to_owned(),
+            OwnedValue::try_from(Value::from(choices)).expect("value"),
+        );
+        assert!(always_chosen(&results));
     }
 
     #[test]

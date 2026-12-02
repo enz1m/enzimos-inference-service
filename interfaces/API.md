@@ -83,7 +83,7 @@ The output pipe carries newline-delimited JSON with an OpenAI-style
 `choices[0].delta` and `choices[0].finish_reason`. Read it until EOF, then
 confirm success through `Request.GetResult` or `Response` before acting on
 any returned function calls. Cancel with `Request.Cancel` or disconnect.
-Flatpak callers need consent for each completion. The normal concurrency
+Flatpak callers need consent, as described under consent below. The normal concurrency
 limits also apply, with at most 24 starts per caller and 120 across the broker
 in a rolling minute. The worker starts fresh for each request and is retired
 at the end. Chat shares the local AI memory budget and the chat engine slot.
@@ -161,7 +161,7 @@ the life of the request. Anything ambiguous is refused with `Denied`.
 |---|---|---|
 | Shell, Settings, Dictation | trusted channel (below) | none; reserved capacity |
 | Native app | pidfd, no Flatpak metadata | none for foreground requests on data it supplies; metered and attributed |
-| Flatpak app | pidfd of the bus proxy, `.flatpak-info` read from the proxy's root | prompt: "Allow once" or "Deny" |
+| Flatpak app | pidfd of the bus proxy, `.flatpak-info` read from the proxy's root | prompt: "Allow" or "Deny", with "Always allow for this app" |
 
 Flatpak apps must declare the bus name in their manifest:
 
@@ -172,9 +172,14 @@ finish-args:
 
 Without it the sandbox's bus proxy hides the service. The prompt is drawn by
 the broker's trusted consent dialog with the verified app name and fixed
-wording. Pass `parent_window` so it appears over your window. Consent covers one
-request. Denial returns `Denied`, and `Control.RevokeGrant` cancels the app's
-queued and running work.
+wording. Pass `parent_window` so it appears over your window. An Allow covers the
+request and the app's further requests for the same capability while each
+follows the previous one within a minute (at most ten minutes), so one user
+action that makes several calls is asked about once. "Always allow for this
+app" is remembered per app and capability until Settings › AI removes it
+(`Control.ListGrants` and `Control.RevokeGrant`). Denial returns `Denied`, and
+`Control.RevokeGrant` cancels the app's queued and running work. A request's
+`timeout_ms` starts once consent is given, not while the prompt waits.
 
 Background or unattended third-party requests are not supported in v1.
 

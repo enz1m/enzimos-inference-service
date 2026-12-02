@@ -152,14 +152,19 @@ pub struct Core {
     requests: Mutex<HashMap<String, HashMap<String, Arc<RequestShared>>>>,
     activity: Mutex<BTreeMap<(String, String, String), Activity>>,
     trusted: Mutex<Vec<(Arc<Peer>, Connection)>>,
-    /// Remembered consent (empty in v1).
+    /// Remembered consent.
     pub grants: crate::consent::Grants,
+    /// Lets one consent question finish before the next is decided, so
+    /// concurrent requests from an app that was just allowed are not asked again.
+    consent_turn: tokio::sync::Mutex<()>,
     next: AtomicU64,
 }
 
 impl Core {
     /// New state.
     pub fn new(config: Config, consent: Arc<dyn Consent>) -> Arc<Self> {
+        let grants =
+            crate::consent::Grants::new(config.grants_file.clone(), config.consent_follow_up);
         Arc::new(Self {
             procfs: ProcFs::new(config.proc_root.clone()),
             inference: Inference::new(config.inference_socket.clone()),
@@ -170,7 +175,8 @@ impl Core {
             requests: Mutex::new(HashMap::new()),
             activity: Mutex::new(BTreeMap::new()),
             trusted: Mutex::new(Vec::new()),
-            grants: crate::consent::Grants::default(),
+            grants,
+            consent_turn: tokio::sync::Mutex::new(()),
             next: AtomicU64::new(1),
         })
     }
@@ -499,6 +505,7 @@ async fn work(
     fds: Vec<OwnedFd>,
     ask: Option<Ask>,
     ticket: &Mutex<Ticket>,
+    admitted: tokio::sync::oneshot::Sender<()>,
 ) -> Outcome {
     let cap = job.capability;
     let _ = RequestObject::progress(emitter, "queued", -1.0).await;
@@ -525,18 +532,29 @@ async fn work(
         }
     }
     if let Some(ask) = ask {
+        let _turn = core.consent_turn.lock().await;
         match core.grants.lookup(&ask.app_id, cap) {
             Some(true) => {}
             Some(false) => return Outcome::Failed(denied("access was denied in Settings")),
             None => {
                 let _ = RequestObject::progress(emitter, "consent", -1.0).await;
-                if core.consent.ask(ask).await != Answer::AllowOnce {
+                let app_id = ask.app_id.clone();
+                let answer = core.consent.ask(ask).await;
+                if answer == Answer::Deny {
                     return Outcome::Failed(denied("the user declined"));
+                }
+                core.grants
+                    .allow(&app_id, cap, answer == Answer::AllowAlways);
+                if answer == Answer::AllowAlways {
+                    core.notify_trusted(&["grants".to_owned()]).await;
                 }
                 let _ = RequestObject::progress(emitter, "queued", -1.0).await;
             }
         }
     }
+    // The request's own time limit starts once it may run, not while the
+    // person is still deciding.
+    let _ = admitted.send(());
     if core.disabled() {
         return Outcome::Failed(Failure::new(ErrorName::Disabled, "local AI is turned off"));
     }
@@ -611,13 +629,20 @@ async fn drive(d: Drive) {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     };
+    let (admitted, admission) = tokio::sync::oneshot::channel();
+    let expired = async move {
+        if admission.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(deadline).await;
+    };
     let outcome = tokio::select! {
-        o = work(&core, &emitter, job, fds, ask, &ticket) => o,
+        o = work(&core, &emitter, job, fds, ask, &ticket, admitted) => o,
         _ = cancel.wait_for(|c| *c) => Outcome::Cancelled,
         () = caller_exit => Outcome::Cancelled,
         () = disabled => Outcome::Failed(Failure::new(ErrorName::Disabled, "local AI is turned off")),
-        () = tokio::time::sleep(deadline) => Outcome::Failed(Failure {
-            message: "the request timed out".into(),
+        () = expired => Outcome::Failed(Failure {
+            message: "On-device AI took too long to answer. Try again.".into(),
             ..Failure::internal("timeout")
         }),
     };
@@ -1338,7 +1363,7 @@ impl Control {
         ))
     }
 
-    /// v1 keeps no remembered grants: every Flatpak request is asked once.
+    /// Apps the person chose to always allow.
     async fn list_grants(&self) -> Result<Vec<HashMap<String, OwnedValue>>, AiError> {
         self.read()?;
         let rows: Vec<J> = self
