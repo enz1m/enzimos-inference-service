@@ -184,6 +184,9 @@ fn fixture(id: u64, model: &Model) -> Result<(Job, Vec<OwnedFd>), Failure> {
             None
         }
     };
+    if capability == Capability::Speech {
+        return Ok((job, vec![discarded_audio()?]));
+    }
     if let Some((bytes, format)) = assets {
         use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
         let failure = |_| Failure::internal("benchmark fixture unavailable");
@@ -221,6 +224,20 @@ fn sample_sentence(language: &str) -> &'static str {
         "es" => "Un paseo por el parque en un día soleado.",
         _ => "A walk through the park on a sunny day.",
     }
+}
+
+/// The write end of a pipe whose audio is read and dropped, so synthesis is
+/// measured without a playback device.
+fn discarded_audio() -> Result<OwnedFd, Failure> {
+    let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+        .map_err(|_| Failure::internal("benchmark audio pipe unavailable"))?;
+    std::thread::Builder::new()
+        .name("benchmark-audio".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::fs::File::from(reader), &mut std::io::sink());
+        })
+        .map_err(|_| Failure::internal("benchmark audio pipe unavailable"))?;
+    Ok(writer)
 }
 
 pub(super) fn units(capability: Capability, result: &Map<String, Value>) -> (f64, &'static str) {
@@ -266,4 +283,32 @@ pub(crate) fn result(
         ("throughput".into(), json!(throughput)),
         ("unit".into(), json!(unit)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_benchmark_supplies_a_drained_audio_pipe() {
+        let body = json!({"schema": 1, "models": {"voice": {
+            "capability": "speech", "host": "onnx", "profile": "tts-piper",
+            "files": [{"role": "model", "path": "/x/voice.onnx", "sha256": "a".repeat(64)}],
+        }}});
+        let model =
+            &super::super::profiles::parse(body.to_string().as_bytes(), "catalog").unwrap()[0];
+        let (job, fds) = fixture(7, model).unwrap();
+        assert_eq!(job.texts.len(), 1);
+        let [pipe] = fds.as_slice() else {
+            panic!("one audio pipe expected");
+        };
+        let stat = rustix::fs::fstat(pipe).unwrap();
+        assert_eq!(
+            rustix::fs::FileType::from_raw_mode(stat.st_mode),
+            rustix::fs::FileType::Fifo
+        );
+        // More than a pipe buffer holds: the reader keeps draining it.
+        let mut writer = std::fs::File::from(fds.into_iter().next().unwrap());
+        writer.write_all(&vec![0; 1 << 20]).unwrap();
+    }
 }
