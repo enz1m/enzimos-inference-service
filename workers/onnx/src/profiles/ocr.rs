@@ -725,30 +725,44 @@ pub fn ctc_decode(seq: &[f32], t: usize, c: usize) -> Vec<(usize, usize, f32)> {
 /// Groups lines into blocks and orders them for reading; returns the text
 /// (lines joined by `\n`, blocks by `\n\n`) and the ordered blocks.
 pub fn layout(mut lines: Vec<Line>) -> (String, Vec<Vec<Line>>) {
-    lines.sort_by_key(|l| (l.bbox.y0, l.bbox.x0));
-    // Join fragments on the same row that sit close together.
+    // Join fragments on the same row that sit close together, left to right
+    // so that each fragment extends a row at its right end. A fragment with a
+    // higher top (a capital or ascender) must not start a row of its own.
+    lines.sort_by_key(|l| (l.bbox.x0, l.bbox.y0));
     let mut rows: Vec<Line> = Vec::new();
     for line in lines {
         let h = line.height.max(1.0);
-        let joined = rows.iter_mut().rev().take(8).find(|r| {
-            let overlap = (r.bbox.y1.min(line.bbox.y1) - r.bbox.y0.max(line.bbox.y0)) as f32;
-            let min_h = r.bbox.h().min(line.bbox.h()).max(1) as f32;
-            let gap = (line.bbox.x0 - r.bbox.x1) as f32;
-            overlap > 0.6 * min_h && gap > -0.3 * h && gap < 1.2 * h
-        });
+        let joined = rows
+            .iter_mut()
+            .filter_map(|r| {
+                let overlap = (r.bbox.y1.min(line.bbox.y1) - r.bbox.y0.max(line.bbox.y0)) as f32;
+                let min_h = r.bbox.h().min(line.bbox.h()).max(1) as f32;
+                let gap = (line.bbox.x0 - r.bbox.x1) as f32;
+                // Detector boxes are padded, so neighbours on a row can
+                // overlap a little; a fragment mostly inside another is not
+                // its neighbour.
+                let min_w = (r.bbox.x1 - r.bbox.x0)
+                    .min(line.bbox.x1 - line.bbox.x0)
+                    .max(1) as f32;
+                (overlap > 0.6 * min_h && gap < 1.2 * h && -gap < 0.5 * min_w)
+                    .then_some((gap.abs(), r))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, r)| r);
         match joined {
             Some(r) => {
-                r.text = format!("{} {}", r.text, line.text);
-                r.bbox = r.bbox.union(&line.bbox);
                 let n = r.words.len().max(1) as f32;
                 let m = line.words.len().max(1) as f32;
                 r.confidence = (r.confidence * n + line.confidence * m) / (n + m);
-                r.words.extend(line.words);
                 r.height = r.height.max(line.height);
+                r.bbox = r.bbox.union(&line.bbox);
+                r.text = format!("{} {}", r.text, line.text);
+                r.words.extend(line.words);
             }
             None => rows.push(line),
         }
     }
+    rows.sort_by_key(|r| (r.bbox.y0, r.bbox.x0));
     // Chain rows into paragraphs: the next row starts just below and
     // overlaps horizontally with similar height.
     let mut blocks: Vec<Vec<Line>> = Vec::new();
@@ -954,5 +968,59 @@ mod tests {
             line("John", 60, 1, 100, 21),
         ]);
         assert_eq!(text, "Name: John");
+    }
+
+    #[test]
+    fn higher_fragment_joins_a_row_built_from_pieces() {
+        // A sign photo: "Sale" starts higher than "Garden", and "Center"
+        // only reaches "Sale" once it has joined "Garden".
+        let heights = [195.0, 194.0, 192.0, 280.0, 245.0];
+        let lines = [
+            line("Sale", 2691, 1128, 3211, 1324),
+            line("Garden", 935, 1129, 1793, 1323),
+            line("Center", 1839, 1129, 2649, 1328),
+            line("daily 9 to 6", 1569, 1509, 2970, 1829),
+            line("Open", 924, 1552, 1579, 1805),
+        ];
+        // Heights across the text, as the detector measures them.
+        let lines = lines
+            .into_iter()
+            .zip(heights)
+            .map(|(line, height)| Line { height, ..line })
+            .collect();
+        let (text, blocks) = layout(lines);
+        assert_eq!(text, "Garden Center Sale\nOpen daily 9 to 6");
+        assert_eq!(blocks.len(), 1);
+    }
+
+    #[test]
+    fn padded_neighbours_on_a_row_join() {
+        // Boxes from a cropped terminal: each row's fragments overlap by
+        // about half a line height.
+        let (text, blocks) = layout(vec![
+            line("w screenshot tool can read text.", 0, 206, 332, 226),
+            line("Choose an area,", 322, 206, 478, 227),
+            line("rag", 0, 229, 35, 247),
+            line("across the words you need", 28, 227, 468, 247),
+            line("hing runs on this device.", 0, 247, 461, 268),
+        ]);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            text,
+            "w screenshot tool can read text. Choose an area,\nrag across the words you need\nhing runs on this device."
+        );
+    }
+
+    #[test]
+    fn taller_fragment_on_the_right_keeps_word_order() {
+        // "Sale" has a capital and an ascender, so its box starts higher.
+        let (text, blocks) = layout(vec![
+            line("Garden Center", 100, 104, 640, 160),
+            line("Sale", 670, 96, 860, 160),
+            line("Open", 100, 200, 300, 264),
+            line("daily 9 to 6", 330, 204, 760, 264),
+        ]);
+        assert_eq!(text, "Garden Center Sale\nOpen daily 9 to 6");
+        assert_eq!(blocks.len(), 1);
     }
 }
