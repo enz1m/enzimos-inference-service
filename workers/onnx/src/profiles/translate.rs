@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 
 /// SentencePiece's word boundary marker.
 const SPACE: char = '\u{2581}';
-/// Source tokens per sentence; longer sentences are cut.
+/// Maximum source tokens per sentence, including the end marker.
 const MAX_SOURCE_TOKENS: usize = 256;
 const MAX_TEXTS: usize = 128;
 const MAX_TOTAL_BYTES: usize = 64 << 10;
@@ -262,11 +262,19 @@ impl Translate {
     /// Translates one sentence.
     ///
     /// # Errors
-    /// Stopped or a runtime failure.
+    /// The sentence exceeds the source token budget, the job is stopped, or the runtime fails.
     pub fn sentence(&mut self, text: &str, ctx: &Ctx) -> Result<String, Failure> {
         let c = self.config;
         let mut ids = self.tokenizer.encode(text);
-        ids.truncate(MAX_SOURCE_TOKENS - 1);
+        if ids.len() >= MAX_SOURCE_TOKENS {
+            return Err(Failure::new(
+                ErrorName::TooLarge,
+                format!(
+                    "translation sentence exceeds {} source tokens",
+                    MAX_SOURCE_TOKENS - 1
+                ),
+            ));
+        }
         ids.push(c.eos);
         let len = ids.len();
         let mask = vec![1i64; len];

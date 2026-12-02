@@ -123,9 +123,10 @@ language subtags match the request's `source` option and `target`.
 `ListLanguagePairs` lists installed directions, then those the verified catalog
 offers. With no matching model the request fails with `NotInstalled`.
 
-The worker splits each text at line breaks and sentence ends, encodes each
+The worker splits each text at line breaks and sentence ends and encodes each
 sentence with the SentencePiece Unigram vocabulary from `tokenizer.json`
-(NFKC, highest-scoring segmentation), runs the encoder once and decodes
+(NFKC, highest-scoring segmentation). A sentence exceeding 255 source
+tokens returns `TooLarge`. The worker runs the encoder once and decodes
 greedily with the merged decoder's key/value cache.
 
 ## Confinement
