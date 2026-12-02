@@ -185,8 +185,9 @@ when its configuration changes; the next request uses the new resource policy.
 Gateway selection never sends a request or falls back to another provider.
 
 Inference supports `cpu_threads` (null,1,2), `memory_mib` (256–2048),
-`idle_seconds` (1–3600), `context` (4096–8192), installed `backend` or `auto`, and a
-registered text `default_model`. Gateway supports only `default_provider`, selected
+`idle_seconds` (1–3600), `context` (4096–131072, capped at the model's trained
+context), installed `backend` or `auto`, and a registered text `default_model`.
+Gateway supports only `default_provider`, selected
 from already configured, enabled chat providers. This API cannot add runtimes,
 model paths, credentials, endpoints or an OAuth registration.
 
@@ -209,6 +210,10 @@ not hardware compatibility or performance qualification. It does not probe devic
 start inference or expose executable paths. `auto` remains a preference, rather
 than an installed runtime. Explicit selection still uses the existing resource
 limits and error handling; calibration is required for automatic GPU selection.
+
+`GET /v1/models` gives each text model its effective `context` and, when its GGUF
+header declares them, `max_context`, `kv_bytes_per_token` (16-bit cache) and
+`file_mib`, so a client can show what a longer context costs.
 
 ## License
 

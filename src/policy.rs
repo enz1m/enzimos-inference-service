@@ -13,17 +13,54 @@ pub fn context(config: &Value) -> u64 {
     context_for_model(config, config["default_model"].as_str().unwrap_or_default())
 }
 
+/// The shortest and longest context a preference may ask for. A model's own
+/// trained context can be shorter and then wins.
+pub const MIN_CONTEXT: u64 = 4096;
+pub const MAX_CONTEXT: u64 = 131_072;
+
 pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
-    if let Some(explicit) = config["context"].as_u64() {
-        return explicit;
+    let chosen = config["context"].as_u64().unwrap_or_else(|| {
+        let budget = memory_mib(config);
+        match (config["models"][model]["architecture"].as_str(), model) {
+            (Some("lfm3"), _) | (_, "lfm3-vl-2b") if budget >= 1900.0 => 8192,
+            (Some("minicpm"), _) | (_, "minicpm5-1b") if budget >= 1900.0 => 8192,
+            _ if budget >= 1900.0 => 6144,
+            _ => 4608,
+        }
+    });
+    model_limits(config, model).map_or(chosen, |limits| chosen.min(limits.max_context))
+}
+
+/// A registered text model's trained context and cache cost, read once per file.
+pub(crate) fn model_limits(config: &Value, model: &str) -> Option<crate::models::TextLimits> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (std::path::PathBuf, u64, i64, i64);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Option<crate::models::TextLimits>>>> =
+        OnceLock::new();
+    let path = Path::new(config["models"][model]["path"].as_str()?);
+    let meta = fs::metadata(path).ok()?;
+    let key = (
+        path.to_path_buf(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(limits) = cache.lock().ok()?.get(&key) {
+        return *limits;
     }
-    let budget = memory_mib(config);
-    match (config["models"][model]["architecture"].as_str(), model) {
-        (Some("lfm3"), _) | (_, "lfm3-vl-2b") if budget >= 1900.0 => 8192,
-        (Some("minicpm"), _) | (_, "minicpm5-1b") if budget >= 1900.0 => 8192,
-        _ if budget >= 1900.0 => 6144,
-        _ => 4608,
-    }
+    let limits = crate::models::text_limits(path);
+    cache.lock().ok()?.insert(key, limits);
+    limits
+}
+
+/// Whether a context preference is in the supported range.
+pub fn valid_context(value: &Value) -> bool {
+    value.is_null()
+        || value
+            .as_u64()
+            .is_some_and(|context| (MIN_CONTEXT..=MAX_CONTEXT).contains(&context))
 }
 pub fn memory_mib(config: &Value) -> f64 {
     config
@@ -261,11 +298,7 @@ pub fn validate(config: &Value, verify: bool) -> Result<(), String> {
     if config.get("schema") != Some(&json!(1)) {
         return Err("unsupported configuration schema".into());
     }
-    if !config["context"].is_null()
-        && !config["context"]
-            .as_u64()
-            .is_some_and(|value| (4096..=8192).contains(&value))
-    {
+    if !valid_context(&config["context"]) {
         return Err("context outside supported policy".into());
     }
     if !(1..=3600).contains(&get_u64(config, "idle_seconds", 60)) {
@@ -687,6 +720,26 @@ pub(crate) mod tests {
             5120,
             "explicit preference"
         );
+    }
+
+    #[test]
+    fn longer_contexts_are_accepted_up_to_the_model_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("hybrid.gguf");
+        crate::models::tests::hybrid_gguf(&model, 32_768);
+        let mut config = json!({"memory_mib": 1900, "context": 65_536,
+            "models": {"m": {"architecture": "lfm3", "path": model}}});
+        assert_eq!(
+            context_for_model(&config, "m"),
+            32_768,
+            "trained limit wins"
+        );
+        config["context"] = json!(16_384);
+        assert_eq!(context_for_model(&config, "m"), 16_384);
+        assert!(valid_context(&json!(MAX_CONTEXT)));
+        assert!(valid_context(&Value::Null));
+        assert!(!valid_context(&json!(MAX_CONTEXT * 2)));
+        assert!(!valid_context(&json!(2048)));
     }
 
     #[test]

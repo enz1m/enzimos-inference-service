@@ -229,11 +229,7 @@ impl Supervisor {
                     return Err("resource preference outside supported policy".into());
                 }
             }
-            if !value["context"].is_null()
-                && !value["context"]
-                    .as_u64()
-                    .is_some_and(|value| (4096..=8192).contains(&value))
-            {
+            if !policy::valid_context(&value["context"]) {
                 return Err("context outside supported policy".into());
             }
             let backend = value["backend"].as_str().unwrap_or_default();
@@ -1086,6 +1082,13 @@ impl Supervisor {
                         let mut entry = json!({"id": id, "object": "model", "kind": m.get("kind").cloned().unwrap_or_else(|| json!("llm"))});
                         if entry["kind"] == "llm" {
                             entry["context"] = json!(policy::context_for_model(&config, id));
+                            if let Some(limits) = policy::model_limits(&config, id) {
+                                entry["max_context"] = json!(limits.max_context);
+                                entry["kv_bytes_per_token"] = json!(limits.kv_bytes_per_token);
+                            }
+                            if let Some(bytes) = m["path"].as_str().and_then(|path| std::fs::metadata(path).ok()).map(|meta| meta.len()) {
+                                entry["file_mib"] = json!(bytes.div_ceil(1_048_576));
+                            }
                         }
                         let title = match m.get("title").and_then(Value::as_str) {
                             // Existing registries store the artifact stem for the bundled Whisper model.

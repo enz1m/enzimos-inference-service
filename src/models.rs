@@ -145,6 +145,115 @@ fn gguf(reader: &mut impl Read) -> Result<Identity, String> {
     })
 }
 
+/// What a text model's own header says about its context window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextLimits {
+    /// The context length the model was trained for.
+    pub max_context: u64,
+    /// Bytes of 16-bit key/value cache each token of context adds.
+    pub kv_bytes_per_token: u64,
+}
+
+/// Reads a GGUF text model's trained context and per-token cache size.
+#[must_use]
+pub fn text_limits(path: &Path) -> Option<TextLimits> {
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if &magic != b"GGUF" || !(2..=3).contains(&read_u32(&mut reader).ok()?) {
+        return None;
+    }
+    let _tensors = read_u64(&mut reader).ok()?;
+    let entries = read_u64(&mut reader).ok()?;
+    if entries > 100_000 {
+        return None;
+    }
+    let mut architecture = None;
+    let mut numbers = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    for _ in 0..entries {
+        let key = read_string(&mut reader).ok()?;
+        let kind = read_u32(&mut reader).ok()?;
+        if key == "general.architecture" {
+            architecture = read_value(&mut reader, kind, true).ok()?;
+            continue;
+        }
+        let wanted = [
+            ".context_length",
+            ".block_count",
+            ".embedding_length",
+            ".attention.head_count",
+            ".attention.head_count_kv",
+            ".attention.key_length",
+            ".attention.value_length",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix));
+        if wanted {
+            numbers.insert(key, read_numbers(&mut reader, kind).ok()?);
+        } else {
+            read_value(&mut reader, kind, false).ok()?;
+        }
+    }
+    let architecture = architecture?;
+    let first = |name: &str| {
+        numbers
+            .get(&format!("{architecture}.{name}"))
+            .and_then(|values| values.first().copied())
+    };
+    let max_context = first("context_length")?;
+    let layers = first("block_count")?;
+    let heads = first("attention.head_count")?.max(1);
+    let head_size = first("embedding_length").map(|width| width / heads);
+    let key = first("attention.key_length").or(head_size)?;
+    let value = first("attention.value_length").or(head_size)?;
+    let kv_heads = numbers
+        .get(&format!("{architecture}.attention.head_count_kv"))
+        .cloned()
+        .unwrap_or_else(|| vec![heads]);
+    // A single count applies to every layer; a list names each layer, and
+    // recurrent or convolution layers without attention list zero.
+    let cached: u64 = if kv_heads.len() == 1 {
+        kv_heads[0].saturating_mul(layers)
+    } else {
+        kv_heads.iter().sum()
+    };
+    Some(TextLimits {
+        max_context,
+        kv_bytes_per_token: cached.saturating_mul(key + value).saturating_mul(2),
+    })
+}
+
+/// Reads one integer GGUF value or array of integers.
+fn read_numbers(reader: &mut impl Read, kind: u32) -> std::io::Result<Vec<u64>> {
+    if kind != 9 {
+        return Ok(read_number(reader, kind)?.into_iter().collect());
+    }
+    let inner = read_u32(reader)?;
+    let count = read_u64(reader)?;
+    if count > 4096 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut values = Vec::new();
+    for _ in 0..count {
+        values.extend(read_number(reader, inner)?);
+    }
+    Ok(values)
+}
+
+/// Reads one integer; other kinds are skipped and give `None`.
+fn read_number(reader: &mut impl Read, kind: u32) -> std::io::Result<Option<u64>> {
+    let size = match kind {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4 | 5 => 4,
+        10 | 11 => 8,
+        _ => return read_value(reader, kind, false).map(|_| None),
+    };
+    let mut bytes = [0; 8];
+    reader.read_exact(&mut bytes[..size])?;
+    Ok(Some(u64::from_le_bytes(bytes)))
+}
+
 fn read_u32(reader: &mut impl Read) -> std::io::Result<u32> {
     let mut b = [0; 4];
     reader.read_exact(&mut b)?;
@@ -766,7 +875,7 @@ fn seed_registry(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A GGUF header with `general.*` strings among other keys, an array
@@ -799,6 +908,57 @@ mod tests {
             string(&mut b, value);
         }
         std::fs::write(path, b).unwrap();
+    }
+
+    /// A hybrid model header: attention on every other layer, as a list.
+    pub(crate) fn hybrid_gguf(path: &Path, trained: u32) {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3_u32.to_le_bytes());
+        b.extend(0_u64.to_le_bytes());
+        b.extend(7_u64.to_le_bytes());
+        let string = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        string(&mut b, "general.architecture");
+        b.extend(8_u32.to_le_bytes());
+        string(&mut b, "lfm3");
+        for (key, value) in [
+            ("lfm3.context_length", trained),
+            ("lfm3.block_count", 4),
+            ("lfm3.attention.head_count", 16),
+            ("lfm3.attention.key_length", 128),
+            ("lfm3.attention.value_length", 128),
+        ] {
+            string(&mut b, key);
+            b.extend(4_u32.to_le_bytes());
+            b.extend(value.to_le_bytes());
+        }
+        string(&mut b, "lfm3.attention.head_count_kv");
+        b.extend(9_u32.to_le_bytes());
+        b.extend(5_u32.to_le_bytes());
+        b.extend(4_u64.to_le_bytes());
+        for heads in [0_i32, 4, 0, 4] {
+            b.extend(heads.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn text_limits_count_only_attention_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hybrid.gguf");
+        hybrid_gguf(&path, 128_000);
+        assert_eq!(
+            text_limits(&path),
+            Some(TextLimits {
+                max_context: 128_000,
+                kv_bytes_per_token: 2 * 4 * (128 + 128) * 2,
+            })
+        );
+        let plain = dir.path().join("plain.gguf");
+        gguf_file(&plain, "Plain", "llama");
+        assert_eq!(text_limits(&plain), None, "no layer counts");
     }
 
     #[test]
