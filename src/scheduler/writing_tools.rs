@@ -86,7 +86,13 @@ impl Scheduler {
         lock(&self.writing_tools).upgrade()?.app_text_model()
     }
 
-    pub(crate) fn admit_app_text(&self, capability: Capability, growth_mib: u64) -> Result<Reservation<'_>, Failure> {
+    pub(crate) fn admit_app_text<T>(
+        &self,
+        capability: Capability,
+        limit_mib: u64,
+        weights_mib: u64,
+        reserve: impl FnOnce(u64) -> Result<T, Failure>,
+    ) -> Result<(Reservation<'_>, T), Failure> {
         let inner = lock(&self.inner);
         if inner
             .services
@@ -98,11 +104,15 @@ impl Scheduler {
         }
         // Keep first-press headroom before the Voice Typing unit has a populated cgroup.
         let snapshot = self.snapshot_with_dictation(&inner, true);
-        if snapshot.under_pressure() || snapshot.available_mib() < growth_mib {
+        // The configured limit is a ceiling. A smaller model can run within
+        // the RAM left after the desktop and Voice Typing reservations.
+        let budget = limit_mib.min(snapshot.available_mib());
+        if snapshot.under_pressure() || budget < weights_mib {
             return Err(Failure::busy("local AI memory headroom", 2000));
         }
+        let job = reserve(budget)?;
         self.app_text_active.store(true, Ordering::Relaxed);
-        Ok(Reservation(&self.app_text_active))
+        Ok((Reservation(&self.app_text_active), job))
     }
 
     pub(super) async fn transform(
@@ -144,7 +154,36 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::Config;
     use enzimos_ai_ipc::{Caller, Priority, TRANSFORM_KINDS};
+
+    #[test]
+    fn app_text_uses_available_memory_up_to_the_configured_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::installed(None);
+        cfg.delegate = false;
+        cfg.model_sources.clear();
+        cfg.paths.cgroup_root = dir.path().into();
+        cfg.paths.pressure = dir.path().join("pressure");
+        cfg.paths.meminfo = dir.path().join("meminfo");
+        std::fs::write(
+            &cfg.paths.meminfo,
+            "MemTotal: 3911724 kB\nMemAvailable: 2662400 kB\n",
+        )
+        .unwrap();
+        let scheduler = Scheduler::new(cfg);
+
+        for (limit, expected) in [(1900, 1320), (1024, 1024)] {
+            let (_reservation, budget) = scheduler
+                .admit_app_text(Capability::Chat, limit, 700, Ok)
+                .unwrap();
+            assert_eq!(budget, expected);
+        }
+        assert!(matches!(
+            scheduler.admit_app_text(Capability::Chat, 1900, 1400, Ok),
+            Err(error) if error.error == ErrorName::Busy
+        ));
+    }
 
     #[test]
     fn versioned_tasks_keep_source_in_its_own_message() {

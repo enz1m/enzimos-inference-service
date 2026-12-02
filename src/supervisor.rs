@@ -70,6 +70,15 @@ pub struct State {
     pub loaded: Option<String>,
     pub backend: Option<String>,
     pub profile: Value,
+    app_text_memory_mib: Option<u64>,
+}
+
+impl State {
+    /// RAM ceiling for the worker currently using the engine.
+    pub fn worker_memory_mib(&self) -> f64 {
+        self.app_text_memory_mib
+            .map_or_else(|| policy::memory_mib(&self.config), |mib| mib as f64)
+    }
 }
 
 /// The native worker; held across a request, so one job runs at a time.
@@ -165,11 +174,17 @@ pub(crate) mod app_chat;
 mod writing_tools;
 
 /// Decrements the job count however the request ends, including cancellation.
-struct Job<'a>(&'a Supervisor);
+struct Job<'a> {
+    supervisor: &'a Supervisor,
+    app_text: bool,
+}
 impl Drop for Job<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.supervisor.state.lock().unwrap();
         state.jobs -= 1;
+        if self.app_text {
+            state.app_text_memory_mib = None;
+        }
         state.last_used = Instant::now();
     }
 }
@@ -284,6 +299,7 @@ impl Supervisor {
                 loaded: None,
                 backend: None,
                 profile: Value::Null,
+                app_text_memory_mib: None,
             }),
             engine: tokio::sync::Mutex::new(Engine::default()),
             directory: directory.to_path_buf(),
@@ -386,9 +402,15 @@ impl Supervisor {
             return Ok(());
         }
         self.stop(engine).await;
-        let (mut config, hw) = {
+        let (mut config, hw, memory_constrained) = {
             let s = self.state.lock().unwrap();
-            (s.config.clone(), s.hw.clone())
+            let mut config = s.config.clone();
+            let memory_constrained =
+                s.worker_memory_mib() < policy::memory_mib(&config);
+            if let Some(budget) = s.app_text_memory_mib {
+                config["memory_mib"] = json!(budget);
+            }
+            (config, s.hw.clone(), memory_constrained)
         };
         // The runtime opens the model by path; confirm it is still the
         // verified file (cheap while its identity is unchanged).
@@ -413,7 +435,7 @@ impl Supervisor {
         let cpus = self.worker_cpus();
         let mut load_error = None;
         for backend in candidates {
-            let profile = if backend == selected {
+            let mut profile = if backend == selected {
                 plan.clone()
             } else {
                 let mut cpu_only = config.clone();
@@ -429,6 +451,11 @@ impl Supervisor {
                 );
                 execution_plan(&cpu_only, model, &hw).map_err(bad)?
             };
+            if memory_constrained && backend == "cpu" && profile["repack"] != false {
+                // Repacking can keep an extra copy of weights resident.
+                profile["repack"] = json!(false);
+                profile["calibrated"] = json!(false);
+            }
             {
                 let mut s = self.state.lock().unwrap();
                 s.failure = None;
@@ -524,12 +551,22 @@ impl Supervisor {
     }
 
     fn admit(&self) -> Result<Job<'_>, ()> {
+        self.admit_with_budget(None)
+    }
+
+    fn admit_with_budget(&self, app_text_memory_mib: Option<u64>) -> Result<Job<'_>, ()> {
         let mut state = self.state.lock().unwrap();
-        if state.jobs >= 2 {
+        if state.jobs >= 2 || (app_text_memory_mib.is_some() && state.jobs != 0) {
             return Err(());
         }
+        if let Some(budget) = app_text_memory_mib {
+            state.app_text_memory_mib = Some(budget);
+        }
         state.jobs += 1;
-        Ok(Job(self))
+        Ok(Job {
+            supervisor: self,
+            app_text: app_text_memory_mib.is_some(),
+        })
     }
 
     async fn warmup(&self, mut body: Map<String, Value>) -> Result<Option<(u16, Value)>, Failure> {
@@ -893,7 +930,7 @@ impl Supervisor {
                 s.peak_rss_mib = s.peak_rss_mib.max(rss);
                 s.peak_driver_ram_mib = s.peak_driver_ram_mib.max(driver);
                 // Summed conservatively: some driver buffers may also appear in RSS.
-                let over = rss + driver > policy::memory_mib(&s.config);
+                let over = rss + driver > s.worker_memory_mib();
                 if over {
                     s.failure = Some(MEMORY_BUDGET_EXCEEDED.into());
                 }

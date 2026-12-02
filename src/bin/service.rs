@@ -140,7 +140,7 @@ fn hook(scheduler: &Scheduler, supervisor: Weak<Supervisor>) {
             return ExternalUsage::default();
         }
         // While it loads or answers, the engine may grow to its budget.
-        let budget = policy::memory_mib(&state.config) as u64;
+        let budget = state.worker_memory_mib() as u64;
         let resident = state.pid.map_or(0, |pid| {
             std::fs::read_to_string(format!("/proc/{pid}/statm"))
                 .ok()

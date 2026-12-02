@@ -65,7 +65,7 @@ impl Supervisor {
     {
         let busy = || Failure::busy("local text engine busy", 1000);
         let mut engine = self.engine.try_lock().map_err(|_| busy())?;
-        let (config, resident) = {
+        let config = {
             let state = self
                 .state
                 .lock()
@@ -73,10 +73,7 @@ impl Supervisor {
             if state.jobs != 0 {
                 return Err(busy());
             }
-            (
-                state.config.clone(),
-                state.pid.map_or(0, |pid| super::rss_mib(pid) as u64),
-            )
+            state.config.clone()
         };
         let mut body = body
             .as_object()
@@ -84,9 +81,22 @@ impl Supervisor {
             .ok_or_else(|| Failure::internal("internal"))?;
         let model = policy::check_request(PATH, &mut body, &config)
             .map_err(|_| Failure::new(ErrorName::NotInstalled, "no local text model"))?;
-        let growth = (policy::memory_mib(&config) as u64).saturating_sub(resident);
-        let _reservation = scheduler.admit_app_text(capability, growth)?;
-        let _job = self.admit().map_err(|()| busy())?;
+        let limit_mib = policy::memory_mib(&config) as u64;
+        let weights_mib = config["models"][&model]["path"]
+            .as_str()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(limit_mib, |meta| meta.len().div_ceil(1 << 20));
+        if weights_mib > limit_mib {
+            return Err(Failure::internal("worker-out-of-memory"));
+        }
+        // Retire the Assistant's process before measuring memory for a fresh worker.
+        self.stop(&mut engine).await;
+        let (_reservation, _job) = scheduler.admit_app_text(
+            capability,
+            limit_mib,
+            weights_mib,
+            |budget| self.admit_with_budget(Some(budget)).map_err(|()| busy()),
+        )?;
         let mut abort = Abort {
             supervisor: self,
             armed: true,
@@ -98,8 +108,6 @@ impl Supervisor {
                 phase: Phase::Loading,
                 fraction: -1.0,
             }));
-            // Retire the Assistant's process before exposing the engine to another trust domain.
-            self.stop(&mut engine).await;
             self.start(&mut engine, &model).await.map_err(|e| match e {
                 super::Failure::ModelLoad("model-out-of-memory") => {
                     Failure::internal("worker-out-of-memory")
