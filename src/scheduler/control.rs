@@ -23,6 +23,7 @@ fn title(capability: Capability) -> &'static str {
         Capability::Ocr => "Text recognition",
         Capability::Embeddings => "Text embeddings",
         Capability::Text => "Writing Tools",
+        Capability::Chat => "Chat",
         Capability::Speech => "Speech synthesis",
         Capability::Transcription => "Transcription",
         Capability::Translation => "Translation",
@@ -46,6 +47,10 @@ fn limits(capability: Capability) -> Value {
             "max_inline_texts": 64}),
         Capability::Text => json!({"max_text_bytes": enzimos_ai_ipc::MAX_TRANSFORM_BYTES,
             "max_result_bytes": enzimos_ai_ipc::MAX_TRANSFORM_OUTPUT, "timeout_ms": 120_000, "max_timeout_ms": 120_000}),
+        Capability::Chat => json!({
+            "max_text_bytes": enzimos_ai_ipc::MAX_CHAT_BYTES,
+            "max_result_bytes": enzimos_ai_ipc::MAX_CHAT_STREAM_BYTES,
+        }),
         Capability::Speech => {
             json!({"max_text_bytes": 4096, "sample_rate": 24_000, "max_seconds": 600})
         }
@@ -93,10 +98,10 @@ impl Scheduler {
     }
 
     fn state_of(&self, inner: &Inner, capability: Capability) -> &'static str {
-        if capability == Capability::Text {
+        if matches!(capability, Capability::Text | Capability::Chat) {
             return if inner.services.choices.disabled.contains(capability.id()) {
                 "disabled"
-            } else if self.writing_tools_model().is_some() {
+            } else if self.app_text_model().is_some() {
                 "ready"
             } else {
                 "unavailable"
@@ -147,8 +152,8 @@ impl Scheduler {
                 entry["model"] = json!({"id": model.id, "title": model.title,
                                         "license": model.license, "bytes": model.bytes()});
             }
-            if capability == Capability::Text
-                && let Some(id) = self.writing_tools_model()
+            if matches!(capability, Capability::Text | Capability::Chat)
+                && let Some(id) = self.app_text_model()
             {
                 entry["model"] = json!({"id": id, "title": id});
             }
@@ -163,6 +168,16 @@ impl Scheduler {
         let inner = lock(&self.inner);
         for capability in Capability::ALL {
             let id = capability.id();
+            if capability == Capability::Chat {
+                // Keep the supervisor's runtime and model details.
+                if let Some(chat) = services.iter_mut().find(|row| row["id"] == id)
+                    && self.state_of(&inner, capability) == "disabled"
+                {
+                    chat["enabled"] = json!(false);
+                    chat["state"] = json!("disabled");
+                }
+                continue;
+            }
             if capability == Capability::Text {
                 let mut entry = services
                     .iter()
@@ -352,7 +367,7 @@ impl Scheduler {
     fn set_runtime(&self, args: &Map<String, Value>) -> Result<Value, Failure> {
         let service = arg_str(args, "service")?;
         let runtime = arg_str(args, "runtime")?;
-        if service == Capability::Text.id() {
+        if matches!(Capability::from_id(service), Some(Capability::Text | Capability::Chat)) {
             return Err(unsupported(
                 "Writing Tools uses the Assistant's local runtime",
             ));

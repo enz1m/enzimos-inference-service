@@ -128,7 +128,7 @@ pub struct Supervisor {
     /// Wakes the monitor as soon as a worker starts.
     started: tokio::sync::Notify,
     idle_policy: Mutex<std::sync::Weak<crate::scheduler::Scheduler>>,
-    writing_tools_preempt: tokio::sync::Notify,
+    app_text_preempt: tokio::sync::Notify,
     /// Graphics devices the GPU runtimes report, listed once in the background.
     gpus: Arc<std::sync::OnceLock<Vec<policy::Gpu>>>,
 }
@@ -161,6 +161,7 @@ use process::{driver_ram_mib, spawn};
 pub(crate) use process::{harden, rss_mib};
 mod benchmark;
 mod speech;
+pub(crate) mod app_chat;
 mod writing_tools;
 
 /// Decrements the job count however the request ends, including cancellation.
@@ -291,7 +292,7 @@ impl Supervisor {
             uid: unsafe { libc::getuid() },
             started: tokio::sync::Notify::new(),
             idle_policy: Mutex::new(std::sync::Weak::new()),
-            writing_tools_preempt: tokio::sync::Notify::new(),
+            app_text_preempt: tokio::sync::Notify::new(),
             gpus,
         }))
     }
@@ -775,7 +776,7 @@ impl Supervisor {
         let Ok(_job) = self.admit() else {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         };
-        self.writing_tools_preempt.notify_waiters();
+        self.app_text_preempt.notify_waiters();
         let cli = plan.cli().to_owned();
         let mut engine = self.engine.lock().await;
         self.stop(&mut engine).await;

@@ -67,6 +67,27 @@ and the `prompt_version` (u). Treat all output as untrusted plain text.
 The service uses the local chat model and runtime selected for Assistant.
 An occupied engine or insufficient headroom returns `Busy`.
 
+## App chat
+
+Discover capability `chat` and call
+`org.enzimos.AI1.Chat.Complete(s body, a{sv} options) → (o request, h stream)`.
+The JSON body takes `messages`, optional `tools` and optional `max_tokens`
+(1–512, default 512). Messages support the system, user, assistant and tool roles,
+text content, assistant function calls and their tool replies. Functions are
+descriptions and JSON schemas supplied by the caller. The service has no tools
+of its own. Limits are 96 KiB of input, 64 messages, 32 functions and a 1 MiB
+worker response. Images, external resources and runtime or model overrides are
+unsupported. Chat uses the selected on-device model.
+
+The output pipe carries newline-delimited JSON with an OpenAI-style
+`choices[0].delta` and `choices[0].finish_reason`. Read it until EOF, then
+confirm success through `Request.GetResult` or `Response` before acting on
+any returned function calls. Cancel with `Request.Cancel` or disconnect.
+Flatpak callers need consent for each completion. The normal concurrency
+limits also apply, with at most 24 starts per caller and 120 across the broker
+in a rolling minute. The worker starts fresh for each request and is retired
+at the end. Chat shares the local AI memory budget and the chat engine slot.
+
 ## Errors
 
 `org.enzimos.AI1.Error.` + one of:

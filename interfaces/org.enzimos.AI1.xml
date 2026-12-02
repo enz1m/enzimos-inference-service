@@ -169,6 +169,21 @@
   </interface>
 
   <!--
+    Chat.Complete accepts bounded text messages and function definitions.
+    The read end carries one JSON completion delta per line. EOF is followed
+    by Request.GetResult or Response: only code 0 commits the stream.
+  -->
+  <interface name="org.enzimos.AI1.Chat">
+    <property name="Version" type="u" access="read"/>
+    <method name="Complete">
+      <arg name="body" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+      <arg name="stream" type="h" direction="out"/>
+    </method>
+  </interface>
+
+  <!--
     Speech.Synthesize: text to speech, streamed.
     The service creates a pipe and returns its read end. PCM starts flowing
     once the request is running: mono signed 16-bit little-endian at

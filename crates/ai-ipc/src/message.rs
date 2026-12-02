@@ -16,6 +16,9 @@ pub enum Capability {
     /// `text` (Writing Tools)
     #[serde(rename = "text")]
     Text,
+    /// `chat`, isolated chat completions.
+    #[serde(rename = "chat")]
+    Chat,
     /// `speech` (TTS)
     #[serde(rename = "speech")]
     Speech,
@@ -38,10 +41,11 @@ pub enum Capability {
 
 impl Capability {
     /// All public capabilities in API order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Ocr,
         Self::Embeddings,
         Self::Text,
+        Self::Chat,
         Self::Speech,
         Self::Transcription,
         Self::Translation,
@@ -55,6 +59,7 @@ impl Capability {
             Self::Ocr => "ocr",
             Self::Embeddings => "embeddings",
             Self::Text => "text",
+            Self::Chat => "chat",
             Self::Speech => "speech",
             Self::Transcription => "transcription",
             Self::Translation => "translation",

@@ -148,7 +148,7 @@ fn fixture(id: u64, model: &Model) -> Result<(Job, Vec<OwnedFd>), Failure> {
         keep_warm_seconds: 0,
     };
     let assets: Option<(&[u8], &str)> = match capability {
-        Capability::Text => {
+        Capability::Text | Capability::Chat => {
             return Err(Failure::new(
                 ErrorName::Unsupported,
                 "Writing Tools uses the Assistant benchmark",

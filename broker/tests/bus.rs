@@ -740,6 +740,17 @@ impl FakeAccess {
     }
 }
 
+async fn complete(env: &Env) -> zbus::Result<(OwnedObjectPath, zbus::zvariant::OwnedFd)> {
+    let reply = env.client.call_method(
+        Some(env.name.as_str()),
+        OBJ,
+        Some("org.enzimos.AI1.Chat"),
+        "Complete",
+        &(r#"{"messages":[{"role":"user","content":"Hello"}]}"#, Opts::new()),
+    ).await?;
+    reply.body().deserialize()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flatpak_caller_is_asked_and_denial_fails() {
     let Some(root) = session() else { return };
@@ -818,6 +829,26 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
         assert!(seen[0].2.contains("on-device AI"), "fixed wording");
     }
 
+    let (path, output) = complete(&env).await.expect("chat submitted");
+    let (code, results, phases) = response(&mut stream, path.as_str()).await;
+    assert_eq!(code, 0);
+    assert_eq!(s(&results["model"]), "fake-chat");
+    assert!(phases.iter().any(|phase| phase == "consent"));
+    let mut pipe = std::fs::File::from(OwnedFd::from(output));
+    let mut payload = String::new();
+    std::io::Read::read_to_string(&mut pipe, &mut payload).expect("chat stream");
+    assert_eq!(payload.trim_end(), r#"{"choices":[{"delta":{"content":"hello"}}]}"#);
+
+    let other = Connection::session().await.expect("other client");
+    let error = other.call_method(
+        Some(env.name.as_str()),
+        path.as_str(),
+        Some("org.enzimos.AI1.Request"),
+        "GetResult",
+        &(),
+    ).await.expect_err("result is caller-owned");
+    assert_eq!(error_name(&error), "org.enzimos.AI1.Error.Denied");
+
     *answer.lock().expect("answer") = 1;
     let jobs_before = env.fake.jobs().len();
     let path = ocr(&env, &fd, &Opts::new()).await.expect("submitted");
@@ -832,6 +863,19 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
         jobs_before,
         "nothing reached inference"
     );
+
+    let (path, output) = complete(&env).await.expect("chat submitted");
+    let (code, results, _) = response(&mut stream, path.as_str()).await;
+    assert_eq!((code, s(&results["error"])), (2, "Denied".into()));
+    let pipe = std::fs::File::from(OwnedFd::from(output));
+    assert_eq!(std::io::Read::bytes(pipe).next().transpose().unwrap(), None);
+    assert_eq!(env.fake.jobs().len(), jobs_before);
+
+    let flag = env.dir.join("disabled");
+    std::fs::write(&flag, b"").expect("disable local AI");
+    let error = complete(&env).await.expect_err("system switch gates chat");
+    assert_eq!(error_name(&error), "org.enzimos.AI1.Error.Disabled");
+    std::fs::remove_file(flag).expect("re-enable fixture");
 
     // Settings revokes the app: its running request is cancelled.
     *answer.lock().expect("answer") = 0;

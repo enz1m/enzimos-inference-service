@@ -88,6 +88,7 @@ fn result(job: &Job, input: &[u8]) -> (Map<String, Value>, Vec<OwnedFd>) {
         Capability::Text => {
             json!({"text": "Transformed text", "model": "fixture", "prompt_version": 1})
         }
+        Capability::Chat => json!({"model": "fake-chat"}),
         Capability::Speech => {
             json!({"sample_rate": 24000, "duration_ms": 10, "voice": "fake", "model": "fake-tts"})
         }
@@ -109,6 +110,7 @@ fn result(job: &Job, input: &[u8]) -> (Map<String, Value>, Vec<OwnedFd>) {
 fn control_reply(method: &str) -> Result<Value, Failure> {
     Ok(match method {
         "GetCapabilities" => json!({
+            "chat": {"state": "ready", "model": {"id": "fake-chat"}},
             "ocr": {"state": "ready", "languages": ["en"], "quality": "standard", "speed": "fast",
                     "model": {"id": "fake-ocr", "title": "Fake OCR", "license": "Apache-2.0", "bytes": 1234}},
             "translation": {"state": "installable", "download_bytes": 5000, "languages": []},
@@ -219,6 +221,11 @@ impl Fake {
                             && let Some(pipe) = fds.first()
                         {
                             let _ = rustix::io::write(pipe, &[0u8; 64]);
+                        }
+                        if job.capability == Capability::Chat
+                            && let Some(pipe) = fds.first()
+                        {
+                            let _ = rustix::io::write(pipe, b"{\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n");
                         }
                         drop(fds);
                         if input.starts_with(b"SLOW") {

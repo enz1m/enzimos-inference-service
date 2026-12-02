@@ -85,7 +85,7 @@ pub enum InputSpec {
 /// Default and maximum `timeout_ms`.
 pub fn timeouts(cap: Capability) -> (u32, u32) {
     match cap {
-        Capability::Text => (120_000, 120_000),
+        Capability::Text | Capability::Chat => (120_000, 120_000),
         Capability::Speech => (120_000, 600_000),
         Capability::Transcription => (120_000, 300_000),
         _ => (30_000, 120_000),
@@ -117,6 +117,10 @@ pub fn limits(cap: Capability, class: Class) -> Map<String, J> {
         Capability::Text => json!({
             "max_text_bytes": enzimos_ai_ipc::MAX_TRANSFORM_BYTES,
             "max_result_bytes": enzimos_ai_ipc::MAX_TRANSFORM_OUTPUT,
+        }),
+        Capability::Chat => json!({
+            "max_text_bytes": enzimos_ai_ipc::MAX_CHAT_BYTES,
+            "max_result_bytes": enzimos_ai_ipc::MAX_CHAT_STREAM_BYTES,
         }),
         Capability::Speech => json!({
             "max_text_bytes": 4096, "sample_rate": 24000, "max_seconds": 600,
@@ -162,7 +166,7 @@ fn keys(cap: Capability) -> &'static [&'static str] {
             "format", "width", "height", "stride", "region", "output", "crop",
         ],
         Capability::Embeddings => &["kind", "output"],
-        Capability::Text => &[],
+        Capability::Text | Capability::Chat => &[],
         Capability::Speech => &["voice", "rate"],
         Capability::Transcription => &[
             "format",
@@ -471,7 +475,7 @@ pub fn parse(
                 )?),
             );
         }
-        Capability::Text => {}
+        Capability::Text | Capability::Chat => {}
         Capability::Speech => {
             if let Some(voice) = o.s("voice")? {
                 if voice.is_empty()
@@ -630,6 +634,12 @@ pub fn texts(
             {
                 return Err(too_large("more than max_inline_texts; use output=fd"));
             }
+        }
+        Capability::Chat => {
+            let [body] = texts else {
+                return Err(invalid("one chat request is required"));
+            };
+            enzimos_ai_ipc::chat_body(body)?;
         }
         Capability::Text => {
             if texts.len() != 1 || texts[0].trim().is_empty() {

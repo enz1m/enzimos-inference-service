@@ -93,6 +93,7 @@ fn verb(c: Capability) -> &'static str {
     match c {
         Capability::Ocr => "recognize text in an image",
         Capability::Embeddings => "analyze text for search",
+        Capability::Chat => "generate replies using the system AI model",
         Capability::Text => "transform text using Writing Tools",
         Capability::Speech => "read text aloud",
         Capability::Transcription => "transcribe audio",

@@ -8,6 +8,7 @@
 //! and Voice Typing keep their own request paths; they are accounted here
 //! through [`ExternalUsage`] and the dictation reservation.
 pub mod admission;
+mod app_chat;
 pub(crate) mod benchmark;
 pub mod cgroup;
 mod control;
@@ -206,7 +207,7 @@ pub struct Scheduler {
     legacy: Mutex<Option<Legacy>>,
     transcriber: Mutex<Option<transcription::Transcriber>>,
     writing_tools: Mutex<std::sync::Weak<crate::supervisor::Supervisor>>,
-    writing_tools_active: std::sync::atomic::AtomicBool,
+    app_text_active: std::sync::atomic::AtomicBool,
     events: broadcast::Sender<Vec<String>>,
 }
 
@@ -281,7 +282,7 @@ impl Scheduler {
             legacy: Mutex::new(None),
             transcriber: Mutex::new(None),
             writing_tools: Mutex::default(),
-            writing_tools_active: Default::default(),
+            app_text_active: Default::default(),
             events: broadcast::channel(16).0,
         })
     }
@@ -375,7 +376,7 @@ impl Scheduler {
     fn snapshot(&self, inner: &Inner) -> Snapshot {
         self.snapshot_with_dictation(
             inner,
-            self.writing_tools_active
+            self.app_text_active
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
     }
@@ -542,6 +543,9 @@ impl Scheduler {
         out: &mpsc::UnboundedSender<Frame>,
         benchmark: Option<Model>,
     ) -> Result<(), Failure> {
+        if job.capability == Capability::Chat {
+            return self.complete_chat(job, fds, cancel, out).await;
+        }
         if job.capability == Capability::Text {
             return self.transform(job, fds, cancel, out).await;
         }

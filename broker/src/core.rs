@@ -292,6 +292,7 @@ fn schema(c: Capability) -> &'static Fields {
         Capability::Ocr => values::OCR,
         Capability::Embeddings => values::EMBEDDINGS,
         Capability::Text => values::TEXT,
+        Capability::Chat => &[("model", values::Ty::S)],
         Capability::Speech => values::SPEECH,
         Capability::Transcription => values::TRANSCRIPTION,
         Capability::Translation => values::TRANSLATION,
@@ -322,7 +323,7 @@ impl Ctx {
         conn: &Connection,
         header: &Header<'_>,
         work: Work,
-        pcm: bool,
+        output_pipe: bool,
     ) -> Result<(OwnedObjectPath, Option<OwnedFd>), AiError> {
         let core = &self.core;
         let cap = work.capability;
@@ -355,7 +356,10 @@ impl Ctx {
         let mut ticket = core
             .quotas
             .admit(&quota_key, identity.quota_key().is_none())?;
-        if cap == Capability::Text {
+        if cap == Capability::Chat {
+            core.quotas.admit_chat(&quota_key)?;
+        }
+        if matches!(cap, Capability::Text | Capability::Chat) {
             ticket.hold(work.texts[0].len() as u64, 0)?;
         }
         let mut fds = Vec::new();
@@ -372,7 +376,7 @@ impl Ctx {
             _ => return Err(invalid("unexpected descriptor").into()),
         }
         let mut reply_fd = None;
-        if pcm {
+        if output_pipe {
             let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
                 .map_err(|_| Failure::internal("internal"))?;
             fds.push(w);
@@ -498,18 +502,23 @@ async fn work(
 ) -> Outcome {
     let cap = job.capability;
     let _ = RequestObject::progress(emitter, "queued", -1.0).await;
-    if cap == Capability::Text {
+    if matches!(cap, Capability::Text | Capability::Chat) {
         let args = Map::from_iter([("capabilities".into(), serde_json::json!([cap.id()]))]);
         match core
             .inference
             .control("GetCapabilities", args, Vec::new())
             .await
         {
-            Ok((caps, _)) if caps.get(cap.id()).is_some() => {}
+            Ok((caps, _)) if cap == Capability::Text
+                && caps.get(cap.id()).is_some() => {}
+            Ok((caps, _)) if caps[cap.id()]["state"] == "ready" => {}
+            Ok((caps, _)) if caps[cap.id()]["state"] == "disabled" => {
+                return Outcome::Failed(Failure::new(ErrorName::Disabled, "chat is disabled"));
+            }
             Ok(_) => {
                 return Outcome::Failed(Failure::new(
                     ErrorName::NotInstalled,
-                    "Writing Tools is unavailable",
+                    "the requested local text service is unavailable",
                 ));
             }
             Err(failure) => return Outcome::Failed(failure),
@@ -527,6 +536,9 @@ async fn work(
                 let _ = RequestObject::progress(emitter, "queued", -1.0).await;
             }
         }
+    }
+    if core.disabled() {
+        return Outcome::Failed(Failure::new(ErrorName::Disabled, "local AI is turned off"));
     }
     let mut events = match core.inference.submit(job, fds).await {
         Ok(rx) => rx,
@@ -591,10 +603,19 @@ async fn drive(d: Drive) {
             None => std::future::pending().await,
         }
     };
+    let disabled = async {
+        if cap != Capability::Chat {
+            std::future::pending::<()>().await;
+        }
+        while !core.disabled() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
     let outcome = tokio::select! {
         o = work(&core, &emitter, job, fds, ask, &ticket) => o,
         _ = cancel.wait_for(|c| *c) => Outcome::Cancelled,
         () = caller_exit => Outcome::Cancelled,
+        () = disabled => Outcome::Failed(Failure::new(ErrorName::Disabled, "local AI is turned off")),
         () = tokio::time::sleep(deadline) => Outcome::Failed(Failure {
             message: "the request timed out".into(),
             ..Failure::internal("timeout")
@@ -732,6 +753,9 @@ impl Capabilities {
     ) -> Result<(), AiError> {
         let cap =
             Capability::from_id(capability).ok_or_else(|| unsupported("unknown capability"))?;
+        if cap == Capability::Chat {
+            return Err(unsupported("app chat always uses a fresh worker").into());
+        }
         if !allowed(self.0.channel.role(), cap) {
             return Err(denied("this channel may not use this capability").into());
         }
@@ -900,6 +924,36 @@ impl Text {
             .start(conn, &header, work, false)
             .await
             .map(|(path, _)| path)
+    }
+}
+
+/// `org.enzimos.AI1.Chat`.
+pub struct Chat(Ctx);
+
+#[zbus::interface(name = "org.enzimos.AI1.Chat")]
+impl Chat {
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        1
+    }
+
+    async fn complete(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        body: String,
+        options: HashMap<String, OwnedValue>,
+    ) -> Result<(OwnedObjectPath, zbus::zvariant::OwnedFd), AiError> {
+        let work = Work {
+            capability: Capability::Chat,
+            fd: None,
+            texts: vec![body],
+            target: None,
+            options,
+        };
+        let (path, fd) = self.0.start(conn, &header, work, true).await?;
+        let fd = fd.ok_or_else(|| AiError::Internal("internal".into()))?;
+        Ok((path, fd.into()))
     }
 }
 
@@ -1456,6 +1510,7 @@ pub async fn serve(core: &Arc<Core>, conn: &Connection, channel: Channel) -> zbu
     server.at(OBJECT_PATH, Embeddings(ctx.clone())).await?;
     server.at(OBJECT_PATH, Text(ctx.clone())).await?;
     server.at(OBJECT_PATH, Speech(ctx.clone())).await?;
+    server.at(OBJECT_PATH, Chat(ctx.clone())).await?;
     server.at(OBJECT_PATH, Transcription(ctx.clone())).await?;
     server.at(OBJECT_PATH, Translation(ctx.clone())).await?;
     server.at(OBJECT_PATH, Vision(ctx.clone())).await?;
@@ -1484,6 +1539,7 @@ pub fn serve_builder<'a>(
         .serve_at(OBJECT_PATH, Embeddings(ctx.clone()))?
         .serve_at(OBJECT_PATH, Text(ctx.clone()))?
         .serve_at(OBJECT_PATH, Speech(ctx.clone()))?
+        .serve_at(OBJECT_PATH, Chat(ctx.clone()))?
         .serve_at(OBJECT_PATH, Transcription(ctx.clone()))?
         .serve_at(OBJECT_PATH, Translation(ctx.clone()))?
         .serve_at(OBJECT_PATH, Vision(ctx.clone()))?

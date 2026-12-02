@@ -78,21 +78,21 @@ impl Drop for Reservation<'_> {
 
 impl Scheduler {
     /// Connects Writing Tools to the configured local chat engine.
-    pub fn set_writing_tools(&self, supervisor: Weak<Supervisor>) {
+    pub fn set_app_text(&self, supervisor: Weak<Supervisor>) {
         *lock(&self.writing_tools) = supervisor;
     }
 
-    pub(super) fn writing_tools_model(&self) -> Option<String> {
-        lock(&self.writing_tools).upgrade()?.writing_tools_model()
+    pub(super) fn app_text_model(&self) -> Option<String> {
+        lock(&self.writing_tools).upgrade()?.app_text_model()
     }
 
-    pub(crate) fn admit_writing_tools(&self, growth_mib: u64) -> Result<Reservation<'_>, Failure> {
+    pub(crate) fn admit_app_text(&self, capability: Capability, growth_mib: u64) -> Result<Reservation<'_>, Failure> {
         let inner = lock(&self.inner);
         if inner
             .services
             .choices
             .disabled
-            .contains(Capability::Text.id())
+            .contains(capability.id())
         {
             return Err(Failure::new(ErrorName::Disabled, "service disabled"));
         }
@@ -101,8 +101,8 @@ impl Scheduler {
         if snapshot.under_pressure() || snapshot.available_mib() < growth_mib {
             return Err(Failure::busy("local AI memory headroom", 2000));
         }
-        self.writing_tools_active.store(true, Ordering::Relaxed);
-        Ok(Reservation(&self.writing_tools_active))
+        self.app_text_active.store(true, Ordering::Relaxed);
+        Ok(Reservation(&self.app_text_active))
     }
 
     pub(super) async fn transform(

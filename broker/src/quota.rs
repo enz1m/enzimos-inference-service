@@ -11,6 +11,7 @@ use crate::error::fail;
 use enzimos_ai_ipc::{ErrorName, Failure};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Outstanding requests per app.
 pub const PER_APP: u32 = 2;
@@ -29,6 +30,7 @@ pub const RETRY_MS: u32 = 1000;
 #[derive(Debug, Default)]
 struct State {
     per_key: HashMap<String, u32>,
+    chat_starts: std::collections::VecDeque<(Instant, String)>,
     apps: u32,
     bytes: u64,
     fds: u32,
@@ -74,6 +76,25 @@ impl Quotas {
             bytes: 0,
             fds: 0,
         })
+    }
+
+    // Bound prompt churn and the number of retained terminal request objects,
+    // including rapidly denied or cancelled requests.
+    pub(crate) fn admit_chat(&self, key: &str) -> Result<(), Failure> {
+        let now = Instant::now();
+        let mut s = self.lock();
+        while s.chat_starts.front().is_some_and(|(started, _)| {
+            now.duration_since(*started) >= Duration::from_secs(60)
+        }) {
+            s.chat_starts.pop_front();
+        }
+        if s.chat_starts.len() >= 120
+            || s.chat_starts.iter().filter(|(_, caller)| caller == key).count() >= 24
+        {
+            return Err(Failure::busy("chat request rate limit", 60_000));
+        }
+        s.chat_starts.push_back((now, key.to_owned()));
+        Ok(())
     }
 
     /// Current totals (outstanding app requests, held bytes, held fds).

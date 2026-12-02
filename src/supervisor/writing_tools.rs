@@ -15,7 +15,7 @@ const PARTIAL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_PARTIALS: u32 = 32;
 
 impl Supervisor {
-    pub(crate) fn writing_tools_model(&self) -> Option<String> {
+    pub(crate) fn app_text_model(&self) -> Option<String> {
         let state = self
             .state
             .lock()
@@ -32,6 +32,37 @@ impl Supervisor {
         out: &mpsc::UnboundedSender<Frame>,
         id: u64,
     ) -> Result<(String, String), Failure> {
+        self.generate_app_text(
+            scheduler,
+            enzimos_ai_ipc::Capability::Text,
+            body,
+            out,
+            id,
+            |path, body| {
+                stream(path, body, |text| {
+                    let _ = out.send(Frame::new(Message::PartialText {
+                        id,
+                        text: text.to_owned(),
+                    }));
+                })
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn generate_app_text<T, F, Fut>(
+        &self,
+        scheduler: &Scheduler,
+        capability: enzimos_ai_ipc::Capability,
+        body: Value,
+        out: &mpsc::UnboundedSender<Frame>,
+        id: u64,
+        stream: F,
+    ) -> Result<(T, String), Failure>
+    where
+        F: FnOnce(std::path::PathBuf, Value) -> Fut,
+        Fut: std::future::Future<Output = Result<T, Failure>>,
+    {
         let busy = || Failure::busy("local text engine busy", 1000);
         let mut engine = self.engine.try_lock().map_err(|_| busy())?;
         let (config, resident) = {
@@ -54,13 +85,13 @@ impl Supervisor {
         let model = policy::check_request(PATH, &mut body, &config)
             .map_err(|_| Failure::new(ErrorName::NotInstalled, "no local text model"))?;
         let growth = (policy::memory_mib(&config) as u64).saturating_sub(resident);
-        let _reservation = scheduler.admit_writing_tools(growth)?;
+        let _reservation = scheduler.admit_app_text(capability, growth)?;
         let _job = self.admit().map_err(|()| busy())?;
         let mut abort = Abort {
             supervisor: self,
             armed: true,
         };
-        let preempt = self.writing_tools_preempt.notified();
+        let preempt = self.app_text_preempt.notified();
         let generate = async {
             let _ = out.send(Frame::new(Message::Progress {
                 id,
@@ -80,13 +111,7 @@ impl Supervisor {
                 phase: Phase::Running,
                 fraction: -1.0,
             }));
-            let result = stream(self.engine_socket(), Value::Object(body), |text| {
-                let _ = out.send(Frame::new(Message::PartialText {
-                    id,
-                    text: text.to_owned(),
-                }));
-            })
-            .await;
+            let result = stream(self.engine_socket(), Value::Object(body)).await;
             self.stop(&mut engine).await;
             let out_of_memory = self
                 .state
@@ -110,7 +135,7 @@ impl Supervisor {
     }
 }
 
-struct ConnectionTask(tokio::task::JoinHandle<()>);
+pub(super) struct ConnectionTask(tokio::task::JoinHandle<()>);
 
 impl Drop for ConnectionTask {
     fn drop(&mut self) {
@@ -118,11 +143,10 @@ impl Drop for ConnectionTask {
     }
 }
 
-async fn stream(
+pub(super) async fn open_stream(
     path: std::path::PathBuf,
     body: Value,
-    mut partial: impl FnMut(&str),
-) -> Result<String, Failure> {
+) -> Result<(hyper::body::Incoming, ConnectionTask), Failure> {
     let bad_reply = || Failure::internal("worker-crashed");
     let socket = UnixStream::connect(path).await.map_err(|_| bad_reply())?;
     let (mut client, connection) = http1::handshake(TokioIo::new(socket))
@@ -148,7 +172,16 @@ async fn stream(
             bad_reply()
         });
     }
-    let mut body = reply.into_body();
+    Ok((reply.into_body(), _task))
+}
+
+async fn stream(
+    path: std::path::PathBuf,
+    body: Value,
+    mut partial: impl FnMut(&str),
+) -> Result<String, Failure> {
+    let bad_reply = || Failure::internal("worker-crashed");
+    let (mut body, _task) = open_stream(path, body).await?;
     let mut line = Vec::new();
     let mut total = 0;
     let mut text = String::new();

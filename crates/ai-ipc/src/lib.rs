@@ -19,6 +19,7 @@
 //! descriptors; anything larger is a protocol error and the connection is
 //! dropped. Large data (results, vectors, PCM) always goes in descriptors.
 
+mod chat;
 mod frame;
 mod message;
 
@@ -36,6 +37,7 @@ pub const TRANSFORM_KINDS: [&str; 6] = [
     "shorter",
 ];
 
+pub use chat::{MAX_CHAT_BYTES, MAX_CHAT_STREAM_BYTES, chat_body};
 pub use frame::{AsyncChannel, Channel, Error, Frame, MAX_FDS, MAX_FRAME};
 pub use message::*;
 
