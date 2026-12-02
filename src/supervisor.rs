@@ -129,6 +129,8 @@ pub struct Supervisor {
     started: tokio::sync::Notify,
     idle_policy: Mutex<std::sync::Weak<crate::scheduler::Scheduler>>,
     writing_tools_preempt: tokio::sync::Notify,
+    /// Graphics devices the GPU runtimes report, listed once in the background.
+    gpus: Arc<std::sync::OnceLock<Vec<policy::Gpu>>>,
 }
 
 const IDLE_MEMORY_RESERVE_MIB: f64 = 768.0;
@@ -142,13 +144,14 @@ fn available_memory_mib() -> Option<f64> {
     Some(kib.split_whitespace().next()?.parse::<f64>().ok()? / 1024.0)
 }
 
-const PREFERENCE_KEYS: [&str; 6] = [
+const PREFERENCE_KEYS: [&str; 7] = [
     "cpu_threads",
     "memory_mib",
     "idle_seconds",
     "context",
     "backend",
     "default_model",
+    "gpu_device",
 ];
 
 mod power_boost;
@@ -208,7 +211,7 @@ impl Supervisor {
         let base = config.clone();
         let defaults = json!({"cpu_threads": config.get("cpu_threads").cloned().unwrap_or(Value::Null), "memory_mib": config.get("memory_mib").cloned().unwrap_or(json!(1900)),
             "idle_seconds": config.get("idle_seconds").cloned().unwrap_or_else(|| json!(60)), "context": config["context"].clone(),
-            "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"]});
+            "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"], "gpu_device": Value::Null});
         let checked = config.clone();
         let validate: preferences::Validate = Box::new(move |value| {
             if value.len() != PREFERENCE_KEYS.len()
@@ -232,6 +235,13 @@ impl Supervisor {
             if !policy::valid_context(&value["context"]) {
                 return Err("context outside supported policy".into());
             }
+            if !value["gpu_device"].is_null()
+                && !value["gpu_device"]
+                    .as_str()
+                    .is_some_and(policy::valid_device_name)
+            {
+                return Err("invalid GPU device".into());
+            }
             let backend = value["backend"].as_str().unwrap_or_default();
             if backend != "auto" && checked["runtimes"].get(backend).is_none() {
                 return Err("requested runtime not installed".into());
@@ -250,6 +260,15 @@ impl Supervisor {
         }
         let mut hw = policy::hardware();
         hw["worker_cpus"] = json!(cpu_budget(effective["cpu_threads"].as_u64()));
+        let gpus = Arc::new(std::sync::OnceLock::new());
+        {
+            let (gpus, config) = (gpus.clone(), effective.clone());
+            let _ = std::thread::Builder::new()
+                .name("list-gpus".into())
+                .spawn(move || {
+                    let _ = gpus.set(policy::list_gpus(&config));
+                });
+        }
         Ok(Arc::new(Self {
             state: Mutex::new(State {
                 config: effective,
@@ -273,6 +292,7 @@ impl Supervisor {
             started: tokio::sync::Notify::new(),
             idle_policy: Mutex::new(std::sync::Weak::new()),
             writing_tools_preempt: tokio::sync::Notify::new(),
+            gpus,
         }))
     }
 
@@ -1004,6 +1024,7 @@ impl Supervisor {
     fn status(&self) -> Value {
         let s = self.state.lock().unwrap();
         json!({"ready": true, "loaded_model": s.loaded, "backend": s.backend, "installed_runtimes": s.config["runtimes"].as_object().map(|r| r.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+               "gpus": self.gpus.get().map(|gpus| gpus.iter().map(|gpu| json!({"runtime": gpu.runtime, "id": gpu.id, "name": gpu.name, "memory_mib": gpu.memory_mib})).collect::<Vec<_>>()).unwrap_or_default(),
                "profile": s.profile, "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
     }
 

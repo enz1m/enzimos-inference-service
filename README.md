@@ -186,8 +186,9 @@ Gateway selection never sends a request or falls back to another provider.
 
 Inference supports `cpu_threads` (null,1,2), `memory_mib` (256–2048),
 `idle_seconds` (1–3600), `context` (4096–131072, capped at the model's trained
-context), installed `backend` or `auto`, and a registered text `default_model`.
-Gateway supports only `default_provider`, selected
+context), installed `backend` or `auto`, a registered text `default_model`, and
+`gpu_device` (null, or a device name such as `Vulkan1`). Gateway supports only
+`default_provider`, selected
 from already configured, enabled chat providers. This API cannot add runtimes,
 model paths, credentials, endpoints or an OAuth registration.
 
@@ -206,10 +207,14 @@ No service is enabled or provisioned with models/accounts by this interface.
 
 `GET /status` lists `installed_runtimes` as at most four backend identifiers from
 the validated service configuration. This exposes installed choices for Settings,
-not hardware compatibility or performance qualification. It does not probe devices,
-start inference or expose executable paths. `auto` remains a preference, rather
+not hardware compatibility or performance qualification. It does not start
+inference or expose executable paths. `auto` remains a preference, rather
 than an installed runtime. Explicit selection still uses the existing resource
 limits and error handling; calibration is required for automatic GPU selection.
+`gpus` lists each GPU runtime's devices (`runtime`, `id`, `name`, `memory_mib`), as
+the runtime reported them once at startup. Without `gpu_device` or a configured
+runtime device, a GPU runtime picks its own best device, a discrete card ahead
+of an integrated one.
 
 `GET /v1/models` gives each text model its effective `context` and, when its GGUF
 header declares them, `max_context`, `kv_bytes_per_token` (16-bit cache) and

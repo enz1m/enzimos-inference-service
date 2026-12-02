@@ -584,20 +584,83 @@ pub fn server_command(
     if options.get("repack") == Some(&json!(false)) {
         args.push(s("--no-repack"));
     }
+    // Without a chosen device the runtime picks its best GPU: a discrete card
+    // ahead of an integrated one.
     let device = if backend == "cpu" {
-        "none".to_owned()
+        Some("none")
     } else {
-        runtime
-            .get("device")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
+        config["gpu_device"]
+            .as_str()
+            .or_else(|| runtime.get("device").and_then(Value::as_str))
+            .filter(|device| !device.is_empty())
     };
-    if device.is_empty() {
-        return Err("GPU device must be explicit".into());
+    if let Some(device) = device {
+        if !valid_device_name(device) {
+            return Err("invalid GPU device".into());
+        }
+        args.extend([s("--device"), s(device)]);
     }
-    args.extend([s("--device"), device]);
     Ok(args)
+}
+
+/// A runtime's device name, such as `Vulkan1`.
+pub fn valid_device_name(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// One graphics device a GPU runtime can use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gpu {
+    pub runtime: String,
+    pub id: String,
+    pub name: String,
+    pub memory_mib: u64,
+}
+
+/// Parses `llama-server --list-devices` output.
+pub fn parse_devices(runtime: &str, output: &str) -> Vec<Gpu> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (id, rest) = line.trim().split_once(": ")?;
+            if !valid_device_name(id) {
+                return None;
+            }
+            let open = rest.rfind(" (")?;
+            let memory = rest[open + 2..].split_once(" MiB")?.0.trim().parse().ok()?;
+            Some(Gpu {
+                runtime: runtime.to_owned(),
+                id: id.to_owned(),
+                name: rest[..open].trim().to_owned(),
+                memory_mib: memory,
+            })
+        })
+        .collect()
+}
+
+/// The graphics devices each installed GPU runtime reports.
+pub fn list_gpus(config: &Value) -> Vec<Gpu> {
+    let Some(runtimes) = config["runtimes"].as_object() else {
+        return Vec::new();
+    };
+    runtimes
+        .iter()
+        .filter(|(name, _)| name.as_str() != "cpu")
+        .filter_map(|(name, runtime)| {
+            let server = runtime["server"].as_str()?;
+            let output = std::process::Command::new(server)
+                .arg("--list-devices")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            Some(parse_devices(
+                name,
+                &String::from_utf8_lossy(&output.stdout),
+            ))
+        })
+        .flatten()
+        .collect()
 }
 
 const RESERVED: [&str; 14] = [
@@ -723,6 +786,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn listed_devices_name_each_gpu() {
+        let output = "Available devices:\n  Vulkan0: Intel(R) HD Graphics 620 (KBL GT2) (7867 MiB, 7867 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)\n";
+        let gpus = parse_devices("vulkan", output);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].name, "Intel(R) HD Graphics 620 (KBL GT2)");
+        assert_eq!(
+            (gpus[1].id.as_str(), gpus[1].memory_mib),
+            ("Vulkan1", 12288)
+        );
+        assert!(parse_devices("vulkan", "no devices\n").is_empty());
+    }
+
+    #[test]
     fn longer_contexts_are_accepted_up_to_the_model_limit() {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("hybrid.gguf");
@@ -841,10 +917,20 @@ pub(crate) mod tests {
                 && cpu.ends_with(&["--device".to_owned(), "none".to_owned()])
         );
         config["runtimes"]["vulkan"] = json!({"server": config["runtimes"]["cpu"]["server"]});
-        assert_eq!(
-            server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap_err(),
-            "GPU device must be explicit"
+        let automatic = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
+        assert!(
+            !automatic.iter().any(|arg| arg == "--device"),
+            "the runtime chooses its best GPU"
         );
+        config["gpu_device"] = json!("Vulkan1");
+        assert!(
+            server_command(&config, "m", "vulkan", Path::new("/e"), None, 2)
+                .unwrap()
+                .ends_with(&["--device".to_owned(), "Vulkan1".to_owned()])
+        );
+        config["gpu_device"] = json!("Vulkan1 --x");
+        assert!(server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).is_err());
+        config["gpu_device"] = Value::Null;
         config["runtimes"]["vulkan"]["device"] = json!("Vulkan0");
         assert!(
             server_command(&config, "m", "vulkan", Path::new("/e"), None, 2)
