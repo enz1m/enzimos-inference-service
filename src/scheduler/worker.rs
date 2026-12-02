@@ -79,7 +79,7 @@ pub fn classify(
 fn child_setup(fd: i32, procs: Option<i32>) -> std::io::Result<()> {
     // SAFETY: plain syscalls on descriptors inherited across fork; no allocation.
     unsafe {
-        // First, while the descriptor cannot have been replaced by dup2 below.
+        // Join the cgroup before dup2 can replace its descriptor.
         if let Some(procs) = procs {
             // "0" moves the writing process: the worker joins its leaf before exec.
             if libc::write(procs, b"0".as_ptr().cast(), 1) != 1 {

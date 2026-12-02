@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The private protocol behind `org.enzimos.AI1`.
 //!
-//! Three hops use it, each over a connected `AF_UNIX` stream socket:
+//! Broker, inference and workers communicate over connected Unix stream sockets.
 //!
 //! * broker → inference: `$XDG_RUNTIME_DIR/enzimos-inference/ai.sock`. The
 //!   broker sends normalized [`Job`]s with the caller's input descriptors;

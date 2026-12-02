@@ -105,61 +105,18 @@ values `Load` must carry.
 `model` ids are what `Done.result.model` reports and what catalog v2 offers
 should use; profile ids are what the `Load.profile` field names.
 
-### Model choices that changed during M4
+### Memory policy
 
-- **Detection:** D-FINE-N (15 MB) gave only duplicate 0.4–0.5 boxes on the
-  fixtures (reproduced with Python ORT, so not a preprocessing bug); D-FINE-S
-  (42 MB) gives one clean 0.89 box. D-FINE-S is the default.
-- **Background removal:** BiRefNet-lite (MIT, 224 MB) needs ~12 GiB peak and
-  ~15 s per image on 2 cores at its fixed 1024² input, so it is not usable.
-  IS-Net general use (Apache-2.0) peaks under 1 GiB with the CPU arena off
-  and takes ~2 s; U²-Net-p (4.6 MB) is the small, fast, lower-quality
-  alternative. Matting sessions run without the ORT arena.
-- The onnx-community `ISNet-ONNX` card says AGPL-3.0; the weights used here
-  are rembg's export of the upstream DIS `isnet-general-use` checkpoint, whose
-  repository is Apache-2.0. Do not substitute the onnx-community files.
-
-### Expected memory and timing (measured; M2 uses these as expected peaks)
-
-Release build, workstation (i9-12900K) pinned with `taskset -c 8,10` to two
-P-cores, `threads=2`, one worker per row in its own `systemd-run --user
---scope`; **peak** is that scope's `memory.peak`. Load = `Load` sent →
-`Loaded` (includes hashing the files). First/warm = `Run` sent → `Done`.
-Reproduce with `workers/onnx/tests/measure.rs` (command in its header).
-Timings varied by up to ~40% between runs on this machine (turbo); the
-Surface (i5-7200U) should be expected at roughly 2× these times.
-
-| Profile / model | Input | Load | First | Warm | Peak |
-|---|---|---:|---:|---:|---:|
-| `ocr-ppocr-v5` / `pp-ocrv5-mobile-en` | 1920×1080 screenshot, 36 lines | 0.11 s | 1.29 s | 0.8–1.3 s | 516 MiB |
-| | 4000×3000, 30 tiled pages | | 4.1 s | 4.1 s | 628 MiB |
-| `embed-bert-cls` / `bge-small-en-v1.5` | 1 query | 0.33 s | 7 ms | 7 ms | 323 MiB |
-| | 32 sentences | | 118 ms | 117 ms | 331 MiB |
-| `detect-dfine` / `d-fine-s-coco` | 480×360 photo | 0.27 s | 188 ms | 174 ms | 209 MiB |
-| `labels-imagenet` / `mobilenetv4-conv-medium-in1k` | 480×360 photo | 0.12 s | 25 ms | 25 ms | 163 MiB |
-| `matte-isnet` / `isnet-general-use` | 400×480 photo | 0.46 s | 1.51 s | 1.53 s | 717 MiB |
-| | 4000×3000 photo | | 2.23 s | 2.21 s | 761 MiB |
-| `matte-u2net` / `u2netp` | 400×480 photo | 0.06 s | 263 ms | 256 ms | 297 MiB |
-| `tts-piper` / `piper-en-us-ljspeech-medium` | 15-word sentence | 0.95 s | 196 ms | 186 ms | 247 MiB |
-
-Suggested `expected_peak_mib` for admission (measured peak + ~25%, rounded
-up): OCR 800, embeddings 420, detect 270, labels 210, IS-Net 960, U²-Net-p
-380, Piper 320. Image profiles grow by roughly 8 bytes per input pixel
-(RGBA + RGB copies; mattes add the full-size mask and PNG output), so a
-40 MP input adds about 300 MB to these numbers; inference may scale the
-reservation by `Input.width*height` when the broker knows it, or use the
-40 MP bound. `Loaded.rss_kib` is the resident size after load (OCR 66 MiB,
-embeddings 216 MiB, detect 117 MiB, labels 136 MiB, IS-Net 412 MiB,
-U²-Net-p 48 MiB, Piper 178 MiB).
+Matting sessions disable the ONNX Runtime arena to bound peak memory. Use the
+model catalog's validated peak for admission until a representative local benchmark
+is available. The [measurement harness](onnx/tests/measure.rs) records load, first
+result, warm result and peak cgroup charge for each profile. The IS-Net model uses
+the Apache-2.0 upstream checkpoint exported by rembg.
 
 ### Translation
 
-Not installed in v1. The plan's choice is Bergamot (Marian int8, MPL-2.0
-models), which is a separate C++ runtime and worker (`workers/translate/`)
-with its own packaging and ISA qualification. ONNX Marian exports (opus-mt)
-would also need a SentencePiece tokenizer and an autoregressive decoder
-loop in this host; neither fits the M4 time box. `translation` therefore
-reports `NotInstalled` (no catalog offer yet).
+The service reports `NotInstalled` for translation when no model is installed or
+offered by the verified catalog.
 
 ## Confinement
 
@@ -176,14 +133,8 @@ and before the model files or any job input are read:
   mappings, `kill`/`tgkill` only to itself, `prctl` only for thread names,
   VMA names and no-new-privs.
 
-Qualified with the real ORT 1.29 thread pool on Linux 6.18 LTS (Landlock
-ABI 7): every integration test was run under `strace -ff -Z` through
-`ENZIMOS_AI_TEST_WRAPPER`; after confinement the only failing calls were
-`clone3` (`ENOSYS`, by design), `futex` `EAGAIN`, and the `EPIPE` of the
-closed-reader speech test. `enzimos-ai-onnx --self-test MODEL.onnx` repeats
-the probe on any machine: it confines, runs the model with a two-thread
-pool, then shows that opening files, sockets, exec and signalling the parent
-are refused.
+`enzimos-ai-onnx --self-test MODEL.onnx` verifies that the runtime can run a
+model under confinement and that access outside the worker boundary is refused.
 
 ## Speech front end
 
@@ -195,8 +146,7 @@ and maps ARPAbet to the IPA symbols eSpeak's `en` voice produces
 PALM/THOUGHT). Unknown words are split into known parts or spelled out;
 digits, currency, years, `%` and `&` are expanded to words. Text is split
 into sentences and each sentence's audio is resampled to 24 kHz and written
-to the pipe as soon as it is ready. A Whisper base.en round trip of a
-55-word passage transcribed every word correctly.
+to the pipe as soon as it is ready.
 
 ## Fuzzing the intake path
 

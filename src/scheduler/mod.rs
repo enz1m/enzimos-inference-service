@@ -938,9 +938,8 @@ mod tests {
             "capability": "ocr", "host": "onnx", "profile": "ocr-ppocr-v5", "memory_mib": 800,
             "files": [{"role": "det", "path": "/x/det.onnx", "sha256": "a".repeat(64)}]}}});
         let model = &profiles::parse(body.to_string().as_bytes(), "catalog").unwrap()[0];
-        // A small measured peak no longer sets a 256 MiB limit.
+        // A tiny measured input cannot lower the cap below the verified manifest peak.
         assert_eq!(worker_limit_mib(110, model, 2400), 1000);
-        // A larger measurement raises it; the AI cap bounds it.
         assert_eq!(worker_limit_mib(900, model, 2400), 1350);
         assert_eq!(worker_limit_mib(900, model, 1024), 1024);
     }

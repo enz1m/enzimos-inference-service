@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! `transcription` jobs on the existing whisper.cpp / sherpa-onnx batch path.
-//!
-//! The speech runtimes already run as confined children of the supervisor
-//! (`Supervisor::transcribe`), which also enforces their input shape:
-//! 16 kHz mono 16-bit WAV, at most 60 s. Other rates fail with
-//! `Unsupported` until a confined resampling worker exists; inference only
-//! checks sizes and the fixed raw-PCM options, it never decodes audio.
+//! Batch speech recognition through the confined speech runtimes. Inputs are
+//! 16 kHz mono s16le PCM, limited to 60 seconds.
 use super::{Scheduler, lock, progress, until_cancelled};
 use enzimos_ai_ipc::{ErrorName, Failure, Frame, Job, Message, Phase};
 use serde_json::{Map, Value};

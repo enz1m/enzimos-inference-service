@@ -225,7 +225,6 @@ async fn ocr_happy_path_with_sealed_memfd_and_regular_file() {
     );
     assert_eq!(job.options["level"], "words", "normalized options");
     assert_eq!(job.input.as_ref().map(|i| i.bytes), Some(16), "bytes");
-    // A late subscriber gets the same result.
     let reply = env
         .client
         .call_method(
@@ -240,7 +239,6 @@ async fn ocr_happy_path_with_sealed_memfd_and_regular_file() {
     let (code, _): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize().expect("body");
     assert_eq!(code, 0, "GetResult");
 
-    // A regular file is snapshotted.
     let file = tempfile::NamedTempFile::new_in(&env.dir).expect("file");
     std::fs::write(file.path(), b"png-ish").expect("write");
     let f = OwnedFd::from(std::fs::File::open(file.path()).expect("open"));
@@ -251,7 +249,6 @@ async fn ocr_happy_path_with_sealed_memfd_and_regular_file() {
         (0, "fake:7".to_owned()),
         "snapshot"
     );
-    // The finished object disappears after the linger time.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let gone = env
         .client
@@ -308,12 +305,10 @@ async fn refusals_before_a_request_exists() {
         "org.enzimos.AI1.Error.Denied",
         "control on bus"
     );
-    // Turned off.
     std::fs::write(env.dir.join("disabled"), b"").expect("flag");
     let e = ocr(&env, &fd, &Opts::new()).await.expect_err("disabled");
     assert_eq!(error_name(&e), "org.enzimos.AI1.Error.Disabled", "disabled");
     std::fs::remove_file(env.dir.join("disabled")).expect("rm");
-    // Discovery works and adds limits.
     let reply = env
         .client
         .call_method(
@@ -422,7 +417,6 @@ async fn quota_is_busy_and_inference_down_is_busy() {
             .expect("cancel");
     }
 
-    // No inference listening: Busy with a retry hint, as a Response.
     let env = setup(&root, |c, d| c.inference_socket = d.join("missing.sock")).await;
     let mut stream = signals(&env.client).await;
     let path = ocr(&env, &memfd(b"x", true), &Opts::new())
@@ -575,7 +569,6 @@ async fn trusted_channels_verified_connect_and_issuer() {
         )
         .await
         .expect("settings may write");
-    // Benchmark job: Finished arrives on the job object.
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .interface("org.enzimos.AI1.Control.Job")
@@ -613,7 +606,6 @@ async fn trusted_channels_verified_connect_and_issuer() {
     .expect("finished");
     assert_eq!(finished.0, 0, "benchmark ok");
     assert!(finished.1.contains_key("throughput"), "result");
-    // Requests on the channel work and use the p2p path.
     let mut stream = signals(&settings).await;
     let path = call_work(
         &settings,
@@ -909,7 +901,6 @@ async fn timeout_and_worker_crash_are_internal() {
         eventually(|| env.fake.cancels().contains(&id)).await,
         "inference told to stop"
     );
-    // KeepWarm is forwarded and clamped.
     env.client
         .call_method(
             Some(&*env.name),
@@ -958,7 +949,6 @@ async fn other_capabilities_forward_and_map_descriptors() {
     let mut buf = [0u8; 16];
     let n = rustix::io::pread(&cutout, &mut buf, 0).expect("read");
     assert!(buf[..n].starts_with(b"\x89PNG"), "cutout bytes");
-    // Embeddings with texts.
     let reply = env
         .client
         .call_method(
@@ -997,7 +987,6 @@ async fn other_capabilities_forward_and_map_descriptors() {
     let pcm: OwnedFd = pcm.into();
     let n = rustix::io::read(&pcm, &mut [0u8; 128]).expect("pcm");
     assert_eq!(n, 64, "pcm bytes");
-    // Raw pixels with a short descriptor are refused.
     let mut o = Opts::new();
     o.insert("format", Value::from("bgra8"));
     o.insert("width", Value::from(10u32));

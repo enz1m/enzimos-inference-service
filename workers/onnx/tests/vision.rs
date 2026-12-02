@@ -127,7 +127,6 @@ fn matte_disc(model: &str) {
         "{b:?}"
     );
 
-    // Cropped cutout only.
     let (mut j, fds) = image_job(2, Capability::RemoveBackground, &disc);
     j.options.insert("crop".into(), true.into());
     let (m, out, _) = run(&mut w, j, fds);

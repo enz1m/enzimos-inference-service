@@ -29,8 +29,8 @@ curl --unix-socket /path/private-directory/service.sock http://localhost/status
 ```
 
 The socket directory must be owned by the user and mode 0700. Engine sockets live
-inside it; llama.cpp is never exposed on a TCP port. Do not enable the sample unit
-until a verified model registry and qualified runtime paths are configured.
+inside it; llama.cpp is never exposed on a TCP port. The service can start with
+an empty model registry. Register a model before making model requests.
 
 ## Adding models
 

@@ -16,8 +16,7 @@ const REQUIRED: SealFlags = SealFlags::WRITE
     .union(SealFlags::GROW)
     .union(SealFlags::SHRINK);
 const CHUNK: usize = 1 << 20;
-/// Longest a snapshot copy may take (slow FUSE files from the Documents
-/// portal are the realistic case).
+/// Snapshot deadline, including reads from slow portal filesystems.
 pub const COPY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What the descriptor is.

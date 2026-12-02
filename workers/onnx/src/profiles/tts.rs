@@ -254,7 +254,6 @@ fn word_ipa(phones: &[String], function_word: bool) -> String {
         let next = phones.get(i + 1).map(String::as_str);
         let after = phones.get(i + 2).map(String::as_str);
         let word_end = i + 1 == phones.len();
-        // R after a vowel and not before one is dropped (handled by `ipa`).
         let r_drops = is_vowel(p) && next == Some("R") && !after.is_some_and(is_vowel);
         let (s, mark) = ipa(p, next, r_drops, word_end);
         if let Some(m) = mark
@@ -471,7 +470,6 @@ fn lookup(lexicon: &HashMap<String, Vec<String>>, word: &str) -> Vec<String> {
     if let Some(p) = lexicon.get(word) {
         return p.clone();
     }
-    // Possessive or plural of a known word.
     for (suffix, extra) in [("'s", "Z"), ("s", "Z")] {
         if let Some(stem) = word.strip_suffix(suffix)
             && stem.len() > 1
@@ -501,7 +499,6 @@ fn lookup(lexicon: &HashMap<String, Vec<String>>, word: &str) -> Vec<String> {
     if !parts.is_empty() {
         return parts;
     }
-    // Spell it out.
     chars
         .iter()
         .filter_map(|c| lexicon.get(&c.to_string()))

@@ -71,9 +71,7 @@ pub fn headroom(root: &Path, path: &str) -> Headroom {
             (a, b) => a.or(b),
         };
         if let (Some(limit_mib), Some(charged)) = (limit, read_mib(&dir.join("memory.current"))) {
-            // Model files read through the page cache stay charged after a
-            // worker exits; inactive file pages are reclaimed before the
-            // limit bites, so they do not count against headroom.
+            // Model pages stay charged after exit, but inactive pages can be reclaimed before the limit.
             let reclaimable = std::fs::read_to_string(dir.join("memory.stat"))
                 .map_or(0, |t| parse_events(&t, "inactive_file") / (1024 * 1024));
             levels.push(Level {
@@ -391,10 +389,8 @@ mod tests {
             proc_self_cgroup: proc_cgroup.clone(),
             ..Paths::default()
         };
-        // A plain directory has no kernel-created files: supervisor/cgroup.procs
-        // does not exist, so setup reports the fallback.
+        // Plain directories lack the kernel-created cgroup.procs file.
         assert!(Delegated::setup(&paths).is_none());
-        // Emulate the kernel's interface files.
         std::fs::write(svc.join("supervisor/cgroup.procs"), "").unwrap();
         std::fs::create_dir_all(svc.join("workers")).unwrap();
         std::fs::write(svc.join("workers/cgroup.subtree_control"), "").unwrap();

@@ -412,9 +412,6 @@ async fn local_speech_is_bounded_and_transcribed() {
     }
 }
 
-/// A Moonshine folder runs on sherpa-onnx, whose result line on standard
-/// output is the transcript; it is asked for English only, and the default
-/// speech model is marked in the model list.
 #[tokio::test(flavor = "current_thread")]
 async fn sherpa_speech_is_read_from_its_output_line() {
     use base64::Engine as _;

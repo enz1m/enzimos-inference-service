@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! The broker-facing socket: `<runtime dir>/ai.sock`, beside `service.sock`.
 //!
-//! Only a peer with our UID whose executable is the installed broker
-//! (compared by device and inode) is accepted. The first frame in each
+//! Peers need the same UID and the installed broker executable or service unit.
+//! The first frame in each
 //! direction is `Hello`; then the broker sends `Submit`, `Cancel`,
 //! `KeepWarm` and `Control`, and receives `Progress`, exactly one
 //! `Done`/`Failed` per job, `ControlReply` and `Changed`.
@@ -67,11 +67,8 @@ fn in_unit(cgroup: &str, unit: &str) -> bool {
         .is_some_and(|path| path.contains("/user@") && path.rsplit('/').next() == Some(unit))
 }
 
-/// Same UID and the broker executable (device and inode of `/proc/PID/exe`).
-///
-/// The pid comes from `SO_PEERCRED`, taken at connect time; a peer that
-/// exits and is replaced by another process with the same pid before this
-/// check is a residual race that `SO_PEERPIDFD` (Linux 6.5) will close.
+/// Checks the peer UID and installed broker identity. The numeric PID from
+/// `SO_PEERCRED` may be reused if the peer exits before inspection.
 #[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
 fn admitted(stream: &UnixStream, peers: &Peers) -> Result<(), &'static str> {
     let cred = stream.peer_cred().map_err(|_| "peer credentials")?;
@@ -89,12 +86,7 @@ fn admitted(stream: &UnixStream, peers: &Peers) -> Result<(), &'static str> {
             }
             Ok(())
         }
-        // The installed unit's sandboxing (ProtectSystem, PrivateTmp, …)
-        // puts a user unit in its own user namespace, where processes of
-        // the parent namespace hide /proc/PID/exe. Their cgroup stays
-        // readable: require the broker's own unit. A same-UID process could
-        // defeat either check (ptrace or cgroup migration); both only keep
-        // the broker as the one front door, as in the threat model.
+        // A systemd user namespace can hide /proc/PID/exe while leaving cgroup membership readable.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
                 .map_err(|_| "peer cgroup")?;

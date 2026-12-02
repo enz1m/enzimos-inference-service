@@ -35,7 +35,6 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     if !managed {
-        // Re-run inside a bounded transient scope.
         let Ok(exe) = std::env::current_exe() else {
             return ExitCode::FAILURE;
         };
@@ -77,7 +76,6 @@ fn main() -> ExitCode {
             &json!({"schema": 1, "calibration": row, "configuration_changed": false, "services_enabled": false}),
         )?;
         if let Some(output) = &output {
-            // A new opt-in configuration, never an overwrite of running settings.
             let mut updated = value.clone();
             let mut rows = value["calibration"].as_array().cloned().unwrap_or_default();
             rows.retain(|r| !(r["backend"] == "cpu" && r["model_sha256"] == row["model_sha256"]));

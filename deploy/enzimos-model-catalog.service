@@ -4,9 +4,7 @@ PartOf=enzui-session.target
 
 [Service]
 Type=oneshot
-# The two catalogs refresh independently. A v1 failure is logged and does
-# not stop the v2 refresh; v2 offers the models Settings installs, so its
-# result is the unit's result.
+# The v2 refresh sets the unit status because Settings installs models from v2.
 ExecStart=-/usr/bin/enzimos-inference-models refresh-catalog
 ExecStart=/usr/bin/enzimos-inference-models catalog-v2 refresh
 TimeoutStartSec=40s

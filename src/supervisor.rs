@@ -626,9 +626,7 @@ impl Supervisor {
         let config = self.state.lock().unwrap().config.clone();
         let model = check_request(path, &mut body, &config).map_err(bad)?;
         let mut engine = self.engine.lock().await;
-        // Cancelled mid-load the half-started worker is killed. Once loaded,
-        // dropping the runtime connection cancels the runtime's task, so a
-        // caller pressing stop does not cost the next request a model reload.
+        // Cancel a live request by closing its connection so the loaded model remains resident.
         let abort = Abort {
             supervisor: self,
             armed: true,
@@ -673,7 +671,6 @@ impl Supervisor {
                 .write_all(&http::post(path, "localhost", &[], &Value::Object(body)))
                 .await
                 .map_err(|_| unavailable("runtime unavailable"))?;
-            // Relay native HTTP framing and SSE incrementally.
             const OK: &[u8] = b"HTTP/1.1 200 ";
             let mut status = Vec::with_capacity(OK.len());
             let mut total = 0usize;
@@ -894,7 +891,6 @@ impl Supervisor {
                 .unwrap_or(idle_seconds);
             if over {
                 self.kill_worker();
-                // Reap the killed worker and remove its socket when no job holds the engine.
                 if let Ok(mut engine) = self.engine.try_lock() {
                     self.stop(&mut engine).await;
                 }
@@ -1086,8 +1082,6 @@ impl Supervisor {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .config
                         .clone();
-                    // `default` marks the text model the service answers with
-                    // and the speech model the user chose for dictation.
                     let data = config["models"].as_object().into_iter().flatten().map(|(id, m)| {
                         let mut entry = json!({"id": id, "object": "model", "kind": m.get("kind").cloned().unwrap_or_else(|| json!("llm"))});
                         if entry["kind"] == "llm" {
@@ -1143,7 +1137,6 @@ impl Supervisor {
         if path == "/v1/preferences" {
             return self.configure(&body).await;
         }
-        // The caller disconnecting cancels the job; Abort and Job guards clean up.
         let operation = async {
             match path {
                 "/v1/audio/transcriptions" => self.transcribe(body, false).await,

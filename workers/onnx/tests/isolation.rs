@@ -79,7 +79,6 @@ fn load_raw(profile: &str, files: Vec<(String, std::fs::File, String)>) -> Optio
     ))
     .expect("load");
     let reply = chan.recv().expect("reply").message;
-    // A failed load ends the worker.
     let status = child.wait().expect("wait");
     assert!(!status.success());
     Some(reply)
@@ -101,7 +100,6 @@ fn load_refusals() {
             .expect("row")
             .sha256
     };
-    // Wrong hash for rec.
     let Some(m) = load_raw(
         "ocr-ppocr-v5",
         vec![
@@ -117,10 +115,8 @@ fn load_refusals() {
         (f.error, f.message.as_str()),
         (ErrorName::InvalidInput, "model-hash-mismatch")
     );
-    // Unknown profile.
     let f = failure(load_raw("ocr-tesseract", vec![]).expect("ran"));
     assert_eq!(f.error, ErrorName::Unsupported);
-    // Missing role.
     let f = failure(load_raw("ocr-ppocr-v5", vec![("det".into(), det, sha("det"))]).expect("ran"));
     assert_eq!(f.error, ErrorName::InvalidInput);
 }
@@ -178,13 +174,11 @@ fn hostile_inputs_fail_cleanly_and_the_worker_survives() {
         failure(run(&mut w, j, vec![sealed(&[0; 64])]).0).error,
         ErrorName::InvalidInput
     );
-    // Wrong capability for this worker.
     let j = job(11, Capability::Embeddings);
     assert_eq!(
         failure(run(&mut w, j, vec![]).0).error,
         ErrorName::Unsupported
     );
-    // Still serving.
     let mut j = job(12, Capability::Ocr);
     j.input = Some(encoded_input(&page));
     let r = done(run(&mut w, j, vec![sealed(&page)]).0);
@@ -228,7 +222,6 @@ fn cancel_and_timeout() {
     );
     assert_eq!(f.error, ErrorName::Cancelled);
     assert!(started.elapsed().as_millis() < 1500);
-    // Timeout.
     j.id = 2;
     j.timeout_ms = 200;
     let f = failure(run(&mut w, j.clone(), vec![sealed(&disc)]).0);
@@ -236,7 +229,6 @@ fn cancel_and_timeout() {
         (f.error, f.reason.as_deref()),
         (ErrorName::Internal, Some("timeout"))
     );
-    // Next job runs normally.
     j.id = 3;
     j.timeout_ms = 60_000;
     done(run(&mut w, j, vec![sealed(&disc)]).0);

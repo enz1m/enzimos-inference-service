@@ -25,9 +25,7 @@ MemorySwapMax=0
 # The supervisor moves itself into a "supervisor" leaf and each worker into
 # "workers/<model>" with its own memory.max and no swap.
 Delegate=yes
-# Workers hold the model memory and run with oom_score_adj 1000. The
-# supervisor holds almost none: a high value here made earlyoom kill it
-# (freeing ~10 MiB) before the process actually exhausting memory.
+# OOM selection should target workers because they hold the model memory.
 OOMScoreAdjust=100
 TasksMax=64
 NoNewPrivileges=yes

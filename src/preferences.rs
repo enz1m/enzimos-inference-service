@@ -97,11 +97,7 @@ impl Preferences {
                 merged.extend(stored.clone());
                 value = match (preferences.validate)(merged) {
                     Ok(value) => value,
-                    // A stored value the current configuration no longer
-                    // accepts (a renamed model, a removed GPU runtime) falls
-                    // back to its default field by field instead of keeping
-                    // the service down. The file stays as written so later
-                    // commits still detect outside edits.
+                    // Preserve the stored revision so later writes detect edits even when defaults are used.
                     Err(e) => {
                         eprintln!("enzimos-inference: stored preferences partly ignored: {e}");
                         let mut kept = value;

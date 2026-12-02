@@ -81,9 +81,7 @@ impl Scheduler {
             "GetMemoryPolicy" => Ok(self.memory_policy()),
             "SetMemoryPolicy" => self.set_memory_policy(args).await,
             "RemoveModel" => self.remove_model(args).await,
-            // InstallModel is a job: ai_socket acknowledges it and runs
-            // `install_job`. AddLocalModel needs the file-format checks of
-            // `enzimos-inference-models add` for ONNX profiles first.
+            // InstallModel is dispatched as an asynchronous job by the broker socket.
             "InstallModel" | "AddLocalModel" => Err(unsupported(
                 "model management is not available on this path",
             )),

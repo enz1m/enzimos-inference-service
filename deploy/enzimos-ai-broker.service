@@ -29,12 +29,8 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
-# No mount-namespace options (PrivateTmp, ProtectSystem, ProtectHome, …):
-# in a user unit they imply a user namespace, and from inside it the
-# broker can no longer read callers' /proc/PID/exe or the Flatpak proxy's
-# /proc/PID/root/.flatpak-info, so every Flatpak and trusted caller would
-# be refused. The broker opens no paths of its own beyond its runtime
-# directory; the seccomp-based options above stay.
+# Avoid mount namespaces in this user unit. They hide the peer executable and
+# sandbox metadata in procfs, which the broker needs to verify callers.
 KillMode=control-group
 TimeoutStopSec=5
 Restart=on-failure

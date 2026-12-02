@@ -264,7 +264,6 @@ mod tests {
             .map(|c| c.lane.as_str())
             .collect::<Vec<_>>();
         assert_eq!(order, ["old", "recent", "warm-old"]);
-        // Only a cooling lane left: Busy until its cooldown ends.
         let cooling = [lane("just-loaded", now, 200, 2, false)];
         assert!(matches!(
             decide(&s, 200, &cooling, now, false, 0, LOAD_COOLDOWN),
@@ -273,7 +272,6 @@ mod tests {
                 ..
             }
         ));
-        // Under pressure the cooldown does not protect it.
         let p = snap(Some(5000), Some(8000), 25.0, 0);
         assert_eq!(
             decide(&p, 1, &cooling, now, false, 0, LOAD_COOLDOWN),
@@ -292,18 +290,16 @@ mod tests {
     fn hysteresis_frees_a_margin_once_evicting() {
         let now = Instant::now();
         let lanes = [lane("a", now, 50, 200, false)];
-        // 230 available, need 200: enough before eviction started...
+        // The extra reserve applies only after eviction starts.
         let s = snap(Some(230), Some(8000), 0.0, 0);
         assert_eq!(
             decide(&s, 200, &lanes, now, false, 0, LOAD_COOLDOWN),
             Decision::Admit
         );
-        // ...but once evicting, aim for 264 while candidates remain.
         assert_eq!(
             decide(&s, 200, &lanes, now, true, 0, LOAD_COOLDOWN),
             Decision::Evict("a".into())
         );
-        // Nothing left to evict: the bare need suffices.
         assert_eq!(
             decide(&s, 200, &[], now, true, 0, LOAD_COOLDOWN),
             Decision::Admit

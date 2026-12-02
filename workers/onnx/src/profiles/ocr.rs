@@ -18,9 +18,7 @@ use std::os::fd::OwnedFd;
 /// Longest side fed to the detector. Screenshots up to 1080p run at full
 /// resolution; larger photos are scaled down.
 const DET_MAX_SIDE: f32 = 1920.0;
-/// Most pixels fed to the detector: a 1080p frame after rounding to 32.
-/// Detector memory grows with its input area, so a 4:3 photo capped only by
-/// its longest side (1920 x 1440) needs a third more than a screenshot.
+/// Detector pixel budget after rounding the input to multiples of 32. Memory grows with area.
 const DET_MAX_PIXELS: f32 = 1920.0 * 1088.0;
 /// Shortest side fed to the detector (PaddleX `limit_side_len` 64, `min`).
 const DET_MIN_SIDE: f32 = 64.0;
@@ -116,9 +114,7 @@ impl Ocr {
         chars.push(" ".into());
         Ok(Self {
             model: model.to_owned(),
-            // The detector's input size changes with every image, so an
-            // arena sized for one photo stays resident for the next: without
-            // it a 12 MP photo peaks about 100 MiB lower, at ~0.3 s more.
+            // Variable image sizes would let a large detector arena stay resident across requests.
             det: runtime::session_with(env, det, threads, true)?,
             rec: runtime::session(env, rec, threads)?,
             chars,
@@ -845,10 +841,8 @@ mod tests {
 
     #[test]
     fn detector_input_area_is_bounded() {
-        // Screenshots up to 1080p keep their resolution.
         assert_eq!(detector_size(1920, 1080), (1920, 1088));
         assert_eq!(detector_size(1280, 800), (1280, 800));
-        // Photos of any aspect scale to about a 1080p frame's area.
         for (w, h) in [
             (1600, 1200),
             (1546, 1213),
@@ -861,7 +855,6 @@ mod tests {
             assert!(rw * rh <= 1920 * 1088 + 32 * 1920, "{w}x{h} -> {rw}x{rh}");
             assert!(rw * rh >= 1_800_000, "{w}x{h} -> {rw}x{rh}");
         }
-        // Thin strips still reach the minimum side.
         assert_eq!(detector_size(2000, 20).1, 64);
     }
 

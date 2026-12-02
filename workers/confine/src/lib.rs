@@ -161,8 +161,7 @@ fn process_limits(policy: &Policy) -> Result<(), Error> {
 
 fn landlock(policy: &Policy) -> Result<Report, Error> {
     let err = |e: landlock::RulesetError| Error::Landlock(e.to_string());
-    // The newest ABI this code was written and tested against. Rights a
-    // kernel lacks are dropped (best effort) and reported below.
+    // Report unavailable rights when the kernel supports only a subset.
     let abi = ABI::V6;
     let status = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)

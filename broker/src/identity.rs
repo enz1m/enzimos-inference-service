@@ -253,9 +253,7 @@ impl ProcFs {
         uid_ok && (untraced || !require_untraced)
     }
 
-    /// Whether the process was started with a loader injection variable
-    /// (`LD_PRELOAD`, `LD_AUDIT`). A same-user process could otherwise run
-    /// an installed role executable with its own code loaded into it.
+    /// Detects environment variables that can load foreign code into a trusted executable.
     fn injected(&self, pid: i32) -> bool {
         let Ok(environ) = std::fs::read(self.path(pid, "environ")) else {
             return true;
@@ -458,7 +456,7 @@ pub fn peer_pidfd(sock: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
     if r != 0 || fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: the kernel just installed this descriptor for us to own.
+    // SAFETY: SO_PEERPIDFD returned a new descriptor owned by this process.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -577,27 +575,23 @@ mod tests {
             ProcFs::new(t.path()).classify(pid, fd.as_fd()).is_err(),
             "unknown sandbox"
         );
-        // Metadata without a valid app id.
         let (t, pid, fd) = fake_proc(false, Some("[Application]\nname=bad\n"));
         assert!(
             ProcFs::new(t.path()).classify(pid, fd.as_fd()).is_err(),
             "bad id"
         );
-        // Metadata that is a symlink.
         let (t, pid, fd) = fake_proc(false, None);
         symlink("/etc/hostname", t.path().join("sandbox-root/.flatpak-info")).expect("link");
         assert!(
             ProcFs::new(t.path()).classify(pid, fd.as_fd()).is_err(),
             "symlinked metadata"
         );
-        // Missing root.
         let (t, pid, fd) = fake_proc(true, None);
         std::fs::remove_file(t.path().join(pid.to_string()).join("root")).expect("rm");
         assert!(
             ProcFs::new(t.path()).classify(pid, fd.as_fd()).is_err(),
             "no root"
         );
-        // Another user.
         let (t, pid, fd) = fake_proc(true, None);
         status(&t.path().join(pid.to_string()), 12345, 0);
         assert!(

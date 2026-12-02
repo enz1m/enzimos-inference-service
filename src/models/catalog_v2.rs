@@ -243,7 +243,7 @@ pub struct Memory {
 /// Qualification of an offer on one device class.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Qualification {
-    /// Device class (`surface-laptop-1`, `reference-2c`, `reference-4c`).
+    /// Stable hardware class identifier used to select qualification data.
     pub device: String,
     /// `qualified`, `degraded` or `unqualified`.
     pub status: String,

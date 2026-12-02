@@ -299,7 +299,6 @@ fn the_shipped_keyring_verifies_the_production_catalog() {
     assert_eq!(refreshed.err(), Some(Error::Expired));
     assert!(!cache.exists(), "nothing cached");
 
-    // Another key's signature over the same document is refused.
     let other = sign(&keys()[0], PRODUCTION);
     assert_eq!(
         production()
@@ -330,14 +329,12 @@ fn bad_signatures_are_refused() {
         source.verify(&document, b"", at(NOW)).unwrap_err(),
         Error::Signature
     );
-    // Two signatures, one trusted: refused.
     let mut both = signature.clone();
     both.extend_from_slice(&untrusted);
     assert_eq!(
         source.verify(&document, &both, at(NOW)).unwrap_err(),
         Error::Signature
     );
-    // A trusted key that is not in the signer list.
     let other = Source::fixture(
         TEST_ORIGIN,
         &trust.keyring,
@@ -347,7 +344,6 @@ fn bad_signatures_are_refused() {
         other.verify(&document, &signature, at(NOW)).unwrap_err(),
         Error::Signature
     );
-    // Production trusts no key until the v2 key ships.
     assert_eq!(
         Source::default()
             .verify(&document, &signature, at(NOW))
@@ -461,7 +457,6 @@ fn sequence_rollback_is_refused() {
     // Restoring the older cache file is caught by the high-water mark.
     std::fs::write(&cache, &saved).unwrap();
     assert_eq!(source.open(&cache, at(NOW)).unwrap_err(), Error::Rollback);
-    // And a fresh fetch of the old snapshot too.
     assert_eq!(
         source.refresh_with(&cache, at(NOW), &five).unwrap_err(),
         Error::Rollback
@@ -618,7 +613,6 @@ fn install_is_transactional() {
         installed,
         "registered"
     );
-    // Installing again reuses the verified copy without downloading.
     store
         .install(&verified, "ocr-test", CLIENT, |_, _| {
             Err("no download expected".into())
@@ -680,7 +674,6 @@ fn a_hash_mismatch_rolls_back() {
         );
         installed.verify().unwrap();
     }
-    // A download that fails outright also rolls back.
     store
         .install(&second, "ocr-test", CLIENT, |_, _| {
             Err("network down".into())
@@ -688,7 +681,6 @@ fn a_hash_mismatch_rolls_back() {
         .unwrap_err();
     assert_eq!(entries(&root), before_store);
 
-    // The good update replaces revision 1 and reclaims its folder.
     let good = [("rec.onnx", new_rec)];
     let updated = store
         .install(&second, "ocr-test", CLIENT, server(&good))
@@ -819,7 +811,6 @@ fn the_builder_signs_a_catalog_the_client_accepts() {
         "the builder stages the files at their URLs"
     );
 
-    // It refuses the production archive key.
     let refused = Command::new("python3")
         .arg("-I")
         .arg(&script)

@@ -107,7 +107,6 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // The predicted request path: our unique name without ':' and '.' -> '_'.
   gchar *sender = g_strdup(g_dbus_connection_get_unique_name(bus) + 1);
   g_strdelimit(sender, ".", '_');
   gchar *predicted = g_strdup_printf("%s/request/%s/%s", OBJECT, sender, TOKEN);
@@ -125,7 +124,6 @@ int main(int argc, char **argv) {
       G_DBUS_CALL_FLAGS_NONE, -1, fds, NULL, NULL, &error);
   g_object_unref(fds);
   if (!reply) {
-    // Refused up front: org.enzimos.AI1.Error.* (unknown option, quota, ...).
     gchar *remote = g_dbus_error_get_remote_error(error);
     fprintf(stderr, "%s: %s\n", remote ? remote : "error", error->message);
     g_free(remote);

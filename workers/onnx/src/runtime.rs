@@ -69,7 +69,7 @@ pub fn session_with(
     )?;
     b = step(b.with_intra_threads(threads.max(1)))?;
     b = step(b.with_inter_threads(1))?;
-    // Spinning burns the other core on a 2-core laptop between runs.
+    // Let idle worker threads sleep so concurrent work can use those cores.
     b = step(b.with_intra_op_spinning(false))?;
     b = step(b.with_config_entry("session.inter_op.allow_spinning", "0"))?;
     b.commit_from_memory(bytes).map_err(|e| {

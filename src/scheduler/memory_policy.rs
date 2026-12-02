@@ -136,7 +136,7 @@ pub fn detect_gpus(sysfs: &Path) -> Vec<Gpu> {
             },
             _ => continue,
         };
-        // One DRM device can appear as several cards only on odd setups; keep the first.
+        // One DRM device may have multiple card entries.
         if !gpus.iter().any(|g: &Gpu| g.name == gpu.name) {
             gpus.push(gpu);
         }
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn caps_follow_ram() {
-        // The Surface: 8 GB reports about 7.7 GiB.
+        // Firmware reservations can leave MemTotal just below installed RAM.
         assert_eq!(default_cap_mib(7850), 2400);
         assert_eq!(safe_max_cap_mib(7850), 4710);
         assert_eq!(default_cap_mib(4096), 2400);
@@ -479,7 +479,6 @@ mod tests {
             .change(&change("idle_unload_seconds", json!(2)), "1", &m)
             .expect("in range");
         assert_eq!(idle.effective(&m).idle_unload_seconds, 2);
-        // A stored cap above a smaller machine's safe maximum is clamped.
         assert_eq!(next.effective(&machine(3900)).cap_mib, 2400);
     }
 
@@ -503,7 +502,6 @@ mod tests {
         let policy = again.stored.describe(&m, 12);
         assert_eq!(policy["revision"], "1");
         assert_eq!(policy["used_mib"], 12);
-        // A world-readable file is not trusted.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(Store::open(Some(path)).stored.cap_mib, None);
     }

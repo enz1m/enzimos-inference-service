@@ -29,9 +29,8 @@ from the XML.
 
 `Capabilities.GetCapabilities` reports each one's `state`: `ready`,
 `installable` (a signed catalog offer exists), `unavailable`, `disabled` or
-`denied` (this caller may not use it). It never loads a model. The models
-actually installed are listed in the report next to this API's
-implementation.
+`denied` (this caller may not use it). It never loads a model. Settings can
+list installed models through `Control.ListModels`.
 
 ## Request lifecycle
 
@@ -152,11 +151,9 @@ finish-args:
 
 Without it the sandbox's bus proxy hides the service. The prompt is drawn by
 the broker's trusted consent dialog with the verified app name and fixed
-wording. Pass `parent_window` so it appears over your window. In v1 each
-Flatpak request is asked about once ("Allow once"); a denial fails the
-request with `Denied`. Remembered grants arrive once Settings › Apps can show
-and revoke them (`Control.ListGrants` / `RevokeGrant`); revoking cancels the
-app's queued and running work.
+wording. Pass `parent_window` so it appears over your window. Consent covers one
+request. Denial returns `Denied`, and `Control.RevokeGrant` cancels the app's
+queued and running work.
 
 Background or unattended third-party requests are not supported in v1.
 

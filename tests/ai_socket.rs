@@ -346,9 +346,7 @@ async fn jobs_load_once_reuse_the_lane_and_return_descriptors() {
     rustix::io::pread(&fds[0], &mut buf, 0).unwrap();
     assert_eq!(&buf, b"payload");
     assert_eq!(f.scheduler.resident(), ["fake-ocr"]);
-    // The worker verified the model digest it was handed.
     assert!(f.log().contains("load fake-ocr"), "{}", f.log());
-    // Not installed: no model for translation.
     let none = b.run(Capability::Translation, json!({})).await;
     assert_eq!(failure(&none).error, ErrorName::NotInstalled);
 }
@@ -358,7 +356,6 @@ async fn cancel_crash_and_out_of_memory_are_per_job() {
     let f = start(None);
     let mut b = connect(&f).await;
     let warm = b.run(Capability::Ocr, json!({})).await;
-    // A cooperative cancel keeps the worker.
     let id = b
         .submit(Capability::Ocr, json!({"fake": "sleep", "ms": 20000}), 0)
         .await;
@@ -373,7 +370,6 @@ async fn cancel_crash_and_out_of_memory_are_per_job() {
     assert!(started.elapsed() < Duration::from_secs(2));
     let after = b.run(Capability::Ocr, json!({})).await;
     assert_eq!(pid(&warm), pid(&after));
-    // A worker that ignores Cancel is killed after the grace period.
     let id = b
         .submit(
             Capability::Ocr,
@@ -389,7 +385,6 @@ async fn cancel_crash_and_out_of_memory_are_per_job() {
     assert_eq!(failure(&b.outcome(id).await).error, ErrorName::Cancelled);
     let fresh = b.run(Capability::Ocr, json!({})).await;
     assert_ne!(pid(&fresh), pid(&warm));
-    // Crash and OOM: typed per-job failures; the service keeps serving.
     let crash = b.run(Capability::Ocr, json!({"fake": "crash"})).await;
     let f1 = failure(&crash);
     assert_eq!(
@@ -418,7 +413,6 @@ async fn admission_refuses_without_headroom_and_under_pressure() {
     assert_eq!(e.error, ErrorName::Busy);
     assert_eq!(e.message, "memory-headroom");
     assert!(e.retry_after_ms.is_some());
-    // An active Voice Typing unit holds a reservation in the same slice.
     f.set_current(100);
     let dictation = f.path("cg/ai.slice/dictation.service");
     std::fs::create_dir_all(&dictation).unwrap();
@@ -432,7 +426,6 @@ async fn admission_refuses_without_headroom_and_under_pressure() {
     );
     std::fs::write(dictation.join("cgroup.procs"), "").unwrap();
     assert!(b.run(Capability::Ocr, json!({})).await.result.is_ok());
-    // Host MemAvailable below the reserve refuses too.
     f.set_current(100);
     std::fs::write(
         f.path("meminfo"),
@@ -446,7 +439,6 @@ async fn admission_refuses_without_headroom_and_under_pressure() {
         "MemTotal: 8038400 kB\nMemAvailable: 4000000 kB\n",
     )
     .unwrap();
-    // Pressure: the idle OCR lane is shed and nothing new starts.
     f.set_psi(30.0);
     let e = b.run(Capability::Embeddings, json!({})).await;
     assert_eq!(failure(&e).message, "memory-pressure");
@@ -512,19 +504,15 @@ async fn idle_unload_and_keep_warm() {
         .await
         .unwrap();
     assert_eq!(policy["idle_unload_seconds"], 2);
-    // No keep-warm: unloaded after the 2 s grace.
     assert!(b.run(Capability::Ocr, json!({})).await.result.is_ok());
     assert!(wait_until(|| f.scheduler.resident().is_empty(), Duration::from_secs(5)).await);
-    // keep_warm_seconds = 5 holds it past the grace...
     let id = b.submit(Capability::Ocr, json!({}), 5).await;
     assert!(b.outcome(id).await.result.is_ok());
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(f.scheduler.resident(), ["fake-ocr"]);
-    // ...but memory pressure overrides it.
     f.set_psi(50.0);
     assert!(wait_until(|| f.scheduler.resident().is_empty(), Duration::from_secs(3)).await);
     f.set_psi(0.0);
-    // A KeepWarm hint for the capability works the same way.
     b.channel
         .send(Frame::new(Message::KeepWarm {
             caller: Caller::system("shell"),
@@ -537,7 +525,6 @@ async fn idle_unload_and_keep_warm() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(f.scheduler.resident(), ["fake-ocr"]);
     assert!(wait_until(|| f.scheduler.resident().is_empty(), Duration::from_secs(5)).await);
-    // The policy persisted privately.
     let stored = std::fs::read_to_string(f.path("state/ai-memory.json")).unwrap();
     assert!(stored.contains("\"idle_unload_seconds\": 2"));
 }
@@ -593,7 +580,6 @@ async fn control_lists_selects_and_disables() {
     )
     .await
     .unwrap();
-    // Settings hears about it.
     let disabled = b.run(Capability::Ocr, json!({})).await;
     assert_eq!(failure(&disabled).error, ErrorName::Disabled);
     let unsupported = b
@@ -628,7 +614,6 @@ async fn only_the_broker_executable_may_connect() {
         .await
         .unwrap();
     assert!(reply.is_err(), "refused peers get no Hello");
-    // A wrong protocol version is refused by the real broker path too.
     let g = start(None);
     let stream = tokio::net::UnixStream::connect(&g.socket).await.unwrap();
     let channel = AsyncChannel::new(stream);
@@ -743,7 +728,6 @@ async fn install_and_remove_run_the_model_tool() {
     std::fs::set_permissions(f.path("model-tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut b = connect(&f).await;
 
-    // A finished install: acknowledged, progress, then Done with the same id.
     let id = b.next;
     assert_eq!(
         b.control(
@@ -761,14 +745,12 @@ async fn install_and_remove_run_the_model_tool() {
     let log = std::fs::read_to_string(f.path("tool.log")).unwrap();
     assert!(log.contains("catalog-v2 install ok --allow-metered"));
 
-    // A model the catalog doesn't offer.
     let id = b.next;
     b.control("InstallModel", json!({"model": "missing"}))
         .await
         .unwrap();
     assert_eq!(failure(&b.outcome(id).await).error, ErrorName::NotInstalled);
 
-    // Cancel stops the tool.
     let id = b.next;
     b.control("InstallModel", json!({"model": "slow"}))
         .await
@@ -779,7 +761,6 @@ async fn install_and_remove_run_the_model_tool() {
         .unwrap();
     assert_eq!(failure(&b.outcome(id).await).error, ErrorName::Cancelled);
 
-    // System models are not removable; unknown ones are not installed.
     let system = b
         .control("RemoveModel", json!({"model": "fake-ocr"}))
         .await

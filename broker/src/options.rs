@@ -13,8 +13,7 @@ use std::collections::HashMap;
 use zbus::zvariant::{OwnedValue, Value};
 
 const MIB: u64 = 1 << 20;
-/// Default detection score. At 0.35, D-FINE labelled a lawn "apple" beside
-/// the dog in a QA photo; detections that clear 0.5 are the real subjects.
+/// Default confidence threshold for object detection.
 const DETECT_THRESHOLD: f64 = 0.5;
 /// Encoded image bytes.
 pub const MAX_ENCODED_IMAGE: u64 = 32 * MIB;

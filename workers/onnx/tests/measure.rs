@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Load time, first and warm result time and peak memory per profile.
-//! Not a correctness test; run on demand:
+//! Run on demand with the worker in its own memory-accounting scope.
 //!
 //! ```sh
-//! ENZIMOS_AI_TEST_WRAPPER="systemd-run --user --scope --quiet -p MemoryAccounting=yes taskset -c 8,10" \
+//! ENZIMOS_AI_TEST_WRAPPER="systemd-run --user --scope --quiet -p MemoryAccounting=yes" \
 //!   cargo test --release -p enzimos-ai-onnx --test measure -- --ignored --nocapture --test-threads=1
 //! ```
 //!

@@ -73,7 +73,6 @@ fn closed_reader_cancels() {
         Message::Failed { failure, .. } => assert_eq!(failure.error, ErrorName::Cancelled),
         other => panic!("{other:?}"),
     }
-    // The worker keeps serving.
     let (m, pcm, _, _) = speak(&mut w, 2, "Still here.");
     done(m);
     assert!(!pcm.is_empty());

@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Consent prompts for Flatpak callers.
 //!
-//! v1 offers "Allow once" and "Deny" for every Flatpak request. The prompt
-//! is the Shell's Access dialog (`org.freedesktop.impl.portal.Access` on
-//! `org.freedesktop.impl.portal.desktop.enzui`), always with the broker's
-//! fixed wording, the verified app id and the name from that app's
-//! installed desktop file; nothing the caller supplies in the request is
-//! shown except the validated `parent_window` handle. One prompt is shown
-//! at a time; the answer is bound to the one request that asked.
+//! The Shell Access dialog offers Allow once or Deny. The broker supplies the
+//! verified app identity and fixed wording, and binds consent to one request.
 use enzimos_ai_ipc::Capability;
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,11 +39,7 @@ pub enum Answer {
     Deny,
 }
 
-/// A remembered decision for one app and capability.
-///
-/// v1 never stores one ("Allow once" only); the model and the Control
-/// methods exist so Settings › Apps can list and revoke grants once they
-/// are offered. A revoke always cancels the app's queued and running work.
+/// A decision for one app and capability. Flatpak requests require one-time consent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     /// Flatpak app id.

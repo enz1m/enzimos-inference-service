@@ -256,9 +256,7 @@ pub fn fresh_config(runtimes: &Path) -> Value {
 /// sherpa-onnx's offline recogniser, under the runtimes.
 pub const ONNX_RUNTIME: &str = "speech-onnx/sherpa-onnx-offline";
 
-/// Fills in speech runtimes installed under `runtimes` that `config` does
-/// not name yet (a registry written before they were installed); a runtime
-/// it names is kept.
+/// Adds installed speech runtimes absent from `config` and preserves explicit choices.
 pub fn adopt_runtimes(config: &mut Value, runtimes: &Path) {
     let fresh = fresh_config(runtimes);
     for key in ["cli", "onnx"] {
@@ -846,10 +844,6 @@ mod tests {
         assert_eq!(current, saved);
     }
 
-    /// A MiniCPM GGUF is recognised from its own header and enrolled under
-    /// its name with its digest, as a read-only copy, and becomes the
-    /// default; a speech model joins without displacing it; a file that is
-    /// no model, or a digest that does not match, changes nothing.
     #[test]
     fn a_model_file_is_checked_named_kept_and_registered() {
         let fixture = tempfile::tempdir().unwrap();
@@ -1007,9 +1001,6 @@ mod tests {
         folder
     }
 
-    /// Parakeet TDT and Moonshine folders are told apart by their files (a
-    /// transducer only when its encoder says it is Parakeet TDT, the int8
-    /// file preferred); a folder of neither is refused.
     #[test]
     fn speech_folder_layouts_are_identified() {
         let dir = tempfile::tempdir().unwrap();
@@ -1059,10 +1050,6 @@ mod tests {
         assert!(folder::identify(&moonshine).is_err(), "a part missing");
     }
 
-    /// A folder model is kept as a read-only copy of its layout's files (not
-    /// its samples), registered with each file's digest, and chosen for
-    /// dictation only when asked; without the sherpa-onnx runtime, or with
-    /// another digest, nothing changes; a changed file fails verification.
     #[test]
     fn a_speech_folder_is_kept_and_registered_with_its_digests() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1179,8 +1166,6 @@ mod tests {
         );
     }
 
-    /// A shipped folder is used in place only when it, its folder and its
-    /// files are the owner's and nobody else can change them.
     #[test]
     fn an_installed_speech_folder_must_be_protected() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};

@@ -64,7 +64,6 @@ fn page_text_lines_and_reading_order() {
         wb[0] > b[0] + 100 && wb[0] + wb[2] < b[0] + b[2] - 60,
         "{wb:?} in {b:?}"
     );
-    // Blocks: heading, left column, right column, total, footer.
     let blocks: Vec<u64> = lines
         .iter()
         .map(|l| l["block"].as_u64().expect("block"))
@@ -102,7 +101,6 @@ fn region_boxes_are_in_image_pixels() {
     let png = fixture("ocr-page.png");
     let mut j = job(1, Capability::Ocr);
     j.input = Some(encoded_input(&png));
-    // The right column only.
     j.options
         .insert("region".into(), serde_json::json!([460, 95, 420, 110]));
     let r = done(run(&mut w, j, vec![sealed(&png)]).0);

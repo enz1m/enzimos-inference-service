@@ -484,8 +484,7 @@ fn main() -> ExitCode {
                 }
             }
             let _ = writeln!(std::io::stdout(), "{message}");
-            // The service reads its registry at start; it may not have been
-            // able to start before it had a model.
+            // Restart so inference reparses the registry.
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "restart", "enzimos-inference.service"])
                 .stdout(std::process::Stdio::null())

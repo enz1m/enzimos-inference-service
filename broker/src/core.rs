@@ -379,7 +379,6 @@ impl Ctx {
             reply_fd = Some(r);
         }
 
-        // The request object.
         let (owner_key, owner, prefix) = match &self.channel {
             Channel::Bus => {
                 let s = header
@@ -999,8 +998,6 @@ impl Translation {
     }
 }
 
-// ── Control ──
-
 /// `org.enzimos.AI1.Control`: refused on the bus; per role on channels.
 pub struct Control(Ctx);
 
@@ -1359,8 +1356,6 @@ impl Control {
     async fn changed(emitter: &SignalEmitter<'_>, what: &[String]) -> zbus::Result<()>;
 }
 
-// ── Control jobs ──
-
 struct JobShared {
     id: u64,
     state: Mutex<Option<(u32, HashMap<String, OwnedValue>)>>,
@@ -1445,8 +1440,6 @@ async fn drive_job(
     tokio::time::sleep(shared.core.config.linger).await;
     let _ = conn.object_server().remove::<JobObject, _>(&path).await;
 }
-
-// ── Wiring ──
 
 /// Serves every interface at `/org/enzimos/AI1` on `conn`.
 ///

@@ -35,9 +35,7 @@ fn main() -> ExitCode {
     let (Some(config), Some(socket)) = (config, socket) else {
         return usage();
     };
-    // Before the first chat or speech model is added there is no registry
-    // yet: serve the catalog workers with an empty one. Adding a model
-    // restarts the service.
+    // Catalog workers may run before any chat or speech model is registered.
     let config = match std::fs::read(&config) {
         Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw).ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -64,8 +62,7 @@ fn main() -> ExitCode {
     });
     runtime.block_on(async move {
         let socket = PathBuf::from(socket);
-        // First: with Delegate=yes this moves us into the `supervisor` leaf,
-        // which must happen before any child process exists.
+        // Create the supervisor leaf before spawning children for cgroup delegation.
         let scheduler = Scheduler::new(scheduler::Config::installed(state));
         let ai_path = socket.with_file_name("ai.sock");
         let listener = match enzimos_inference_service::supervisor::bind(&socket) {

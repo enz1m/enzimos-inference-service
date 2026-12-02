@@ -252,9 +252,6 @@ mod tests {
             "odd": {"path": "/m/o", "kind": "speech", "architecture": "wav2vec"}}})
     }
 
-    /// Each architecture runs its own runtime with its own files and thread
-    /// count; Parakeet is told it is a NeMo transducer, whisper gets the
-    /// language and writes JSON beside the audio.
     #[test]
     fn speech_arguments_follow_the_architecture() {
         let dir = tempfile::tempdir().unwrap();
@@ -331,8 +328,6 @@ mod tests {
         assert!(Plan::new(&missing, "whisper-base", "auto").is_ok());
     }
 
-    /// Moonshine refuses any language but English, saying so; Parakeet takes
-    /// its own languages and refuses others; whisper takes any.
     #[test]
     fn speech_language_is_refused_where_the_model_cannot() {
         let dir = tempfile::tempdir().unwrap();
@@ -351,7 +346,6 @@ mod tests {
         assert!(refused("whisper-base", "ja").is_none());
     }
 
-    /// The transcript is the last JSON line's text, after any log lines.
     #[test]
     fn sherpa_transcript_is_its_json_line() {
         let output = "/x/sherpa-onnx-offline --tokens=...\n{\"lang\": \"\", \"text\": \"Ask not what your country can do.\", \"tokens\": [\" A\"]}\n";

@@ -4,8 +4,6 @@ use enzimos_ai_broker::{Config, log};
 
 #[cfg(feature = "test-fixtures")]
 fn fixtures(config: &mut Config) -> Result<(), String> {
-    // Test builds only: a role table, /proc root and inference socket from
-    // the environment. Installed builds are compiled without this.
     if let Some(path) = std::env::var_os("ENZIMOS_AI_BROKER_ROLE_TABLE") {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         config.roles = enzimos_ai_broker::RoleTable::from_json(&text)?;
