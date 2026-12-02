@@ -210,6 +210,19 @@ pub struct Scheduler {
     events: broadcast::Sender<Vec<String>>,
 }
 
+/// Whether a translation model translates `source` into `target`; the
+/// primary subtag decides (`en-GB` is served by an `en` model).
+pub(crate) fn pair_matches(model: &Model, source: &str, target: &str) -> bool {
+    let primary = |tag: &str| {
+        tag.split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    matches!(model.languages.as_slice(), [from, to]
+        if primary(from) == primary(source) && primary(to) == primary(target))
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -442,6 +455,52 @@ impl Scheduler {
             .ok_or_else(|| Failure::new(ErrorName::NotInstalled, "no model installed"))
     }
 
+    /// The model that runs `job`: for translation, the installed model for
+    /// the requested language pair (catalog `languages` are `[source, target]`).
+    fn select_for(inner: &Inner, job: &Job) -> Result<Model, Failure> {
+        if job.capability != Capability::Translation {
+            return Self::select(inner, job.capability);
+        }
+        if inner
+            .services
+            .choices
+            .disabled
+            .contains(job.capability.id())
+        {
+            return Err(Failure::new(ErrorName::Disabled, "service disabled"));
+        }
+        let source = job
+            .options
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("en");
+        let target = job.target.as_deref().unwrap_or_default();
+        let pair = |m: &&Model| pair_matches(m, source, target);
+        let selected = inner
+            .services
+            .choices
+            .selected
+            .get(job.capability.id())
+            .and_then(|id| inner.models.get(id))
+            .filter(|m| m.capability == job.capability && m.installed())
+            .filter(pair);
+        selected
+            .or_else(|| {
+                inner
+                    .models
+                    .values()
+                    .filter(|m| m.capability == job.capability && m.installed())
+                    .find(pair)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                Failure::new(
+                    ErrorName::NotInstalled,
+                    "no model installed for this language pair",
+                )
+            })
+    }
+
     /// Records an advisory keep-warm hint; `seconds = 0` clears the caller's hint.
     pub fn keep_warm(&self, caller: Caller, capability: &str, seconds: u32) {
         let Some(capability) = Capability::from_id(capability) else {
@@ -499,7 +558,7 @@ impl Scheduler {
         let measuring = benchmark.is_some();
         let model = match benchmark {
             Some(model) => model,
-            None => Self::select(&lock(&self.inner), job.capability)?,
+            None => Self::select_for(&lock(&self.inner), &job)?,
         };
         progress(out, id, Phase::Queued);
         let cancelled = || Failure::new(ErrorName::Cancelled, "cancelled");
@@ -942,6 +1001,19 @@ mod tests {
         assert_eq!(worker_limit_mib(110, model, 2400), 1000);
         assert_eq!(worker_limit_mib(900, model, 2400), 1350);
         assert_eq!(worker_limit_mib(900, model, 1024), 1024);
+    }
+
+    #[test]
+    fn translation_models_match_by_direction() {
+        let body = serde_json::json!({"schema": 1, "models": {"opus-mt-de-en": {
+            "capability": "translation", "host": "onnx", "profile": "translate-marian",
+            "languages": ["de", "en"],
+            "files": [{"role": "encoder", "path": "/x/encoder.onnx", "sha256": "a".repeat(64)}]}}});
+        let model = &profiles::parse(body.to_string().as_bytes(), "catalog").unwrap()[0];
+        assert!(pair_matches(model, "de", "en"));
+        assert!(pair_matches(model, "de-AT", "en-GB"));
+        assert!(!pair_matches(model, "en", "de"));
+        assert!(!pair_matches(model, "fr", "en"));
     }
 
     #[test]

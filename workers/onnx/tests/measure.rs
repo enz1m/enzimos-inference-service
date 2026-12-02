@@ -189,4 +189,26 @@ fn measure_profiles() {
         ];
         (j, vec![write])
     });
+    for (model, source, target, text) in [
+        (
+            "opus-mt-de-en",
+            "de",
+            "en",
+            "Bitte speichern Sie Ihre Änderungen, bevor Sie das Fenster schließen. Der Garten ist heute von neun bis sechs Uhr geöffnet.",
+        ),
+        (
+            "opus-mt-en-de",
+            "en",
+            "de",
+            "Please save your changes before you close the window. The garden is open today from nine to six.",
+        ),
+    ] {
+        measure(model, "two sentences", &|id| {
+            let mut j = job(id, Capability::Translation);
+            j.texts = vec![text.into()];
+            j.target = Some(target.into());
+            j.options.insert("source".into(), source.into());
+            (j, Vec::new())
+        });
+    }
 }

@@ -8,7 +8,7 @@ connected `AF_UNIX` socketpair on **fd 3** speaking `enzimos-ai-ipc`
 | Directory | Crate | What |
 |---|---|---|
 | `confine/` | `enzimos-ai-confine` | Landlock (read-only paths, no writes, no TCP, scoped signals and abstract sockets), seccomp allowlist, no-new-privs, rlimits. Used by every worker. |
-| `onnx/` | `enzimos-ai-onnx` (binary `enzimos-ai-onnx`) | ONNX Runtime host: OCR, embeddings, detection, labels, background removal, speech. |
+| `onnx/` | `enzimos-ai-onnx` (binary `enzimos-ai-onnx`) | ONNX Runtime host: OCR, embeddings, detection, labels, background removal, speech, translation. |
 
 Installed path: `/usr/lib/enzimos-ai/enzimos-ai-onnx`. Runtime: the Arch
 `onnxruntime-cpu` package (`/usr/lib/libonnxruntime.so.1`, tested with
@@ -46,6 +46,7 @@ starts a new worker for the next job.
 | `ocr`, `vision.detect`, `vision.labels`, `image.remove-background` | sealed input memfd | `input` (`format` `encoded`/`rgba8`/`bgra8`, `bytes`, raw `width`/`height`/`stride`), `options` |
 | `embeddings` | none | `texts`, `options.kind`, `options.output` |
 | `speech` | **write end of the PCM pipe** (the broker keeps the read end and returns it to the caller) | `texts[0]`, `options.voice`, `options.rate` |
+| `translation` | none | `texts`, `target`, `options.source` |
 
 Results follow the introspection XML. Keys whose D-Bus type is `h` hold the
 index of a descriptor attached to the `Done` frame: sealed memfds
@@ -60,6 +61,7 @@ arrays `[x, y, w, h]` of integers (D-Bus `(iiii)`).
 | `vision.labels` | `labels` [{`label`, `label_id`, `confidence`}], `vocabulary` `"imagenet-1k"`, `model` |
 | `image.remove-background` | `cutout`/`mask` (fd indices, PNG), `box`, `width`, `height`, `model` |
 | `speech` | `sample_rate` 24000, `duration_ms`, `voice`, `model` (PCM already written to the pipe, which the worker closes) |
+| `translation` | `translations` (input order, line breaks kept), `source`, `target`, `model` |
 
 `label_id` is the class index in the model's vocabulary as a decimal string
 (stable within a vocabulary).
@@ -99,7 +101,7 @@ values `Load` must carry.
 | `speech` | `tts-piper` | `piper-en-us-ljspeech-medium` | `model` → [rhasspy/piper-voices en_US-ljspeech-medium.onnx](https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx) | 63,531,379 | `6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22` | MIT voice (piper-voices); LJ Speech dataset public domain |
 | | | | `config` → [en_US-ljspeech-medium.onnx.json](https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json) | 4,972 | `141d612cc0a95ed7efc1ca936b845c2364967f2e9217c5dbfcf69fc4d6c65860` | MIT |
 | | | | `lexicon` → CMUdict (pinned in `fetch-models.sh`) | see script | see script | BSD-2-Clause-style (CMU) |
-| `translation` | — | not installed | see "Translation" below | | | |
+| `translation` | `translate-marian` | `opus-mt-de-en`, `opus-mt-en-de`, `opus-mt-fr-en`, `opus-mt-en-fr`, `opus-mt-es-en`, `opus-mt-en-es` | `encoder`, `decoder` (merged, with key/value cache), `tokenizer` (`tokenizer.json`), `config` → Opus-MT 8-bit ONNX exports, pinned in `models.tsv` | 106–118 MB per direction | see `models.tsv` | CC-BY-4.0 ([Helsinki-NLP Opus-MT](https://github.com/Helsinki-NLP/Opus-MT)) |
 | `transcription` | — | existing whisper.cpp path in inference | no ONNX worker | | | |
 
 `model` ids are what `Done.result.model` reports and what catalog v2 offers
@@ -115,8 +117,17 @@ the Apache-2.0 upstream checkpoint exported by rembg.
 
 ### Translation
 
-The service reports `NotInstalled` for translation when no model is installed or
-offered by the verified catalog.
+Each model translates one direction; its catalog `languages` are
+`[source, target]`, and inference picks the installed model whose primary
+language subtags match the request's `source` option and `target`.
+`ListLanguagePairs` lists installed directions, then those the verified catalog
+offers. With no matching model the request fails with `NotInstalled`.
+
+The worker splits each text at line breaks and sentence ends, encodes each
+sentence with the SentencePiece Unigram vocabulary from `tokenizer.json`
+(NFKC, highest-scoring segmentation), runs the encoder once and decodes
+greedily with the merged decoder's key/value cache. A direction loads in about
+1 s with a peak near 430 MiB.
 
 ## Confinement
 

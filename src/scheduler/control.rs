@@ -70,6 +70,7 @@ impl Scheduler {
             "GetCapabilities" => Ok(self.capabilities(args)),
             "ListServices" => Ok(self.list_services()),
             "ListModels" => Ok(self.list_models(args)),
+            "ListLanguagePairs" => Ok(self.language_pairs()),
             "SelectModel" | "SetRuntime"
                 if args.get("service").and_then(Value::as_str) == Some("chat") =>
             {
@@ -270,6 +271,37 @@ impl Scheduler {
                 "runtimes": ["cpu"], "languages": offer.languages,
                 "quality": offer.quality, "removable": false,
             }));
+        }
+        Value::Array(out)
+    }
+
+    /// Translation directions: installed models first, then catalog offers.
+    fn language_pairs(&self) -> Value {
+        let offers = super::model_jobs::offers();
+        let inner = lock(&self.inner);
+        let mut out: Vec<Value> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let installed = inner
+            .models
+            .values()
+            .filter(|m| m.capability == Capability::Translation && m.installed())
+            .map(|m| (m.id.clone(), m.languages.clone(), true));
+        let offered = offers
+            .iter()
+            .filter(|o| {
+                o.capabilities
+                    .iter()
+                    .any(|c| c == Capability::Translation.id())
+            })
+            .map(|o| (o.id.clone(), o.languages.clone(), false));
+        for (model, languages, installed) in installed.chain(offered) {
+            let [source, target] = languages.as_slice() else {
+                continue;
+            };
+            if seen.insert((source.clone(), target.clone())) {
+                out.push(json!({"source": source, "target": target,
+                                "installed": installed, "model": model}));
+            }
         }
         Value::Array(out)
     }

@@ -337,6 +337,392 @@
       "default_for": [
         "speech"
       ]
+    },
+    {
+      "id": "opus-mt-de-en",
+      "revision": 1,
+      "title": "German → English translation",
+      "description": "Opus-MT German to English (Marian, 8-bit)",
+      "capabilities": [
+        "translation"
+      ],
+      "profile": "translate-marian",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "de",
+        "en"
+      ],
+      "scripts": [
+        "Latn"
+      ],
+      "files": [
+        {
+          "role": "encoder",
+          "name": "encoder.onnx",
+          "bytes": 49366942,
+          "sha256": "4cedda8f8c89b72a42b3c6cd1e7a27f2de24457093e3bf80cb3e46829641fcd8",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-de-en/resolve/399dfd68706739fffd503f876093e455ae268a06/onnx/encoder_model_quantized.onnx"
+        },
+        {
+          "role": "decoder",
+          "name": "decoder.onnx",
+          "bytes": 56652404,
+          "sha256": "4712800584b2d77c2f9e620bf29523e2b20b62f65ade5011ee01780e2b0ea5d3",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-de-en/resolve/399dfd68706739fffd503f876093e455ae268a06/onnx/decoder_model_merged_quantized.onnx"
+        },
+        {
+          "role": "tokenizer",
+          "name": "tokenizer.json",
+          "bytes": 5498450,
+          "sha256": "8e0fcf45621ea87fa680c7f9969c37a7f819c1f4c7658a2e6e0879b866a14b17",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-de-en/resolve/399dfd68706739fffd503f876093e455ae268a06/tokenizer.json"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 1376,
+          "sha256": "6754743ec4754957d8552dad869d1314f3af6626b67446ec4cebe5e2fbaa0fc4",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-de-en/resolve/399dfd68706739fffd503f876093e455ae268a06/config.json"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "Opus-MT de-en by Helsinki-NLP (University of Helsinki), CC BY 4.0; ONNX export by Xenova",
+      "source_url": "https://huggingface.co/Helsinki-NLP/opus-mt-de-en",
+      "memory": {
+        "resident_mib": 310,
+        "peak_mib": 540,
+        "threads": 2
+      },
+      "_memory": "languages are [source, target]; peak is measured VmHWM 432 MiB + 25%",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "translation"
+      ]
+    },
+    {
+      "id": "opus-mt-en-de",
+      "revision": 1,
+      "title": "English → German translation",
+      "description": "Opus-MT English to German (Marian, 8-bit)",
+      "capabilities": [
+        "translation"
+      ],
+      "profile": "translate-marian",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en",
+        "de"
+      ],
+      "scripts": [
+        "Latn"
+      ],
+      "files": [
+        {
+          "role": "encoder",
+          "name": "encoder.onnx",
+          "bytes": 49366942,
+          "sha256": "15834b45fabd2dfb8c6c029b3ca3e7289aeefd90ece798ce42bcf548d1bd3b8d",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-de/resolve/1ca130c44c4c5441ef16d48aae521a424ab644f7/onnx/encoder_model_quantized.onnx"
+        },
+        {
+          "role": "decoder",
+          "name": "decoder.onnx",
+          "bytes": 56652404,
+          "sha256": "8b46a825964cdd182fe47cc780f0fb87d357eae1f47cf20aa63c1c09be5b510c",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-de/resolve/1ca130c44c4c5441ef16d48aae521a424ab644f7/onnx/decoder_model_merged_quantized.onnx"
+        },
+        {
+          "role": "tokenizer",
+          "name": "tokenizer.json",
+          "bytes": 5498450,
+          "sha256": "8e0fcf45621ea87fa680c7f9969c37a7f819c1f4c7658a2e6e0879b866a14b17",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-de/resolve/1ca130c44c4c5441ef16d48aae521a424ab644f7/tokenizer.json"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 1411,
+          "sha256": "517955ebf66cd6523f9982851dd41771b74fb2d9c00b4933ba2922ac7a63336f",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-de/resolve/1ca130c44c4c5441ef16d48aae521a424ab644f7/config.json"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "Opus-MT en-de by Helsinki-NLP (University of Helsinki), CC BY 4.0; ONNX export by Xenova",
+      "source_url": "https://huggingface.co/Helsinki-NLP/opus-mt-en-de",
+      "memory": {
+        "resident_mib": 310,
+        "peak_mib": 540,
+        "threads": 2
+      },
+      "_memory": "languages are [source, target]; peak is measured VmHWM 432 MiB + 25%",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": []
+    },
+    {
+      "id": "opus-mt-fr-en",
+      "revision": 1,
+      "title": "French → English translation",
+      "description": "Opus-MT French to English (Marian, 8-bit)",
+      "capabilities": [
+        "translation"
+      ],
+      "profile": "translate-marian",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "fr",
+        "en"
+      ],
+      "scripts": [
+        "Latn"
+      ],
+      "files": [
+        {
+          "role": "encoder",
+          "name": "encoder.onnx",
+          "bytes": 50090398,
+          "sha256": "e727cb26ac6bf816394c49671af69c9ae5798868fed1e40849872415dffc1772",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-fr-en/resolve/6b166a182780e118c997879d0ad5be4b53671644/onnx/encoder_model_quantized.onnx"
+        },
+        {
+          "role": "decoder",
+          "name": "decoder.onnx",
+          "bytes": 57381512,
+          "sha256": "73bc7ac8e29c42e6f212ebcc29a2991d3646a04aabb642c0036aa54b40e4e1a9",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-fr-en/resolve/6b166a182780e118c997879d0ad5be4b53671644/onnx/decoder_model_merged_quantized.onnx"
+        },
+        {
+          "role": "tokenizer",
+          "name": "tokenizer.json",
+          "bytes": 5637839,
+          "sha256": "8391785c1a2139e7af4678571ccd8dc654ecbb72e4be186940f65d7c604f0246",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-fr-en/resolve/6b166a182780e118c997879d0ad5be4b53671644/tokenizer.json"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 1411,
+          "sha256": "6c2851f154d7b88c7767e4fdcf8a5694a36a456bfa6cbcde1b13fdbade3b56f6",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-fr-en/resolve/6b166a182780e118c997879d0ad5be4b53671644/config.json"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "Opus-MT fr-en by Helsinki-NLP (University of Helsinki), CC BY 4.0; ONNX export by Xenova",
+      "source_url": "https://huggingface.co/Helsinki-NLP/opus-mt-fr-en",
+      "memory": {
+        "resident_mib": 310,
+        "peak_mib": 540,
+        "threads": 2
+      },
+      "_memory": "languages are [source, target]; peak is measured VmHWM 432 MiB + 25%",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": []
+    },
+    {
+      "id": "opus-mt-en-fr",
+      "revision": 1,
+      "title": "English → French translation",
+      "description": "Opus-MT English to French (Marian, 8-bit)",
+      "capabilities": [
+        "translation"
+      ],
+      "profile": "translate-marian",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "scripts": [
+        "Latn"
+      ],
+      "files": [
+        {
+          "role": "encoder",
+          "name": "encoder.onnx",
+          "bytes": 50090398,
+          "sha256": "0a81bdba62f53223740a8c6c6f58e716eba8ea1f92dfa569caf27ed5e3b6a0f7",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-fr/resolve/28726206f80896b90035bd99cccd5cc1e151f916/onnx/encoder_model_quantized.onnx"
+        },
+        {
+          "role": "decoder",
+          "name": "decoder.onnx",
+          "bytes": 57381512,
+          "sha256": "333b244bce16023df04541c8cf9fd60aec9b0569da393c4b831d561897b0bda8",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-fr/resolve/28726206f80896b90035bd99cccd5cc1e151f916/onnx/decoder_model_merged_quantized.onnx"
+        },
+        {
+          "role": "tokenizer",
+          "name": "tokenizer.json",
+          "bytes": 5637839,
+          "sha256": "8391785c1a2139e7af4678571ccd8dc654ecbb72e4be186940f65d7c604f0246",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-fr/resolve/28726206f80896b90035bd99cccd5cc1e151f916/tokenizer.json"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 1411,
+          "sha256": "b522b73fcc86f77981349c1df2a2e041eed0dbcbea4acf2635019cf21d51ffc0",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-fr/resolve/28726206f80896b90035bd99cccd5cc1e151f916/config.json"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "Opus-MT en-fr by Helsinki-NLP (University of Helsinki), CC BY 4.0; ONNX export by Xenova",
+      "source_url": "https://huggingface.co/Helsinki-NLP/opus-mt-en-fr",
+      "memory": {
+        "resident_mib": 310,
+        "peak_mib": 540,
+        "threads": 2
+      },
+      "_memory": "languages are [source, target]; peak is measured VmHWM 432 MiB + 25%",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": []
+    },
+    {
+      "id": "opus-mt-es-en",
+      "revision": 1,
+      "title": "Spanish → English translation",
+      "description": "Opus-MT Spanish to English (Marian, 8-bit)",
+      "capabilities": [
+        "translation"
+      ],
+      "profile": "translate-marian",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "es",
+        "en"
+      ],
+      "scripts": [
+        "Latn"
+      ],
+      "files": [
+        {
+          "role": "encoder",
+          "name": "encoder.onnx",
+          "bytes": 52899742,
+          "sha256": "c01e70f8455efc350831aa2af7ed187b16829241f0018ba07d1ba643a391bc18",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-es-en/resolve/eadfd7c658a9d8929ac3b8e996b68a68e2c7d480/onnx/encoder_model_quantized.onnx"
+        },
+        {
+          "role": "decoder",
+          "name": "decoder.onnx",
+          "bytes": 60212804,
+          "sha256": "4cd91ab30240d295ce907b5100826031838c672005e57e524d711122d75605fa",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-es-en/resolve/eadfd7c658a9d8929ac3b8e996b68a68e2c7d480/onnx/decoder_model_merged_quantized.onnx"
+        },
+        {
+          "role": "tokenizer",
+          "name": "tokenizer.json",
+          "bytes": 6262682,
+          "sha256": "285eb29e7155ee48851a77960797813f86a125f70d2c1a124f613f1fbd2b19c3",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-es-en/resolve/eadfd7c658a9d8929ac3b8e996b68a68e2c7d480/tokenizer.json"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 1433,
+          "sha256": "fab3a7f93185bc5aa7b419f6a1e6e74d98c8f2a506c94493d3019bf46da3478d",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-es-en/resolve/eadfd7c658a9d8929ac3b8e996b68a68e2c7d480/config.json"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "Opus-MT es-en by Helsinki-NLP (University of Helsinki), CC BY 4.0; ONNX export by Xenova",
+      "source_url": "https://huggingface.co/Helsinki-NLP/opus-mt-es-en",
+      "memory": {
+        "resident_mib": 310,
+        "peak_mib": 540,
+        "threads": 2
+      },
+      "_memory": "languages are [source, target]; peak is measured VmHWM 432 MiB + 25%",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": []
+    },
+    {
+      "id": "opus-mt-en-es",
+      "revision": 1,
+      "title": "English → Spanish translation",
+      "description": "Opus-MT English to Spanish (Marian, 8-bit)",
+      "capabilities": [
+        "translation"
+      ],
+      "profile": "translate-marian",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en",
+        "es"
+      ],
+      "scripts": [
+        "Latn"
+      ],
+      "files": [
+        {
+          "role": "encoder",
+          "name": "encoder.onnx",
+          "bytes": 52899742,
+          "sha256": "03434edd1147e6c49e22066e9dc5888235e99cc35a6711d1c4ea5b06455d5da9",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-es/resolve/4b002a4c7edd54a7ced58877258b87f7efd3f892/onnx/encoder_model_quantized.onnx"
+        },
+        {
+          "role": "decoder",
+          "name": "decoder.onnx",
+          "bytes": 60212804,
+          "sha256": "58ee5ddd6e22d1693d8722b90c1486afb93700a4376cf28fd74175052ad530ae",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-es/resolve/4b002a4c7edd54a7ced58877258b87f7efd3f892/onnx/decoder_model_merged_quantized.onnx"
+        },
+        {
+          "role": "tokenizer",
+          "name": "tokenizer.json",
+          "bytes": 6262682,
+          "sha256": "285eb29e7155ee48851a77960797813f86a125f70d2c1a124f613f1fbd2b19c3",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-es/resolve/4b002a4c7edd54a7ced58877258b87f7efd3f892/tokenizer.json"
+        },
+        {
+          "role": "config",
+          "name": "config.json",
+          "bytes": 1468,
+          "sha256": "499eae1f97eeba63172fc884f92fd727ae803b7ceb79c0f653aa4b011152af2f",
+          "upstream": "https://huggingface.co/Xenova/opus-mt-en-es/resolve/4b002a4c7edd54a7ced58877258b87f7efd3f892/config.json"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "Opus-MT en-es by Helsinki-NLP (University of Helsinki), CC BY 4.0; ONNX export by Xenova",
+      "source_url": "https://huggingface.co/Helsinki-NLP/opus-mt-en-es",
+      "memory": {
+        "resident_mib": 310,
+        "peak_mib": 540,
+        "threads": 2
+      },
+      "_memory": "languages are [source, target]; peak is measured VmHWM 432 MiB + 25%",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": []
     }
   ],
   "revoked": []

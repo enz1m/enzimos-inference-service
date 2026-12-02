@@ -15,6 +15,7 @@ pub mod embed;
 pub mod labels;
 pub mod matte;
 pub mod ocr;
+pub mod translate;
 pub mod tts;
 
 /// A profile: the `Load.profile` id, the capability it serves and the
@@ -65,6 +66,11 @@ pub const PROFILES: &[Spec] = &[
         id: "tts-piper",
         capability: Capability::Speech,
         roles: &["model", "config", "lexicon"],
+    },
+    Spec {
+        id: "translate-marian",
+        capability: Capability::Translation,
+        roles: &["encoder", "decoder", "tokenizer", "config"],
     },
 ];
 
@@ -169,6 +175,15 @@ pub fn load(
             file("model")?,
             file("config")?,
             file("lexicon")?,
+            threads,
+        )?),
+        "translate-marian" => Box::new(translate::Translate::load(
+            env,
+            model,
+            file("encoder")?,
+            file("decoder")?,
+            file("tokenizer")?,
+            file("config")?,
             threads,
         )?),
         _ => {

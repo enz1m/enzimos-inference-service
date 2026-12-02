@@ -107,7 +107,7 @@ impl Scheduler {
         out: mpsc::UnboundedSender<Frame>,
     ) {
         let outcome = match benchmark {
-            Benchmark::Worker(model) => match fixture(id, model.capability) {
+            Benchmark::Worker(model) => match fixture(id, &model) {
                 Ok((job, fds)) => self.execute(job, fds, &mut cancel, &out, Some(model)).await,
                 Err(error) => Err(error),
             },
@@ -133,7 +133,8 @@ impl Scheduler {
     }
 }
 
-fn fixture(id: u64, capability: Capability) -> Result<(Job, Vec<OwnedFd>), Failure> {
+fn fixture(id: u64, model: &Model) -> Result<(Job, Vec<OwnedFd>), Failure> {
+    let capability = model.capability;
     let mut job = Job {
         id,
         capability,
@@ -166,12 +167,20 @@ fn fixture(id: u64, capability: Capability) -> Result<(Job, Vec<OwnedFd>), Failu
             "encoded",
         )),
         Capability::Transcription => Some((include_bytes!("../supervisor/benchmark.wav"), "wav")),
-        Capability::Embeddings | Capability::Speech | Capability::Translation => {
+        Capability::Translation => {
+            // Translate from the model's own source language into its target.
+            let (source, target) = match model.languages.as_slice() {
+                [source, target] => (source.as_str(), target.as_str()),
+                _ => ("en", "fr"),
+            };
+            job.texts.push(sample_sentence(source).into());
+            job.target = Some(target.into());
+            job.options.insert("source".into(), source.into());
+            None
+        }
+        Capability::Embeddings | Capability::Speech => {
             job.texts
                 .push("A walk through the park on a sunny day.".into());
-            if capability == Capability::Translation {
-                job.target = Some("fr".into());
-            }
             None
         }
     };
@@ -202,6 +211,15 @@ fn fixture(id: u64, capability: Capability) -> Result<(Job, Vec<OwnedFd>), Failu
         Ok((job, vec![file.into()]))
     } else {
         Ok((job, Vec::new()))
+    }
+}
+
+fn sample_sentence(language: &str) -> &'static str {
+    match language.split('-').next().unwrap_or(language) {
+        "de" => "Ein Spaziergang durch den Park an einem sonnigen Tag.",
+        "fr" => "Une promenade dans le parc par une journée ensoleillée.",
+        "es" => "Un paseo por el parque en un día soleado.",
+        _ => "A walk through the park on a sunny day.",
     }
 }
 
