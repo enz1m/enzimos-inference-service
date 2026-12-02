@@ -76,6 +76,20 @@ fn name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn local_schema(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().all(local_schema),
+        Value::Object(fields) => fields.iter().all(|(key, value)| match key.as_str() {
+            "$ref" | "$dynamicRef" | "$recursiveRef" => value
+                .as_str()
+                .is_some_and(|reference| reference.starts_with('#')),
+            "$id" => false,
+            _ => local_schema(value),
+        }),
+        _ => true,
+    }
+}
+
 fn message_ok(m: &ChatMessage) -> bool {
     match m.role.as_str() {
         "system" | "user" => {
@@ -116,7 +130,10 @@ pub fn chat_body(raw: &str) -> Result<Value, Failure> {
         || !(1..=output_limit()).contains(&chat.max_tokens)
         || !chat.messages.iter().all(message_ok)
         || !chat.tools.iter().all(|t| {
-            t.kind == "function" && name_ok(&t.function.name) && t.function.parameters.is_object()
+            t.kind == "function"
+                && name_ok(&t.function.name)
+                && t.function.parameters.is_object()
+                && local_schema(&t.function.parameters)
         })
     {
         return Err(invalid());
@@ -158,6 +175,15 @@ mod tests {
             request[key] = json!(true);
             assert!(chat_body(&request.to_string()).is_err());
         }
+        let mut remote_schema = baseline.clone();
+        remote_schema["tools"][0]["function"]["parameters"] =
+            json!({"properties":{"tab":{"$ref":"file:///etc/hostname"}}});
+        assert!(chat_body(&remote_schema.to_string()).is_err());
+        remote_schema["tools"][0]["function"]["parameters"] = json!({
+            "properties":{"tab":{"$ref":"#/$defs/tab"}},
+            "$defs":{"tab":{"type":"string"}}
+        });
+        assert!(chat_body(&remote_schema.to_string()).is_ok());
         let mut request = baseline;
         request["messages"][0]["content"] =
             json!([{"type":"image_url","image_url":{"url":"file:///etc/hostname"}}]);
