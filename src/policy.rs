@@ -589,8 +589,13 @@ pub fn server_command(
     let device = if backend == "cpu" {
         Some("none")
     } else {
-        config["gpu_device"]
-            .as_str()
+        let chosen = config["gpu_device"].as_str();
+        if chosen.is_some_and(|device| !valid_device_name(device)) {
+            return Err("invalid GPU device".into());
+        }
+        // Each runtime names only its own devices, and an unknown name stops it.
+        chosen
+            .filter(|device| runtime_device(backend, device))
             .or_else(|| runtime.get("device").and_then(Value::as_str))
             .filter(|device| !device.is_empty())
     };
@@ -606,6 +611,15 @@ pub fn server_command(
 /// A runtime's device name, such as `Vulkan1`.
 pub fn valid_device_name(name: &str) -> bool {
     (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Whether `device` is one of `backend`'s own devices: llama.cpp names them
+/// after the backend and an index, as in `Vulkan1` or `CUDA0`.
+fn runtime_device(backend: &str, device: &str) -> bool {
+    device.len() > backend.len()
+        && device.is_char_boundary(backend.len())
+        && device[..backend.len()].eq_ignore_ascii_case(backend)
+        && device[backend.len()..].bytes().all(|b| b.is_ascii_digit())
 }
 
 /// One graphics device a GPU runtime can use.
@@ -937,6 +951,31 @@ pub(crate) mod tests {
                 .unwrap()
                 .ends_with(&["--device".to_owned(), "Vulkan0".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_chosen_gpu_reaches_only_the_runtime_that_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        let server = config["runtimes"]["cpu"]["server"].clone();
+        config["runtimes"]["vulkan"] = json!({"server": server, "device": "Vulkan0"});
+        config["runtimes"]["cuda"] = json!({"server": server});
+        config["gpu_device"] = json!("CUDA0");
+        let cuda = server_command(&config, "m", "cuda", Path::new("/e"), None, 2).unwrap();
+        assert!(cuda.ends_with(&["--device".to_owned(), "CUDA0".to_owned()]));
+        let vulkan = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
+        assert!(
+            vulkan.ends_with(&["--device".to_owned(), "Vulkan0".to_owned()]),
+            "another runtime's device would stop the Vulkan server: {vulkan:?}"
+        );
+        config["runtimes"]["vulkan"]["device"] = Value::Null;
+        let vulkan = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
+        assert!(!vulkan.iter().any(|arg| arg == "--device"));
+        config["gpu_device"] = json!("vulkan1");
+        let vulkan = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
+        assert!(vulkan.ends_with(&["--device".to_owned(), "vulkan1".to_owned()]));
+        let cuda = server_command(&config, "m", "cuda", Path::new("/e"), None, 2).unwrap();
+        assert!(!cuda.iter().any(|arg| arg == "--device"));
     }
 
     #[test]
