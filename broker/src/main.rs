@@ -2,6 +2,9 @@
 //! enzimos-ai-broker: owns org.enzimos.AI1 on the session bus.
 use enzimos_ai_broker::{Config, log};
 
+// The largest supported inline request holds 512 KiB plus its wire headers and options.
+const MAX_SESSION_CALL_BYTES: usize = 1024 * 1024;
+
 #[cfg(feature = "test-fixtures")]
 fn fixtures(config: &mut Config) -> Result<(), String> {
     if let Some(path) = std::env::var_os("ENZIMOS_AI_BROKER_ROLE_TABLE") {
@@ -31,7 +34,10 @@ fn fixtures(_: &mut Config) -> Result<(), String> {
 async fn run() -> Result<(), String> {
     let mut config = Config::from_env()?;
     fixtures(&mut config)?;
-    let bus = zbus::Connection::session()
+    let bus = zbus::connection::Builder::session()
+        .map_err(|e| format!("session bus: {e}"))?
+        .max_incoming_call_size(MAX_SESSION_CALL_BYTES)
+        .build()
         .await
         .map_err(|e| format!("session bus: {e}"))?;
     let _broker = enzimos_ai_broker::start(config, bus, true).await?;

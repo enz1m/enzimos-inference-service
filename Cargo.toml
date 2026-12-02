@@ -2,6 +2,9 @@
 members = [".", "crates/ai-ipc", "broker", "workers/confine", "workers/onnx"]
 resolver = "3"
 
+[patch.crates-io]
+zbus = { git = "https://github.com/enz1m/enzim-zbus.git", rev = "1ee6ac7d0779ad98a8ea577ac65dee2333e08987" }
+
 [package]
 name = "enzimos-inference-service"
 version = "0.3.5"

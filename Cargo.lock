@@ -1205,8 +1205,7 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+source = "git+https://github.com/enz1m/enzim-zbus.git?rev=1ee6ac7d0779ad98a8ea577ac65dee2333e08987#1ee6ac7d0779ad98a8ea577ac65dee2333e08987"
 dependencies = [
  "async-broadcast",
  "async-recursion",
@@ -1235,8 +1234,7 @@ dependencies = [
 [[package]]
 name = "zbus_macros"
 version = "5.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+source = "git+https://github.com/enz1m/enzim-zbus.git?rev=1ee6ac7d0779ad98a8ea577ac65dee2333e08987#1ee6ac7d0779ad98a8ea577ac65dee2333e08987"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1250,8 +1248,7 @@ dependencies = [
 [[package]]
 name = "zbus_names"
 version = "4.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
+source = "git+https://github.com/enz1m/enzim-zbus.git?rev=1ee6ac7d0779ad98a8ea577ac65dee2333e08987#1ee6ac7d0779ad98a8ea577ac65dee2333e08987"
 dependencies = [
  "serde",
  "winnow",
@@ -1297,8 +1294,7 @@ dependencies = [
 [[package]]
 name = "zvariant"
 version = "5.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
+source = "git+https://github.com/enz1m/enzim-zbus.git?rev=1ee6ac7d0779ad98a8ea577ac65dee2333e08987#1ee6ac7d0779ad98a8ea577ac65dee2333e08987"
 dependencies = [
  "endi",
  "enumflags2",
@@ -1312,8 +1308,7 @@ dependencies = [
 [[package]]
 name = "zvariant_derive"
 version = "5.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d"
+source = "git+https://github.com/enz1m/enzim-zbus.git?rev=1ee6ac7d0779ad98a8ea577ac65dee2333e08987#1ee6ac7d0779ad98a8ea577ac65dee2333e08987"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1325,8 +1320,7 @@ dependencies = [
 [[package]]
 name = "zvariant_utils"
 version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+source = "git+https://github.com/enz1m/enzim-zbus.git?rev=1ee6ac7d0779ad98a8ea577ac65dee2333e08987#1ee6ac7d0779ad98a8ea577ac65dee2333e08987"
 dependencies = [
  "proc-macro2",
  "quote",
