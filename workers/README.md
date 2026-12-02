@@ -101,7 +101,7 @@ values `Load` must carry.
 | `speech` | `tts-piper` | `piper-en-us-ljspeech-medium` | `model` → [rhasspy/piper-voices en_US-ljspeech-medium.onnx](https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx) | 63,531,379 | `6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22` | MIT voice (piper-voices); LJ Speech dataset public domain |
 | | | | `config` → [en_US-ljspeech-medium.onnx.json](https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json) | 4,972 | `141d612cc0a95ed7efc1ca936b845c2364967f2e9217c5dbfcf69fc4d6c65860` | MIT |
 | | | | `lexicon` → CMUdict (pinned in `fetch-models.sh`) | see script | see script | BSD-2-Clause-style (CMU) |
-| `translation` | `translate-marian` | `opus-mt-de-en`, `opus-mt-en-de`, `opus-mt-fr-en`, `opus-mt-en-fr`, `opus-mt-es-en`, `opus-mt-en-es` | `encoder`, `decoder` (merged, with key/value cache), `tokenizer` (`tokenizer.json`), `config` → Opus-MT 8-bit ONNX exports, pinned in `models.tsv` | 106–118 MB per direction | see `models.tsv` | CC-BY-4.0 ([Helsinki-NLP Opus-MT](https://github.com/Helsinki-NLP/Opus-MT)) |
+| `translation` | `translate-marian` | `opus-mt-de-en`, `opus-mt-en-de`, `opus-mt-fr-en`, `opus-mt-en-fr`, `opus-mt-es-en`, `opus-mt-en-es` | `encoder`, `decoder` (merged, with key/value cache), `tokenizer` (`tokenizer.json`), `config` → Opus-MT 8-bit ONNX exports, pinned in `models.tsv` | see `models.tsv` | see `models.tsv` | CC-BY-4.0 ([Helsinki-NLP Opus-MT](https://github.com/Helsinki-NLP/Opus-MT)) |
 | `transcription` | — | existing whisper.cpp path in inference | no ONNX worker | | | |
 
 `model` ids are what `Done.result.model` reports and what catalog v2 offers
@@ -126,8 +126,7 @@ offers. With no matching model the request fails with `NotInstalled`.
 The worker splits each text at line breaks and sentence ends, encodes each
 sentence with the SentencePiece Unigram vocabulary from `tokenizer.json`
 (NFKC, highest-scoring segmentation), runs the encoder once and decodes
-greedily with the merged decoder's key/value cache. A direction loads in about
-1 s with a peak near 430 MiB.
+greedily with the merged decoder's key/value cache.
 
 ## Confinement
 
