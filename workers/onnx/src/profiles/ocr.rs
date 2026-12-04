@@ -32,6 +32,9 @@ const REC_MIN_WIDTH: u32 = 320;
 const REC_MAX_WIDTH: u32 = 3200;
 const REC_BATCH: usize = 6;
 const REC_DROP_SCORE: f32 = 0.5;
+const SINGLE_CHAR_SCORE: f32 = 0.8;
+const TWO_CHAR_SCORE: f32 = 0.6;
+const DUPLICATE_IOU: f32 = 0.6;
 
 /// Loaded OCR model.
 pub struct Ocr {
@@ -145,7 +148,7 @@ impl Model for Ocr {
         let boxes = self.detect(&image, ctx)?;
         ctx.check()?;
         let lines = self.recognize(&image, &boxes, ctx)?;
-        let (text, blocks) = layout(lines);
+        let (text, blocks) = layout(denoise(lines));
         let mut out_lines = Vec::new();
         for (b, block) in blocks.iter().enumerate() {
             for line in block {
@@ -723,6 +726,46 @@ pub fn ctc_decode(seq: &[f32], t: usize, c: usize) -> Vec<(usize, usize, f32)> {
     out
 }
 
+fn denoise(mut lines: Vec<Line>) -> Vec<Line> {
+    lines.retain(|line| {
+        let alnum = line.text.chars().filter(|c| c.is_alphanumeric()).count();
+        match alnum {
+            0 | 1 => line.confidence >= SINGLE_CHAR_SCORE,
+            2 => line.confidence >= TWO_CHAR_SCORE,
+            _ => true,
+        }
+    });
+    lines.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    let mut kept: Vec<Line> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if let Some(duplicate) = kept
+            .iter_mut()
+            .find(|other| iou(&other.bbox, &line.bbox) >= DUPLICATE_IOU)
+        {
+            duplicate.bbox.x0 = duplicate.bbox.x0.min(line.bbox.x0);
+            duplicate.bbox.y0 = duplicate.bbox.y0.min(line.bbox.y0);
+            duplicate.bbox.x1 = duplicate.bbox.x1.max(line.bbox.x1);
+            duplicate.bbox.y1 = duplicate.bbox.y1.max(line.bbox.y1);
+        } else {
+            kept.push(line);
+        }
+    }
+    kept
+}
+
+fn iou(a: &BBox, b: &BBox) -> f32 {
+    let area = |r: &BBox| ((r.x1 - r.x0).max(0) * (r.y1 - r.y0).max(0)) as f32;
+    let inter = BBox {
+        x0: a.x0.max(b.x0),
+        y0: a.y0.max(b.y0),
+        x1: a.x1.min(b.x1),
+        y1: a.y1.min(b.y1),
+    };
+    let i = area(&inter);
+    let union = area(a) + area(b) - i;
+    if union > 0.0 { i / union } else { 0.0 }
+}
+
 /// Groups lines into blocks and orders them for reading; returns the text
 /// (lines joined by `\n`, blocks by `\n\n`) and the ordered blocks.
 pub fn layout(mut lines: Vec<Line>) -> (String, Vec<Vec<Line>>) {
@@ -946,6 +989,30 @@ mod tests {
             words: Vec::new(),
             height: (y1 - y0) as f32,
         }
+    }
+
+    #[test]
+    fn short_low_confidence_lines_and_duplicates_are_dropped() {
+        let scored = |text: &str, confidence: f32, x0, y0, x1, y1| Line {
+            confidence,
+            ..line(text, x0, y0, x1, y1)
+        };
+        let lines = vec![
+            scored("2", 0.63, 600, 500, 630, 530),
+            scored("e  o", 0.51, 0, 300, 380, 530),
+            scored("5", 0.95, 10, 10, 30, 40),
+            scored("OK", 0.7, 100, 10, 140, 40),
+            scored("EXIT", 0.55, 200, 10, 260, 40),
+            scored("PLATE OF DIPS", 0.88, 1000, 200, 1300, 260),
+            scored("PLATEOF DIPS", 0.7, 1005, 205, 1290, 262),
+            scored("ICED COFFEE", 0.66, 1000, 250, 1250, 310),
+        ];
+        let result = denoise(lines);
+        let mut text: Vec<_> = result.iter().map(|line| line.text.as_str()).collect();
+        text.sort();
+        assert_eq!(text, ["5", "EXIT", "ICED COFFEE", "OK", "PLATE OF DIPS"]);
+        let merged = result.iter().find(|line| line.text == "PLATE OF DIPS");
+        assert_eq!(merged.map(|line| line.bbox.y1), Some(262));
     }
 
     #[test]
