@@ -147,7 +147,8 @@ pub struct Supervisor {
     /// Graphics devices the GPU runtimes report, listed once in the background.
     gpus: Arc<std::sync::OnceLock<Vec<policy::Gpu>>>,
     auto_vulkan: Mutex<auto_vulkan::Store>,
-    openvino_devices: std::sync::OnceLock<openvino::Devices>,
+    openvino_devices: std::sync::RwLock<Option<openvino::DeviceProbe>>,
+    acceleration_hardware: std::sync::OnceLock<Vec<openvino::HardwareUnit>>,
     openvino_receipts: Mutex<openvino::Receipts>,
     openvino_preempt: tokio::sync::Notify,
 }
@@ -330,7 +331,8 @@ impl Supervisor {
             app_text_preempt: tokio::sync::Notify::new(),
             gpus,
             auto_vulkan: Mutex::default(),
-            openvino_devices: std::sync::OnceLock::new(),
+            openvino_devices: std::sync::RwLock::new(None),
+            acceleration_hardware: std::sync::OnceLock::new(),
             openvino_receipts: Mutex::default(),
             openvino_preempt: tokio::sync::Notify::new(),
         }))
@@ -1203,10 +1205,11 @@ impl Supervisor {
     }
 
     async fn configure(&self, body: &Map<String, Value>) -> Result<Option<(u16, Value)>, Failure> {
+        let current = self.state.lock().unwrap().config.clone();
         if let Some(unit) = body
             .get("preferences")
             .and_then(|p| p["processing_unit"].as_str())
-            && !self.processing_units().contains(&unit)
+            && !self.processing_units(&current).contains(&unit)
         {
             return Err(bad("processing unit unavailable"));
         }
@@ -1249,10 +1252,14 @@ impl Supervisor {
     }
 
     fn status(&self) -> Value {
+        let config = self.state.lock().unwrap().config.clone();
+        let devices = self.openvino_devices(&config);
+        let units = self.processing_units(&config);
+        let hardware = self.acceleration_status(devices.as_ref());
         let s = self.state.lock().unwrap();
         json!({"ready": true, "loaded_model": s.loaded, "backend": s.backend, "installed_runtimes": s.config["runtimes"].as_object().map(|r| r.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
                "gpus": self.gpus.get().map(|gpus| gpus.iter().map(|gpu| json!({"runtime": gpu.runtime, "id": gpu.id, "name": gpu.name, "memory_mib": gpu.memory_mib})).collect::<Vec<_>>()).unwrap_or_default(),
-               "profile": s.profile, "processing_units": self.processing_units(), "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
+               "profile": s.profile, "processing_units": units, "acceleration_hardware": hardware, "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {

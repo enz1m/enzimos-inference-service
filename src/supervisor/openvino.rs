@@ -17,7 +17,7 @@ const COLD_COMPILE_TIMEOUT: Duration = Duration::from_secs(90);
 const WARM_LOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const LEGACY: &str = "whisper-base";
 const DEVICES: [&str; 3] = ["CPU", "GPU", "NPU"];
-const PROBE_MIB: u64 = 256;
+const PROBE_MIB: u64 = 384;
 const DRIVER_RESERVE_MIB: u64 = 64;
 const RESULT_LIMIT: u64 = 1 << 20;
 const MAX_RECEIPTS: usize = 16;
@@ -53,6 +53,19 @@ impl ChatTask {
 pub(super) struct Devices {
     devices: Vec<String>,
     runtime: String,
+    #[serde(default)]
+    unavailable: std::collections::BTreeMap<String, String>,
+}
+
+pub(super) struct DeviceProbe {
+    identity: Value,
+    devices: Devices,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct HardwareUnit {
+    package: String,
+    unit: String,
 }
 
 impl Devices {
@@ -212,6 +225,18 @@ fn worker(config: &Value) -> &Path {
     Path::new(config["openvino_worker"].as_str().unwrap_or(WORKER))
 }
 
+fn probe_identity(exe: &Path) -> Option<Value> {
+    let dir = exe.parent()?;
+    Some(json!([
+        policy::file_identity(exe)?,
+        policy::file_identity(&dir.join("libopenvino_intel_npu_compiler.so")),
+        policy::file_identity(Path::new("/usr/lib/intel-opencl/libigdrcl.so")),
+        policy::file_identity(Path::new("/usr/lib/libze_loader.so.1")),
+        policy::file_identity(Path::new("/usr/lib/libze_intel_npu.so.1")),
+        policy::file_identity(Path::new("/usr/lib/libze_intel_vpu.so.1")),
+    ]))
+}
+
 fn library_fingerprint(exe: &Path) -> Option<serde_json::Map<String, Value>> {
     let mut libraries = super::auto_vulkan::runtime_libraries(exe.parent()?)?;
     for driver in [
@@ -345,14 +370,11 @@ impl Supervisor {
     }
 
     pub(crate) fn openvino_onnx_devices(&self) -> String {
-        if !Path::new(WORKER).is_file() {
-            return String::new();
-        }
-        let Some(devices) = self.openvino_devices.get() else {
+        let config = self.state.lock().unwrap().config.clone();
+        let Some(devices) = self.openvino_devices(&config) else {
             return String::new();
         };
-        let state = self.state.lock().unwrap();
-        match state.config["processing_unit"].as_str().unwrap_or("auto") {
+        match config["processing_unit"].as_str().unwrap_or("auto") {
             "gpu" if devices.supports("GPU") => "prefer:GPU".into(),
             "npu" if devices.supports("NPU") => "prefer:NPU".into(),
             "auto" => format!(
@@ -398,11 +420,37 @@ impl Supervisor {
         Some(cache.0.to_string_lossy().into_owned())
     }
 
-    pub(super) fn processing_units(&self) -> Vec<&'static str> {
-        let devices = self.openvino_devices.get();
+    pub(super) fn openvino_devices(&self, config: &Value) -> Option<Devices> {
+        let identity = probe_identity(worker(config))?;
+        let probe = self.openvino_devices.read().unwrap();
+        let probe = probe.as_ref().filter(|probe| probe.identity == identity)?;
+        Some(probe.devices.clone())
+    }
+
+    pub(super) fn acceleration_status(&self, devices: Option<&Devices>) -> Vec<Value> {
+        self.acceleration_hardware
+            .get()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let state = match devices {
+                    Some(devices) if devices.supports(&row.unit.to_ascii_uppercase()) => "ready",
+                    Some(devices) if devices.unavailable.contains_key(&row.unit) => {
+                        "compiler-unavailable"
+                    }
+                    Some(_) => "runtime-unavailable",
+                    None => "undetected-by-runtime",
+                };
+                json!({"unit": row.unit, "package": row.package, "state": state})
+            })
+            .collect()
+    }
+
+    pub(super) fn processing_units(&self, config: &Value) -> Vec<&'static str> {
+        let devices = self.openvino_devices(config);
         let mut units = vec!["auto", "cpu"];
         if self.gpus.get().is_some_and(|gpus| !gpus.is_empty())
-            || devices.is_some_and(|d| d.supports("GPU"))
+            || devices.as_ref().is_some_and(|d| d.supports("GPU"))
         {
             units.push("gpu");
         }
@@ -416,9 +464,20 @@ impl Supervisor {
     /// Before qualification, Automatic uses the established speech path.
     pub async fn qualify_openvino(self: Arc<Self>) {
         let config = self.state.lock().unwrap().config.clone();
-        if !worker(&config).is_file() {
-            return;
+        if self.acceleration_hardware.get().is_none()
+            && let Ok(output) =
+                tokio::process::Command::new("/usr/lib/enzimos-native/enzimos-live-gate")
+                    .arg("ai-hardware")
+                    .output()
+                    .await
+            && output.status.success()
+            && let Ok(hardware) = serde_json::from_slice(&output.stdout)
+        {
+            let _ = self.acceleration_hardware.set(hardware);
         }
+        let Some(identity) = probe_identity(worker(&config)) else {
+            return;
+        };
         let Some(scheduler) = self.idle_policy.lock().unwrap().upgrade() else {
             return;
         };
@@ -431,7 +490,7 @@ impl Supervisor {
         if engine.child.is_some() {
             return;
         }
-        if self.openvino_devices.get().is_none() {
+        if self.openvino_devices(&config).is_none() {
             let Some(probe) = leaf(&scheduler, "openvino-probe", PROBE_MIB) else {
                 return;
             };
@@ -465,16 +524,19 @@ impl Supervisor {
             else {
                 return;
             };
-            let _ = self.openvino_devices.set(devices);
+            if probe_identity(worker(&config)).as_ref() != Some(&identity) {
+                return;
+            }
+            *self.openvino_devices.write().unwrap() = Some(DeviceProbe { identity, devices });
         }
-        let Some(devices) = self.openvino_devices.get() else {
+        let Some(devices) = self.openvino_devices(&config) else {
             return;
         };
         let preempt = self.openvino_preempt.notified();
         let qualification = async {
-            self.qualify_openvino_text(&mut engine, &scheduler, &config, devices)
+            self.qualify_openvino_text(&mut engine, &scheduler, &config, &devices)
                 .await;
-            self.qualify_openvino_speech(&scheduler, &config, devices)
+            self.qualify_openvino_speech(&scheduler, &config, &devices)
                 .await;
         };
         tokio::select! {
@@ -799,7 +861,7 @@ impl Supervisor {
         if model != TEXT_LEGACY || !compatible_chat(path, body) {
             return false;
         }
-        let Some(devices) = self.openvino_devices.get() else {
+        let Some(devices) = self.openvino_devices(config) else {
             return false;
         };
         let Some(scheduler) = self.idle_policy.lock().unwrap().upgrade() else {
@@ -808,7 +870,7 @@ impl Supervisor {
         let Some(item) = bundle(TEXT_BUNDLE, "openvino-lfm3-vl") else {
             return false;
         };
-        let Some(key) = fingerprint(self, config, &item, model, devices) else {
+        let Some(key) = fingerprint(self, config, &item, model, &devices) else {
             return false;
         };
         let key = ChatTask::from_body(body).receipt(&key);
@@ -885,10 +947,10 @@ impl Supervisor {
         if model != LEGACY || language != "en" {
             return None;
         }
-        let devices = self.openvino_devices.get()?;
+        let devices = self.openvino_devices(config)?;
         let scheduler = self.idle_policy.lock().unwrap().upgrade()?;
         let item = bundle(SPEECH_BUNDLE, "openvino-whisper")?;
-        let key = fingerprint(self, config, &item, LEGACY, devices)?;
+        let key = fingerprint(self, config, &item, LEGACY, &devices)?;
         let units = match config["processing_unit"].as_str()? {
             "auto" => self.openvino_receipts.lock().unwrap().get(&key)?.to_vec(),
             explicit => vec![explicit.to_ascii_uppercase()],
@@ -917,7 +979,7 @@ impl Supervisor {
             return None;
         }
         let state = self.openvino_receipts.lock().unwrap().path.clone()?;
-        let key = fingerprint(self, config, item, model, self.openvino_devices.get()?)?;
+        let key = fingerprint(self, config, item, model, &self.openvino_devices(config)?)?;
         CompileCache::new(
             state.parent()?,
             &format!("{task}-{}", unit.to_ascii_lowercase()),
@@ -1148,6 +1210,7 @@ mod tests {
         let devices = Devices {
             devices: vec!["CPU".into(), "GPU.0".into(), "NPUX".into()],
             runtime: "runtime".into(),
+            ..Devices::default()
         };
         assert!(devices.supports("CPU"));
         assert!(devices.supports("GPU"));
