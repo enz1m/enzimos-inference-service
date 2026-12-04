@@ -300,10 +300,31 @@
       width   u
       height  u
       model   s
+
+    Image.Segment: select objects by prompt.
+    image and the format/width/height/stride options as OCR (no region).
+    options (at least one box or point; at most 16 of each):
+      boxes       a(iiii)  x, y, width, height in image pixels; each box
+                           selects the object it frames
+      points      a(ii)    x, y of points on one object
+      background  a(ii)    x, y of points that are not part of it (needs points)
+    results:
+      mask    h  sealed memfd: PNG, 8-bit grey mask at full image size with
+                 soft edges, the union of what every prompt selects
+      box     (iiii) bounding box of the mask (0,0,0,0 when empty)
+      width   u
+      height  u
+      model   s
+    Further prompts on the same image reuse its encoding and are fast.
   -->
   <interface name="org.enzimos.AI1.Image">
     <property name="Version" type="u" access="read"/>
     <method name="RemoveBackground">
+      <arg name="image" type="h" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="request" type="o" direction="out"/>
+    </method>
+    <method name="Segment">
       <arg name="image" type="h" direction="in"/>
       <arg name="options" type="a{sv}" direction="in"/>
       <arg name="request" type="o" direction="out"/>

@@ -1084,6 +1084,42 @@ async fn other_capabilities_forward_and_map_descriptors() {
     let mut buf = [0u8; 16];
     let n = rustix::io::pread(&cutout, &mut buf, 0).expect("read");
     assert!(buf[..n].starts_with(b"\x89PNG"), "cutout bytes");
+    // Object selection: prompts are validated, then forwarded.
+    let segment = |opts: Opts<'static>| {
+        let env = &env;
+        async move {
+            call_work(
+                &env.client,
+                Some(&env.name),
+                "org.enzimos.AI1.Image",
+                "Segment",
+                &memfd(b"img", true),
+                &opts,
+            )
+            .await
+        }
+    };
+    let e = segment(Opts::new()).await.expect_err("no prompt");
+    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.InvalidInput");
+    let mut o = Opts::new();
+    o.insert("boxes", Value::from(vec![(1i32, 2i32, 0i32, 4i32)]));
+    let e = segment(o).await.expect_err("empty box");
+    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.InvalidInput");
+    let mut o = Opts::new();
+    o.insert("region", Value::from((0i32, 0i32, 2i32, 2i32)));
+    o.insert("points", Value::from(vec![(1i32, 1i32)]));
+    let e = segment(o).await.expect_err("no region");
+    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.Unsupported");
+    let mut o = Opts::new();
+    o.insert("boxes", Value::from(vec![(1i32, 2i32, 3i32, 4i32)]));
+    let path = segment(o).await.expect("submitted");
+    let (code, results, _) = response(&mut stream, path.as_str()).await;
+    assert_eq!(code, 0, "{results:?}");
+    assert!(matches!(&*results["mask"], Value::Fd(_)), "mask fd");
+    assert_eq!(
+        <(i32, i32, i32, i32)>::try_from(results["box"].try_clone().expect("clone")).expect("box"),
+        (1, 2, 3, 4)
+    );
     let reply = env
         .client
         .call_method(

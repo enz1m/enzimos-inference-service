@@ -15,6 +15,7 @@ pub mod embed;
 pub mod labels;
 pub mod matte;
 pub mod ocr;
+pub mod segment;
 pub mod translate;
 pub mod tts;
 
@@ -61,6 +62,11 @@ pub const PROFILES: &[Spec] = &[
         id: "matte-u2net",
         capability: Capability::RemoveBackground,
         roles: &["model"],
+    },
+    Spec {
+        id: "segment-sam",
+        capability: Capability::Segment,
+        roles: &["encoder", "decoder"],
     },
     Spec {
         id: "tts-piper",
@@ -167,6 +173,13 @@ pub fn load(
             model,
             file("model")?,
             matte::Kind::U2Net,
+            threads,
+        )?),
+        "segment-sam" => Box::new(segment::Segment::load(
+            env,
+            model,
+            file("encoder")?,
+            file("decoder")?,
             threads,
         )?),
         "tts-piper" => Box::new(tts::Piper::load(

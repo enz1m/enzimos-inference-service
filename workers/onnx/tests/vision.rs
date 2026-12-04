@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Detection, labels and background removal on CC0 photos and synthetic
-//! images.
+//! Detection, labels, background removal and object selection on CC0
+//! photos and synthetic images.
 mod common;
 use common::*;
 use enzimos_ai_ipc::Capability;
@@ -144,4 +144,66 @@ fn isnet_matte() {
 #[test]
 fn u2netp_matte() {
     matte_disc("u2netp");
+}
+
+/// Share of the mask inside `b`, and the mask's area over the box area.
+fn mask_fit(mask: &image::GrayImage, b: [u32; 4]) -> (f32, f32) {
+    let (mut inside, mut total) = (0u32, 0u32);
+    for (x, y, p) in mask.enumerate_pixels() {
+        if p[0] >= 128 {
+            total += 1;
+            inside += u32::from(x >= b[0] && y >= b[1] && x < b[0] + b[2] && y < b[1] + b[3]);
+        }
+    }
+    (
+        inside as f32 / total.max(1) as f32,
+        total as f32 / (b[2] * b[3]) as f32,
+    )
+}
+
+#[test]
+fn segments_overlapping_animals_by_box_and_point() {
+    let Some(mut w) = spawn("mobilesam-vit-t") else {
+        return;
+    };
+    eprintln!("loaded in {} ms, rss {} KiB", w.load_ms, w.rss_kib);
+    let photo = fixture("photo-dog-cat.jpg");
+    let dog = [186u32, 54, 84, 180];
+    let cat = [245u32, 101, 55, 166];
+    let mut masks = Vec::new();
+    for (id, b) in [(1, dog), (2, cat)] {
+        let (mut j, fds) = image_job(id, Capability::Segment, &photo);
+        j.options.insert("boxes".into(), serde_json::json!([b]));
+        let (m, out, ms) = run(&mut w, j, fds);
+        let r = done(m);
+        eprintln!("segment {b:?}: {ms} ms box {}", r["box"]);
+        let mask = png_decode(&read_all(&out[0])).into_luma8();
+        assert_eq!(mask.dimensions(), (480, 360));
+        let (inside, fill) = mask_fit(&mask, b);
+        // The object stays in its box and covers a plausible part of it.
+        assert!(
+            inside > 0.9 && (0.2..0.9).contains(&fill),
+            "{b:?}: {inside} {fill}"
+        );
+        masks.push(mask);
+    }
+    let overlap = masks[0]
+        .pixels()
+        .zip(masks[1].pixels())
+        .filter(|(a, b)| a[0] >= 128 && b[0] >= 128)
+        .count();
+    assert!(
+        overlap < 400,
+        "the dog and the cat are told apart: {overlap}"
+    );
+    // A tap on the dog's body selects the dog.
+    let (mut j, fds) = image_job(3, Capability::Segment, &photo);
+    j.options
+        .insert("points".into(), serde_json::json!([[225, 110]]));
+    let (m, out, ms) = run(&mut w, j, fds);
+    done(m);
+    let mask = png_decode(&read_all(&out[0])).into_luma8();
+    let (inside, _) = mask_fit(&mask, dog);
+    eprintln!("segment point: {ms} ms, {inside} inside the dog box");
+    assert!(inside > 0.85, "{inside}");
 }

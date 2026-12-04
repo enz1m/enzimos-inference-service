@@ -37,11 +37,14 @@ pub enum Capability {
     /// `image.remove-background`
     #[serde(rename = "image.remove-background")]
     RemoveBackground,
+    /// `image.segment`, objects selected by box or point prompts.
+    #[serde(rename = "image.segment")]
+    Segment,
 }
 
 impl Capability {
     /// All public capabilities in API order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Ocr,
         Self::Embeddings,
         Self::Text,
@@ -52,6 +55,7 @@ impl Capability {
         Self::VisionDetect,
         Self::VisionLabels,
         Self::RemoveBackground,
+        Self::Segment,
     ];
     /// The public id string.
     pub fn id(self) -> &'static str {
@@ -66,6 +70,7 @@ impl Capability {
             Self::VisionDetect => "vision.detect",
             Self::VisionLabels => "vision.labels",
             Self::RemoveBackground => "image.remove-background",
+            Self::Segment => "image.segment",
         }
     }
     /// Parses a public id.
@@ -76,7 +81,11 @@ impl Capability {
     pub fn takes_image(self) -> bool {
         matches!(
             self,
-            Self::Ocr | Self::VisionDetect | Self::VisionLabels | Self::RemoveBackground
+            Self::Ocr
+                | Self::VisionDetect
+                | Self::VisionLabels
+                | Self::RemoveBackground
+                | Self::Segment
         )
     }
 }

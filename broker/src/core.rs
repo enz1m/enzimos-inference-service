@@ -305,6 +305,7 @@ fn schema(c: Capability) -> &'static Fields {
         Capability::VisionDetect => values::DETECT,
         Capability::VisionLabels => values::LABELS,
         Capability::RemoveBackground => values::CUTOUT,
+        Capability::Segment => values::SEGMENTATION,
     }
 }
 
@@ -838,7 +839,12 @@ image_iface!(
     detect => Capability::VisionDetect,
     labels => Capability::VisionLabels
 );
-image_iface!(Image, "org.enzimos.AI1.Image", remove_background => Capability::RemoveBackground);
+image_iface!(
+    Image,
+    "org.enzimos.AI1.Image",
+    remove_background => Capability::RemoveBackground,
+    segment => Capability::Segment
+);
 
 /// `org.enzimos.AI1.Transcription`.
 pub struct Transcription(Ctx);

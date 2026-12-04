@@ -245,6 +245,54 @@
       ]
     },
     {
+      "id": "mobilesam-vit-t",
+      "revision": 1,
+      "title": "Object selection",
+      "description": "MobileSAM (Segment Anything with a TinyViT image encoder) for selecting objects by box or tap",
+      "capabilities": [
+        "image.segment"
+      ],
+      "profile": "segment-sam",
+      "runtime": {
+        "engine": "onnxruntime",
+        "min_version": "1.29"
+      },
+      "languages": [
+        "en"
+      ],
+      "files": [
+        {
+          "role": "encoder",
+          "name": "encoder.onnx",
+          "bytes": 27969729,
+          "sha256": "f04642fac98b9b61597adec652b3f94f5165fafdcb2d2f6cda50615dcf075c2e",
+          "upstream": "https://huggingface.co/enzim/MobileSAM-ONNX/resolve/main/encoder.onnx"
+        },
+        {
+          "role": "decoder",
+          "name": "decoder.onnx",
+          "bytes": 16501737,
+          "sha256": "b2f74183732e1bd499ec8087d8338f4bcd46272dde4d927831ad6488ccd622c0",
+          "upstream": "https://huggingface.co/enzim/MobileSAM-ONNX/resolve/main/decoder.onnx"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "attribution": "MobileSAM by Chaoning Zhang et al. and Segment Anything by Meta AI, Apache License 2.0; ONNX export by enzimOS",
+      "source_url": "https://github.com/ChaoningZhang/MobileSAM",
+      "memory": {
+        "resident_mib": 120,
+        "peak_mib": 320,
+        "threads": 2
+      },
+      "_memory": "worker RSS after load 117 MiB; peak is an estimate pending a memory.peak measurement on the minimum-spec laptop",
+      "quality": "standard",
+      "qualification": [],
+      "default_for": [
+        "image.segment"
+      ]
+    },
+    {
       "id": "u2netp",
       "revision": 1,
       "title": "Background removal (small)",

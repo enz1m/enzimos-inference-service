@@ -267,6 +267,7 @@ fn verb(c: Capability) -> &'static str {
         Capability::VisionDetect => "find objects in an image",
         Capability::VisionLabels => "describe an image",
         Capability::RemoveBackground => "remove the background of an image",
+        Capability::Segment => "select objects in an image",
     }
 }
 

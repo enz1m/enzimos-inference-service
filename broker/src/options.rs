@@ -26,6 +26,8 @@ pub const MAX_RAW_IMAGE: u64 = 160 * MIB;
 /// Encoded audio bytes.
 pub const MAX_AUDIO: u64 = 25 * MIB;
 const MAX_TOKEN: usize = 64;
+/// Most boxes or points in one segmentation request.
+pub const MAX_PROMPTS: usize = 16;
 const MAX_KEEP_WARM: u32 = 300;
 const AUDIO_RATES: [u32; 7] = [8000, 16000, 22050, 24000, 32000, 44100, 48000];
 
@@ -165,6 +167,15 @@ fn keys(cap: Capability) -> &'static [&'static str] {
         Capability::RemoveBackground => &[
             "format", "width", "height", "stride", "region", "output", "crop",
         ],
+        Capability::Segment => &[
+            "format",
+            "width",
+            "height",
+            "stride",
+            "boxes",
+            "points",
+            "background",
+        ],
         Capability::Embeddings => &["kind", "output"],
         Capability::Text | Capability::Chat => &[],
         Capability::Speech => &["voice", "rate"],
@@ -238,6 +249,36 @@ impl Opts<'_> {
                 })
                 .collect(),
         ))
+    }
+    /// An array of integer tuples (`a(ii)`, `a(iiii)`), at most
+    /// [`MAX_PROMPTS`] long.
+    fn tuples<const N: usize>(&self, key: &str) -> Result<Vec<[i32; N]>, Failure> {
+        let sig = format!("a({})", "i".repeat(N));
+        let Some(v) = self.get(key, &sig)? else {
+            return Ok(Vec::new());
+        };
+        let Value::Array(items) = &**v else {
+            return Ok(Vec::new());
+        };
+        if items.len() > MAX_PROMPTS {
+            return Err(too_large(&format!("at most {MAX_PROMPTS} {key}")));
+        }
+        items
+            .iter()
+            .map(|item| {
+                let Value::Structure(s) = item else {
+                    return Err(invalid(&format!("option {key} must have type {sig}")));
+                };
+                let mut out = [0i32; N];
+                for (slot, f) in out.iter_mut().zip(s.fields()) {
+                    let Value::I32(n) = f else {
+                        return Err(invalid(&format!("option {key} must have type {sig}")));
+                    };
+                    *slot = *n;
+                }
+                Ok(out)
+            })
+            .collect()
     }
     fn rect(&self, key: &str) -> Result<Option<[i32; 4]>, Failure> {
         let Some(v) = self.get(key, "(iiii)")? else {
@@ -454,6 +495,31 @@ pub fn parse(
                 )?),
             );
             out.insert("crop".into(), J::from(o.b("crop")?.unwrap_or(false)));
+        }
+        Capability::Segment => {
+            input = Some(image(&o, &mut out)?);
+            let boxes = o.tuples::<4>("boxes")?;
+            let points = o.tuples::<2>("points")?;
+            let background = o.tuples::<2>("background")?;
+            if boxes.iter().any(|[x, y, w, h]| *x < 0 || *y < 0 || *w <= 0 || *h <= 0)
+                || points.iter().chain(&background).any(|[x, y]| *x < 0 || *y < 0)
+            {
+                return Err(invalid("prompts must be inside the image"));
+            }
+            if boxes.is_empty() && points.is_empty() {
+                return Err(invalid("segmentation needs a box or a point"));
+            }
+            if points.is_empty() && !background.is_empty() {
+                return Err(invalid("background points need a foreground point"));
+            }
+            for (key, list) in [("boxes", json!(boxes)), ("points", json!(points))] {
+                if list.as_array().is_some_and(|a| !a.is_empty()) {
+                    out.insert(key.into(), list);
+                }
+            }
+            if !background.is_empty() {
+                out.insert("background".into(), json!(background));
+            }
         }
         Capability::Embeddings => {
             out.insert(

@@ -98,6 +98,7 @@ impl Model {
                     | Capability::VisionDetect
                     | Capability::VisionLabels
                     | Capability::RemoveBackground
+                    | Capability::Segment
             )
         {
             return false;

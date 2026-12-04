@@ -74,6 +74,9 @@ fn result(job: &Job, input: &[u8]) -> (Map<String, Value>, Vec<OwnedFd>) {
         Capability::RemoveBackground => {
             json!({"cutout": 0, "box": [0, 0, 4, 4], "width": 4, "height": 4, "model": "fake-cut"})
         }
+        Capability::Segment => {
+            json!({"mask": 0, "box": job.options["boxes"][0], "width": 4, "height": 4, "model": "fake-sam"})
+        }
         Capability::Embeddings => json!({
             "space": "fake-1", "dimensions": 2, "count": job.texts.len(),
             "vectors": job.texts.iter().map(|_| json!([0.6, 0.8])).collect::<Vec<_>>(),
@@ -99,7 +102,10 @@ fn result(job: &Job, input: &[u8]) -> (Map<String, Value>, Vec<OwnedFd>) {
             json!({"labels": [{"label": "cat", "label_id": "n1", "confidence": 0.7}], "vocabulary": "imagenet", "model": "fake-cls"})
         }
     };
-    let fds = if job.capability == Capability::RemoveBackground {
+    let fds = if matches!(
+        job.capability,
+        Capability::RemoveBackground | Capability::Segment
+    ) {
         vec![sealed(b"\x89PNG fake")]
     } else {
         Vec::new()

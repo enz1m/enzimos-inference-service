@@ -306,6 +306,14 @@ pub const CUTOUT: &Fields = &[
     ("height", Ty::U),
     ("model", Ty::S),
 ];
+/// `Image.Segment` results.
+pub const SEGMENTATION: &Fields = &[
+    ("mask", Ty::H),
+    ("box", Ty::Rect),
+    ("width", Ty::U),
+    ("height", Ty::U),
+    ("model", Ty::S),
+];
 const MODEL_REF: &Fields = &[
     ("id", Ty::S),
     ("title", Ty::S),

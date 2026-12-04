@@ -166,6 +166,15 @@ fn fixture(id: u64, model: &Model) -> Result<(Job, Vec<OwnedFd>), Failure> {
             include_bytes!("../../workers/onnx/tests/fixtures/matte-disc.png"),
             "encoded",
         )),
+        Capability::Segment => {
+            // The dog in the fixture photo.
+            job.options
+                .insert("boxes".into(), serde_json::json!([[186, 54, 84, 180]]));
+            Some((
+                include_bytes!("../../workers/onnx/tests/fixtures/photo-dog-cat.jpg"),
+                "encoded",
+            ))
+        }
         Capability::Transcription => Some((include_bytes!("../supervisor/benchmark.wav"), "wav")),
         Capability::Translation => {
             // Translate from the model's own source language into its target.

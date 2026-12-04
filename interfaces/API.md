@@ -26,6 +26,7 @@ from the XML.
 | `vision.detect` | `Vision.Detect` | COCO-80 detector |
 | `vision.labels` | `Vision.Labels` | ImageNet-class labeller |
 | `image.remove-background` | `Image.RemoveBackground` | salient-object matting model |
+| `image.segment` | `Image.Segment` | promptable segmentation model (box or point prompts) |
 
 `Capabilities.GetCapabilities` reports each one's `state`: `ready`,
 `installable` (a signed catalog offer exists), `unavailable`, `disabled` or
@@ -144,7 +145,7 @@ Returned in `GetCapabilities()[id]["limits"]` and enforced before decoding.
 
 | Capability | Limits |
 |---|---|
-| ocr, vision.*, image.remove-background | `max_encoded_bytes` 32 MiB; `max_pixels` 40,000,000 (decoded; header-checked); `max_side` 16384; raw `stride*height` ≤ 160 MiB; `timeout_ms` default 30 s, max 120 s |
+| ocr, vision.*, image.remove-background, image.segment | `max_encoded_bytes` 32 MiB; `max_pixels` 40,000,000 (decoded; header-checked); `max_side` 16384; raw `stride*height` ≤ 160 MiB; `timeout_ms` default 30 s, max 120 s |
 | embeddings | `max_texts` 256; `max_text_bytes` 8 KiB; `max_total_bytes` 512 KiB; `max_inline_texts` 64 |
 | text | `max_text_bytes` 8 KiB; `max_result_bytes` 16 KiB; up to 512 output tokens; `timeout_ms` default and max 120 s |
 | speech | `max_text_bytes` 4 KiB; `sample_rate` 24000; at most 10 min of audio |

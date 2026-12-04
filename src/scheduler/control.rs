@@ -30,6 +30,7 @@ fn title(capability: Capability) -> &'static str {
         Capability::VisionDetect => "Object detection",
         Capability::VisionLabels => "Image labels",
         Capability::RemoveBackground => "Background removal",
+        Capability::Segment => "Object selection",
     }
 }
 
@@ -39,7 +40,8 @@ fn limits(capability: Capability) -> Value {
         Capability::Ocr
         | Capability::VisionDetect
         | Capability::VisionLabels
-        | Capability::RemoveBackground => json!({
+        | Capability::RemoveBackground
+        | Capability::Segment => json!({
             "max_encoded_bytes": 32u64 << 20, "max_pixels": 40_000_000u64, "max_side": 16384,
             "timeout_ms": 30_000, "max_timeout_ms": 120_000}),
         Capability::Embeddings => json!({

@@ -61,7 +61,7 @@ const CLOCK_SKEW: u64 = 24 * 3600;
 
 /// Capability ids this client can serve (`org.enzimos.AI1` API.md, plus
 /// `chat`). Offers for other ids are hidden.
-pub const CAPABILITIES: [&str; 9] = [
+pub const CAPABILITIES: [&str; 10] = [
     "ocr",
     "embeddings",
     "speech",
@@ -70,6 +70,7 @@ pub const CAPABILITIES: [&str; 9] = [
     "vision.detect",
     "vision.labels",
     "image.remove-background",
+    "image.segment",
     "chat",
 ];
 
