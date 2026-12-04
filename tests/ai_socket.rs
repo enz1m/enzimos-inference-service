@@ -77,6 +77,10 @@ fn start(peer: Option<PathBuf>) -> Fixture {
 }
 
 fn start_with(peer: Option<PathBuf>, real_cgroups: bool) -> Fixture {
+    start_cooling(peer, real_cgroups, Duration::ZERO)
+}
+
+fn start_cooling(peer: Option<PathBuf>, real_cgroups: bool, load_cooldown: Duration) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -141,7 +145,7 @@ fn start_with(peer: Option<PathBuf>, real_cgroups: bool) -> Fixture {
         dictation_reserve_mib: 512,
         cpus: enzimos_inference_service::policy::cpu_budget(None),
         sysfs: root.join("sys"),
-        load_cooldown: Duration::ZERO,
+        load_cooldown,
         model_tool: root.join("model-tool"),
         model_tool_transient: false,
     };
@@ -453,6 +457,27 @@ async fn admission_refuses_without_headroom_and_under_pressure() {
             .result
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn a_request_waits_for_a_cooling_lane_instead_of_failing_busy() {
+    let f = start_cooling(None, false, Duration::from_millis(1500));
+    let mut b = connect(&f).await;
+    assert!(b.run(Capability::Ocr, json!({})).await.result.is_ok());
+    // 450 MiB headroom; the cold embeddings lane needs 500, and the
+    // just-loaded OCR lane may not be evicted during its load cooldown.
+    f.set_current(1950);
+    // Memory comes back while the request waits, as when another job ends.
+    let charge = f.path("cg/ai.slice/memory.current");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        std::fs::write(charge, (100 * MIB).to_string()).unwrap();
+    });
+    let started = std::time::Instant::now();
+    let embed = b.run(Capability::Embeddings, json!({})).await;
+    assert!(embed.result.is_ok(), "{:?}", embed.result);
+    assert!(started.elapsed() >= Duration::from_millis(1000));
+    release.await.unwrap();
 }
 
 #[tokio::test]

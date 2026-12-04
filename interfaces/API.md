@@ -202,6 +202,8 @@ safe maximum). The service:
   AI slice's cgroup ancestors, minus the expected growth of every running
   and loading job) covers the request's expected peak, host
   `MemAvailable` stays above a reserve, and memory pressure is low;
+- keeps a request queued, within its time limit, while the memory it needs
+  is held by a running job or by an idle model that was loaded moments ago;
   otherwise the request fails with `Busy` and a `retry_after_ms`;
 - runs each model in its own worker process with its own cgroup and a high
   `oom_score_adj`, so the kernel and earlyoom pick AI workers first;

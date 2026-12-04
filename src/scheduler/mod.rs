@@ -247,6 +247,9 @@ enum Step {
     Run(Option<Worker>),
     Evict(Option<Worker>),
     Wait,
+    // Short of memory that a running job or a cooling idle lane gives back;
+    // the failure is returned if the deadline passes first.
+    WaitForMemory(Failure),
     Refuse(Failure),
 }
 
@@ -613,6 +616,7 @@ impl Scheduler {
         progress(out, id, Phase::Queued);
         let cancelled = || Failure::new(ErrorName::Cancelled, "cancelled");
         let mut evicting = false;
+        let mut waiting_for_memory = false;
         let taken = loop {
             if *cancel.borrow() {
                 return Err(cancelled());
@@ -629,7 +633,10 @@ impl Scheduler {
                     }
                     evicting = true;
                 }
-                Step::Refuse(f) => return Err(f),
+                Step::Refuse(f) => {
+                    eprintln!("inference: {} refused: {}", model.id, f.message);
+                    return Err(f);
+                }
                 Step::Wait => {
                     tokio::select! {
                         () = &mut notified => {}
@@ -637,6 +644,21 @@ impl Scheduler {
                         () = until_cancelled(cancel) => return Err(cancelled()),
                         () = tokio::time::sleep_until(deadline) => {
                             return Err(Failure::busy("lane busy", 1000));
+                        }
+                    }
+                }
+                Step::WaitForMemory(f) => {
+                    if !waiting_for_memory {
+                        waiting_for_memory = true;
+                        eprintln!("inference: {} waits for memory: {}", model.id, f.message);
+                    }
+                    tokio::select! {
+                        () = &mut notified => {}
+                        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        () = until_cancelled(cancel) => return Err(cancelled()),
+                        () = tokio::time::sleep_until(deadline) => {
+                            eprintln!("inference: {} refused: {}", model.id, f.message);
+                            return Err(f);
                         }
                     }
                 }
@@ -811,6 +833,14 @@ impl Scheduler {
             Decision::Evict(lane) => {
                 let worker = inner.lanes.remove(&lane).and_then(|l| l.worker);
                 Step::Evict(worker)
+            }
+            // Idle lanes that were not evicted are still in their load
+            // cooldown; they and running jobs give memory back soon.
+            Decision::Busy {
+                retry_after_ms,
+                reason,
+            } if inner.running > 0 || !candidates.is_empty() => {
+                Step::WaitForMemory(Failure::busy(reason, retry_after_ms))
             }
             Decision::Busy {
                 retry_after_ms,
