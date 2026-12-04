@@ -124,10 +124,10 @@ impl Drop for RemoveLeaf {
 
 const CACHE_MIB: u64 = 512;
 
-pub(super) struct CompileCache(PathBuf);
+pub(super) struct CompileCache(PathBuf, u64);
 
 impl CompileCache {
-    fn new(state: &Path, task: &str, fingerprint: &str) -> Option<Self> {
+    fn new(state: &Path, task: &str, fingerprint: &str, max_mib: u64) -> Option<Self> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt as _};
         let private_directory = |path: &Path| {
             let mut mkdir = std::fs::DirBuilder::new();
@@ -156,7 +156,7 @@ impl CompileCache {
         }
         let current = root.join(fingerprint);
         private_directory(&current)?;
-        let cache = Self(current);
+        let cache = Self(current, max_mib);
         cache.within_limit().then_some(cache)
     }
 
@@ -171,7 +171,7 @@ impl CompileCache {
                 return false;
             };
             bytes = bytes.saturating_add(meta.len());
-            if !meta.is_file() || bytes > CACHE_MIB << 20 || index >= 512 {
+            if !meta.is_file() || bytes > self.1 << 20 || index >= 512 {
                 return false;
             }
         }
@@ -389,6 +389,7 @@ impl Supervisor {
             state.parent()?,
             &format!("openvino-onnx-{}", model.id),
             &fingerprint,
+            CACHE_MIB,
         )?;
         Some(cache.0.to_string_lossy().into_owned())
     }
@@ -910,6 +911,11 @@ impl Supervisor {
             state.parent()?,
             &format!("{task}-{}", unit.to_ascii_lowercase()),
             &key,
+            if model == TEXT_LEGACY {
+                3072
+            } else {
+                CACHE_MIB
+            },
         )
     }
 
@@ -1108,9 +1114,9 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let first = "a".repeat(64);
         let second = "b".repeat(64);
-        let cache = CompileCache::new(state.path(), "npu", &first).unwrap();
+        let cache = CompileCache::new(state.path(), "npu", &first, CACHE_MIB).unwrap();
         drop(cache);
-        let cache = CompileCache::new(state.path(), "npu", &second).unwrap();
+        let cache = CompileCache::new(state.path(), "npu", &second, CACHE_MIB).unwrap();
         assert!(!state.path().join("npu").join(first).exists());
         std::fs::create_dir(cache.0.join("unexpected")).unwrap();
         assert!(!cache.within_limit());
