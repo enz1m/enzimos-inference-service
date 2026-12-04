@@ -224,6 +224,10 @@ impl Graph {
         })
     }
 
+    pub(crate) fn keep_first_output(&mut self) {
+        self.outputs.truncate(1);
+    }
+
     fn tensors<const N: usize>(&self, inputs: &SessionInputs<'_, '_, N>) -> Option<Vec<Input>> {
         let positional = |values: &[ort::session::SessionInputValue<'_>]| {
             (values.len() == self.inputs.len()).then_some(())?;
@@ -250,9 +254,15 @@ impl Graph {
         allowed: impl Fn() -> bool,
     ) -> Result<Vec<Tensor>, enzimos_ai_ipc::Failure> {
         let mut driver = self.driver.borrow_mut();
-        if driver.broken {
+        if driver.broken
+            || self
+                .qualified
+                .as_ref()
+                .is_some_and(|(_, unit)| unit.is_none())
+        {
             return cpu(inputs);
         }
+        let preparation = Instant::now();
         let Some(tensors) = self.tensors(&inputs) else {
             return cpu(inputs);
         };
@@ -278,6 +288,7 @@ impl Graph {
             return cpu(inputs);
         }
 
+        let preparation = preparation.elapsed();
         let started = Instant::now();
         let baseline = cpu(inputs)?;
         let mut best = started.elapsed();
@@ -300,7 +311,7 @@ impl Graph {
             }
             let started = Instant::now();
             let measured = driver.run(&request, &tensors);
-            let elapsed = started.elapsed();
+            let elapsed = preparation + started.elapsed();
             match measured {
                 Some(Some(candidate))
                     if (driver.prefer || elapsed < best) && equivalent(&candidate, &baseline) =>

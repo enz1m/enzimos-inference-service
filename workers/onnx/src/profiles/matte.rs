@@ -48,13 +48,14 @@ impl Matte {
         kind: Kind,
         threads: usize,
     ) -> Result<Self, Failure> {
-        let session = runtime::session_with(env, onnx, threads, true)?;
+        let mut session = runtime::session_with(env, onnx, threads, true)?;
         if session.inputs().len() != 1 || session.outputs().is_empty() {
             return Err(Failure::new(
                 ErrorName::InvalidInput,
                 "unexpected matting signature",
             ));
         }
+        session.keep_first_output();
         Ok(Self {
             model: model.to_owned(),
             kind,

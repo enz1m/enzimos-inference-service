@@ -993,6 +993,7 @@ impl Supervisor {
         }
         let reply = result(&output)?;
         let text = reply["text"].as_str()?.to_owned();
+        self.state.lock().unwrap().profile["phase"] = json!("ready");
         Some((text, started.elapsed().as_secs_f64() * 1000.0))
     }
 }

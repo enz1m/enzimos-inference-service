@@ -40,6 +40,18 @@ fn internal(e: impl std::fmt::Display) -> Failure {
 pub struct Session {
     cpu: CpuSession,
     device: Option<crate::accelerator::Graph>,
+    output_limit: usize,
+}
+
+impl Session {
+    /// Only copy the mask output. Matting graphs can also expose large
+    /// auxiliary training tensors that the profile does not use.
+    pub(crate) fn keep_first_output(&mut self) {
+        self.output_limit = 1;
+        if let Some(device) = &mut self.device {
+            device.keep_first_output();
+        }
+    }
 }
 
 impl std::ops::Deref for Session {
@@ -92,7 +104,11 @@ pub fn session_with(
         f
     })?;
     let device = crate::accelerator::Graph::load(bytes, &cpu);
-    Ok(Session { cpu, device })
+    Ok(Session {
+        cpu,
+        device,
+        output_limit: usize::MAX,
+    })
 }
 
 /// Why a job stopped early.
@@ -261,11 +277,12 @@ impl Ctx {
         self.check()?;
         let inputs = inputs.into();
         let cpu = &mut session.cpu;
-        let run = |inputs| self.run_cpu(cpu, inputs);
+        let output_limit = session.output_limit;
+        let run = |inputs| self.run_cpu(cpu, inputs, output_limit);
         let result = if let Some(device) = &mut session.device {
             device.run(inputs, run, || self.check().is_ok())
         } else {
-            self.run_cpu(cpu, inputs)
+            self.run_cpu(cpu, inputs, output_limit)
         };
         self.check()?;
         result
@@ -275,6 +292,7 @@ impl Ctx {
         &self,
         session: &mut CpuSession,
         inputs: SessionInputs<'_, '_, N>,
+        output_limit: usize,
     ) -> Result<Vec<Tensor>, Failure> {
         let outputs = match session.run_with_options(inputs, &*self.options) {
             Ok(o) => o,
@@ -285,6 +303,7 @@ impl Ctx {
         };
         outputs
             .values()
+            .take(output_limit)
             .map(|value| {
                 let (shape, data) = value.try_extract_tensor::<f32>().map_err(internal)?;
                 Ok(Tensor {
