@@ -121,6 +121,9 @@ impl Conn {
 pub struct Inference {
     path: PathBuf,
     conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+    // Set after an unavailable inference service has been logged; the
+    // background reconnect loop would otherwise log every few seconds.
+    unavailable_logged: std::sync::atomic::AtomicBool,
     changed: broadcast::Sender<Vec<String>>,
     next: AtomicU64,
 }
@@ -131,6 +134,7 @@ impl Inference {
         Arc::new(Self {
             path,
             conn: tokio::sync::Mutex::new(None),
+            unavailable_logged: std::sync::atomic::AtomicBool::new(false),
             changed: broadcast::channel(16).0,
             next: AtomicU64::new(1),
         })
@@ -167,9 +171,12 @@ impl Inference {
             .await
             .map_err(|_| inference_unavailable())?
             .map_err(|e| {
-                crate::log(&format!("inference connection failed: {e}"));
+                if !self.unavailable_logged.swap(true, Ordering::SeqCst) {
+                    crate::log(&format!("inference connection failed: {e}"));
+                }
                 inference_unavailable()
             })?;
+        self.unavailable_logged.store(false, Ordering::SeqCst);
         *slot = Some(Arc::clone(&conn));
         Ok(conn)
     }
