@@ -516,7 +516,7 @@ pub fn execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, 
         .unwrap_or("auto")
         .to_owned();
     match config["processing_unit"].as_str() {
-        Some("cpu") => backend = "cpu".into(),
+        Some("cpu") if backend == "auto" => backend = "cpu".into(),
         Some("gpu") if matches!(backend.as_str(), "auto" | "cpu") => {
             if let Some(gpu) = BACKENDS
                 .into_iter()
@@ -1057,6 +1057,25 @@ pub(crate) mod tests {
         assert_eq!(
             execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
             "cpu"
+        );
+    }
+
+    #[test]
+    fn global_processor_choice_leaves_explicit_backends_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        let server = config["runtimes"]["cpu"]["server"].clone();
+        config["runtimes"]["vulkan"] = json!({"server": server});
+        config["processing_unit"] = json!("cpu");
+        config["gpu_device"] = json!("Vulkan0");
+        assert_eq!(
+            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
+            "cpu"
+        );
+        config["backend"] = json!("vulkan");
+        assert_eq!(
+            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
+            "vulkan"
         );
     }
 
