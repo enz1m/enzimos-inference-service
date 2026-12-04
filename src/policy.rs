@@ -280,6 +280,37 @@ pub fn hardware() -> Value {
     json!({"cpu_model": cpu_model, "kernel_release": release, "driver_files": drivers, "allowed_cpus": allowed_cpus(), "worker_cpus": cpu_budget(None), "devices": devices})
 }
 
+pub(crate) fn file_identity(path: &Path) -> Option<Value> {
+    let m = fs::metadata(path).ok()?;
+    Some(json!([
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    ]))
+}
+
+pub(crate) fn vulkan_driver_identity() -> Value {
+    let mut files = Map::new();
+    for dir in ["/usr/lib", "/usr/lib/x86_64-linux-gnu"] {
+        for name in [
+            "libvulkan_intel.so",
+            "libvulkan_intel_hasvk.so",
+            "libvulkan_radeon.so",
+            "libvulkan_nouveau.so",
+            "libGLX_nvidia.so.0",
+            "libvulkan.so.1",
+        ] {
+            let path = Path::new(dir).join(name);
+            if let Some(id) = file_identity(&path) {
+                files.insert(path.to_string_lossy().into_owned(), id);
+            }
+        }
+    }
+    Value::Object(files)
+}
+
 fn alias(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -484,6 +515,19 @@ pub fn execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, 
         .and_then(Value::as_str)
         .unwrap_or("auto")
         .to_owned();
+    if backend == "auto"
+        && let Some(device) = config["gpu_device"].as_str()
+        && let Some(explicit) = BACKENDS
+            .into_iter()
+            .skip(1)
+            .find(|b| runtime_device(b, device))
+    {
+        if config["runtimes"].get(explicit).is_some() {
+            backend = explicit.into();
+        } else {
+            backend = "cpu".into();
+        }
+    }
     if backend == "auto" {
         if let Some((_, backend, profile)) = best(calibrated(config, model, hw, true)) {
             return Ok(
@@ -550,7 +594,11 @@ pub fn server_command(
         s("--batch-size"),
         s("256"),
         s("--ubatch-size"),
-        s("128"),
+        if options["ubatch_size"] == 32 {
+            s("32")
+        } else {
+            s("128")
+        },
         s("--cache-type-k"),
         s(cache),
         s("--cache-type-v"),
@@ -581,6 +629,9 @@ pub fn server_command(
                 .to_string()
         },
     ];
+    if options["load_mode"] == "none" {
+        args.extend([s("--load-mode"), s("none")]);
+    }
     if options.get("repack") == Some(&json!(false)) {
         args.push(s("--no-repack"));
     }
@@ -976,6 +1027,24 @@ pub(crate) mod tests {
         assert!(vulkan.ends_with(&["--device".to_owned(), "vulkan1".to_owned()]));
         let cuda = server_command(&config, "m", "cuda", Path::new("/e"), None, 2).unwrap();
         assert!(!cuda.iter().any(|arg| arg == "--device"));
+    }
+
+    #[test]
+    fn explicit_graphics_device_overrides_automatic_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        let server = config["runtimes"]["cpu"]["server"].clone();
+        config["runtimes"]["vulkan"] = json!({"server": server});
+        config["gpu_device"] = json!("Vulkan0");
+        assert_eq!(
+            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
+            "vulkan"
+        );
+        config["backend"] = json!("cpu");
+        assert_eq!(
+            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
+            "cpu"
+        );
     }
 
     #[test]

@@ -240,6 +240,16 @@ impl Delegated {
     }
 }
 
+/// Joins the already opened cgroup with an async-signal-safe write.
+#[allow(unsafe_code, reason = "Fork-child cgroup entry must precede exec.")]
+pub(crate) fn join_child(procs: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: the caller keeps the file descriptor open across fork.
+    if unsafe { libc::write(procs, b"0".as_ptr().cast(), 1) } != 1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// One worker leaf.
 #[derive(Debug, Clone)]
 pub struct Leaf {

@@ -45,10 +45,14 @@ fn main() -> ExitCode {
         }
         Err(_) => None,
     };
-    let Some(config) = config else {
+    let Some(mut config) = config else {
         eprintln!("inference: configuration unavailable");
         return ExitCode::FAILURE;
     };
+    enzimos_inference_service::models::adopt_vulkan(
+        &mut config,
+        std::path::Path::new(enzimos_inference_service::models::RUNTIMES),
+    );
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -63,7 +67,7 @@ fn main() -> ExitCode {
     runtime.block_on(async move {
         let socket = PathBuf::from(socket);
         // Create the supervisor leaf before spawning children for cgroup delegation.
-        let scheduler = Scheduler::new(scheduler::Config::installed(state));
+        let scheduler = Scheduler::new(scheduler::Config::installed(state.clone()));
         let ai_path = socket.with_file_name("ai.sock");
         let listener = match enzimos_inference_service::supervisor::bind(&socket) {
             Ok(listener) => listener,
@@ -92,6 +96,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        supervisor.set_qualification_state(state.as_deref());
         hook(&scheduler, Arc::downgrade(&supervisor));
         scheduler.set_legacy(Arc::downgrade(&supervisor));
         supervisor.set_idle_policy(Arc::downgrade(&scheduler));

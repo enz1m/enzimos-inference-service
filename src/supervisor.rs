@@ -87,6 +87,7 @@ pub struct Engine {
     child: Option<Child>,
     cache_key: Option<CacheKey>,
     preloaded: bool,
+    auto_vulkan_key: Option<String>,
 }
 
 struct CacheKey {
@@ -140,6 +141,7 @@ pub struct Supervisor {
     app_text_preempt: tokio::sync::Notify,
     /// Graphics devices the GPU runtimes report, listed once in the background.
     gpus: Arc<std::sync::OnceLock<Vec<policy::Gpu>>>,
+    auto_vulkan: Mutex<auto_vulkan::Store>,
 }
 
 const IDLE_MEMORY_RESERVE_MIB: f64 = 768.0;
@@ -168,9 +170,10 @@ use power_boost::Boost;
 mod process;
 use process::{driver_ram_mib, spawn};
 pub(crate) use process::{harden, rss_mib};
+pub(crate) mod app_chat;
+mod auto_vulkan;
 mod benchmark;
 mod speech;
-pub(crate) mod app_chat;
 mod writing_tools;
 
 /// Decrements the job count however the request ends, including cancellation.
@@ -227,7 +230,7 @@ impl Supervisor {
         let base = config.clone();
         let defaults = json!({"cpu_threads": config.get("cpu_threads").cloned().unwrap_or(Value::Null), "memory_mib": config.get("memory_mib").cloned().unwrap_or(json!(1900)),
             "idle_seconds": config.get("idle_seconds").cloned().unwrap_or_else(|| json!(60)), "context": config["context"].clone(),
-            "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"], "gpu_device": Value::Null});
+            "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"], "gpu_device": config["gpu_device"]});
         let checked = config.clone();
         let validate: preferences::Validate = Box::new(move |value| {
             if value.len() != PREFERENCE_KEYS.len()
@@ -310,6 +313,7 @@ impl Supervisor {
             idle_policy: Mutex::new(std::sync::Weak::new()),
             app_text_preempt: tokio::sync::Notify::new(),
             gpus,
+            auto_vulkan: Mutex::default(),
         }))
     }
 
@@ -342,6 +346,7 @@ impl Supervisor {
         let child = engine.child.take();
         engine.cache_key = None;
         engine.preloaded = false;
+        engine.auto_vulkan_key = None;
         {
             let mut state = self.state.lock().unwrap();
             state.pid = None;
@@ -384,7 +389,7 @@ impl Supervisor {
 
     /// Load `model`, falling back from a GPU backend to CPU if it cannot start.
     pub async fn start(&self, engine: &mut Engine, model: &str) -> Result<(), Failure> {
-        self.start_on(engine, model, None).await
+        self.start_inner(engine, model, None, true).await
     }
 
     async fn start_on(
@@ -393,20 +398,43 @@ impl Supervisor {
         model: &str,
         runtime: Option<&str>,
     ) -> Result<(), Failure> {
+        self.start_inner(engine, model, runtime, false).await
+    }
+
+    async fn start_inner(
+        &self,
+        engine: &mut Engine,
+        model: &str,
+        runtime: Option<&str>,
+        qualify: bool,
+    ) -> Result<(), Failure> {
         let alive = engine
             .child
             .as_mut()
             .is_some_and(|c| c.try_wait().ok().flatten().is_none());
-        if runtime.is_none() && alive && self.state.lock().unwrap().loaded.as_deref() == Some(model)
+        if runtime.is_none()
+            && alive
+            && !(qualify && engine.preloaded && self.auto_vulkan_candidate(model))
+            && self.state.lock().unwrap().loaded.as_deref() == Some(model)
         {
             return Ok(());
+        }
+        let worker_failed = {
+            let state = self.state.lock().unwrap();
+            (!alive && state.pid.is_some())
+                || state.failure.as_deref() == Some(MEMORY_BUDGET_EXCEEDED)
+        };
+        if worker_failed {
+            self.reject_automatic_worker(
+                engine,
+                "qualified Vulkan worker exited or exceeded budget",
+            );
         }
         self.stop(engine).await;
         let (mut config, hw, memory_constrained) = {
             let s = self.state.lock().unwrap();
             let mut config = s.config.clone();
-            let memory_constrained =
-                s.worker_memory_mib() < policy::memory_mib(&config);
+            let memory_constrained = s.worker_memory_mib() < policy::memory_mib(&config);
             if let Some(budget) = s.app_text_memory_mib {
                 config["memory_mib"] = json!(budget);
             }
@@ -426,13 +454,24 @@ impl Supervisor {
         if let Some(runtime) = runtime {
             config["backend"] = json!(runtime);
         }
-        let plan = execution_plan(&config, model, &hw).map_err(bad)?;
+        let mut plan = execution_plan(&config, model, &hw).map_err(bad)?;
+        if memory_constrained && plan["backend"] == "cpu" && plan["repack"] != false {
+            plan["repack"] = json!(false);
+            plan["calibrated"] = json!(false);
+        }
+        if qualify
+            && plan["backend"] == "cpu"
+            && self
+                .try_auto_vulkan(engine, model, &config, &hw, &plan)
+                .await
+        {
+            return Ok(());
+        }
         let selected = plan["backend"].as_str().unwrap_or("cpu").to_owned();
         let mut candidates = vec![selected.clone()];
         if selected != "cpu" && runtime.is_none() {
             candidates.push("cpu".into());
         }
-        let cpus = self.worker_cpus();
         let mut load_error = None;
         for backend in candidates {
             let mut profile = if backend == selected {
@@ -440,6 +479,7 @@ impl Supervisor {
             } else {
                 let mut cpu_only = config.clone();
                 cpu_only["backend"] = json!("auto");
+                cpu_only["gpu_device"] = Value::Null;
                 cpu_only["calibration"] = json!(
                     config["calibration"]
                         .as_array()
@@ -456,93 +496,120 @@ impl Supervisor {
                 profile["repack"] = json!(false);
                 profile["calibrated"] = json!(false);
             }
+            match self
+                .launch_text(engine, model, &config, &profile, None)
+                .await
             {
-                let mut s = self.state.lock().unwrap();
-                s.failure = None;
-                s.backend = Some(backend.clone());
-                s.profile = profile.clone();
+                Ok(()) => return Ok(()),
+                Err(error) => load_error = Some(error),
             }
-            let args = server_command(
-                &config,
-                model,
-                &backend,
-                &self.engine_socket(),
-                Some(&profile),
-                cpus.len(),
-            )
-            .map_err(bad)?;
-            let mut env = [
-                "PATH",
-                "LANG",
-                "LC_ALL",
-                "LD_LIBRARY_PATH",
-                "HOME",
-                "XDG_RUNTIME_DIR",
-            ]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
-            .collect::<Vec<_>>();
-            for (k, v) in config["runtimes"][&backend]["environment"]
-                .as_object()
-                .into_iter()
-                .flatten()
-            {
-                env.push((k.clone(), v.as_str().unwrap_or_default().to_owned()));
-            }
-            let threads = cpus.len().to_string();
-            env.extend([
-                ("OMP_NUM_THREADS".into(), threads.clone()),
-                ("GGML_VK_DISABLE_F16".into(), "0".into()),
-                ("OMP_WAIT_POLICY".into(), "PASSIVE".into()),
-                ("MKL_NUM_THREADS".into(), threads),
-                ("MESA_SHADER_CACHE_MAX_SIZE".into(), "256M".into()),
-            ]);
-            // The runtime directory is RAM charged to this service and wiped at
-            // every stop; keep the GPU shader cache on disk or not at all.
-            match std::env::var_os("STATE_DIRECTORY") {
-                Some(state) => env.push((
-                    "XDG_CACHE_HOME".into(),
-                    Path::new(&state)
-                        .join("shader-cache")
-                        .to_string_lossy()
-                        .into_owned(),
-                )),
-                None => env.push(("MESA_SHADER_CACHE_DISABLE".into(), "true".into())),
-            }
-            let mut child = spawn(&args, &env, cpus.clone(), Stdio::null(), None, true)
-                .map_err(|_| unavailable("runtime could not start"))?;
-            let diagnostic = child
-                .stderr
-                .take()
-                .map(|stderr| tokio::spawn(process::model_load_error(stderr)));
-            self.state.lock().unwrap().pid = child.id();
-            engine.child = Some(child);
-            self.started.notify_one();
-            let deadline = Instant::now() + Duration::from_secs(120);
-            while Instant::now() < deadline
-                && engine
-                    .child
-                    .as_mut()
-                    .is_some_and(|c| c.try_wait().ok().flatten().is_none())
-                && self.state.lock().unwrap().pid.is_some()
-            {
-                if self.engine_socket().exists() && self.healthy().await {
-                    self.state.lock().unwrap().loaded = Some(model.into());
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-            self.stop(engine).await;
-            load_error = if let Some(diagnostic) = diagnostic {
-                tokio::time::timeout(Duration::from_millis(250), diagnostic)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-            } else {
-                None
-            };
         }
+        Err(load_error.unwrap_or_else(|| unavailable("runtime unavailable")))
+    }
+
+    async fn launch_text(
+        &self,
+        engine: &mut Engine,
+        model: &str,
+        config: &Value,
+        profile: &Value,
+        leaf: Option<&crate::scheduler::cgroup::Leaf>,
+    ) -> Result<(), Failure> {
+        let backend = profile["backend"]
+            .as_str()
+            .ok_or_else(|| bad("runtime unavailable"))?;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.failure = None;
+            s.backend = Some(backend.to_owned());
+            s.profile = profile.clone();
+        }
+        let cpus = self.worker_cpus();
+        let args = server_command(
+            config,
+            model,
+            backend,
+            &self.engine_socket(),
+            Some(profile),
+            cpus.len(),
+        )
+        .map_err(bad)?;
+        let mut env = [
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "LD_LIBRARY_PATH",
+            "HOME",
+            "XDG_RUNTIME_DIR",
+        ]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect::<Vec<_>>();
+        for (k, v) in config["runtimes"][backend]["environment"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            env.push((k.clone(), v.as_str().unwrap_or_default().to_owned()));
+        }
+        let threads = cpus.len().to_string();
+        env.extend([
+            ("OMP_NUM_THREADS".into(), threads.clone()),
+            ("GGML_VK_DISABLE_F16".into(), "0".into()),
+            ("OMP_WAIT_POLICY".into(), "PASSIVE".into()),
+            ("MKL_NUM_THREADS".into(), threads),
+            ("MESA_SHADER_CACHE_MAX_SIZE".into(), "256M".into()),
+        ]);
+        // The runtime directory is RAM charged to this service and wiped at
+        // every stop; keep the GPU shader cache on disk or not at all.
+        match std::env::var_os("STATE_DIRECTORY") {
+            Some(state) => env.push((
+                "XDG_CACHE_HOME".into(),
+                Path::new(&state)
+                    .join("shader-cache")
+                    .to_string_lossy()
+                    .into_owned(),
+            )),
+            None => env.push(("MESA_SHADER_CACHE_DISABLE".into(), "true".into())),
+        }
+        let mut child = spawn(&args, &env, cpus, Stdio::null(), None, true, leaf)
+            .map_err(|_| unavailable("runtime could not start"))?;
+        let diagnostic = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(process::model_load_error(stderr)));
+        self.state.lock().unwrap().pid = child.id();
+        engine.child = Some(child);
+        self.started.notify_one();
+        let deadline = Instant::now()
+            + if leaf.is_some() {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(120)
+            };
+        while Instant::now() < deadline
+            && engine
+                .child
+                .as_mut()
+                .is_some_and(|c| c.try_wait().ok().flatten().is_none())
+            && self.state.lock().unwrap().pid.is_some()
+        {
+            if self.engine_socket().exists() && self.healthy().await {
+                self.state.lock().unwrap().loaded = Some(model.into());
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        self.stop(engine).await;
+        let load_error = if let Some(diagnostic) = diagnostic {
+            tokio::time::timeout(Duration::from_millis(250), diagnostic)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        } else {
+            None
+        };
         let failure = self.state.lock().unwrap().failure.clone();
         Err(load_error.map_or_else(
             || inference_failure(failure, "runtime could not load model within budget"),
@@ -630,7 +697,7 @@ impl Supervisor {
             supervisor: self,
             armed: true,
         };
-        self.start(&mut engine, &model).await?;
+        self.start_on(&mut engine, &model, None).await?;
         abort.armed = false;
         let prefix_requested = prefix.is_some();
         let mut prefetched = false;
@@ -717,57 +784,72 @@ impl Supervisor {
             }
             body.insert("cache_prompt".into(), json!(reuse));
         }
-        let relay = async {
-            let mut native = UnixStream::connect(self.engine_socket())
-                .await
-                .map_err(|_| unavailable("runtime unavailable"))?;
-            native
-                .write_all(&http::post(path, "localhost", &[], &Value::Object(body)))
-                .await
-                .map_err(|_| unavailable("runtime unavailable"))?;
-            const OK: &[u8] = b"HTTP/1.1 200 ";
-            let mut status = Vec::with_capacity(OK.len());
-            let mut total = 0usize;
-            let mut chunk = vec![0u8; 65536];
-            loop {
-                let n = tokio::time::timeout(Duration::from_secs(600), native.read(&mut chunk))
+        let mut body = Value::Object(body);
+        let mut allow_retry = true;
+        loop {
+            let relay = async {
+                let mut native = UnixStream::connect(self.engine_socket())
                     .await
-                    .map_err(|_| unavailable("runtime timed out"))?
                     .map_err(|_| unavailable("runtime unavailable"))?;
-                if n == 0 {
-                    break;
-                }
-                let prefix = n.min(OK.len() - status.len());
-                status.extend_from_slice(&chunk[..prefix]);
-                total += n;
-                if total > 4 * 1024 * 1024 {
-                    return Err(unavailable("runtime response exceeds limit"));
-                }
-                *started = true;
-                writer
-                    .write_all(&chunk[..n])
+                native
+                    .write_all(&http::post(path, "localhost", &[], &body))
                     .await
-                    .map_err(|_| Failure::Closed)?;
-            }
-            if total == 0 {
-                let failure = self.state.lock().unwrap().failure.clone();
-                return Err(inference_failure(failure, "runtime exited before response"));
-            }
-            Ok(status == OK)
-        }
-        .await;
-        drop(_boost);
-        match relay {
-            Ok(accepted) => {
-                if accepted && path != "/tokenize" {
-                    engine.cache_key = key;
+                    .map_err(|_| unavailable("runtime unavailable"))?;
+                const OK: &[u8] = b"HTTP/1.1 200 ";
+                let mut status = Vec::with_capacity(OK.len());
+                let mut total = 0usize;
+                let mut chunk = vec![0u8; 65536];
+                loop {
+                    let n = tokio::time::timeout(Duration::from_secs(600), native.read(&mut chunk))
+                        .await
+                        .map_err(|_| unavailable("runtime timed out"))?
+                        .map_err(|_| unavailable("runtime unavailable"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let prefix = n.min(OK.len() - status.len());
+                    status.extend_from_slice(&chunk[..prefix]);
+                    total += n;
+                    if total > 4 * 1024 * 1024 {
+                        return Err(unavailable("runtime response exceeds limit"));
+                    }
+                    *started = true;
+                    writer
+                        .write_all(&chunk[..n])
+                        .await
+                        .map_err(|_| Failure::Closed)?;
                 }
-                Ok(None)
+                if total == 0 {
+                    let failure = self.state.lock().unwrap().failure.clone();
+                    return Err(inference_failure(failure, "runtime exited before response"));
+                }
+                Ok(status == OK)
             }
-            Err(Failure::Closed) => Err(Failure::Closed),
-            Err(failure) => {
-                self.stop(&mut engine).await;
-                Err(failure)
+            .await;
+            match relay {
+                Ok(accepted) => {
+                    if accepted && path != "/tokenize" {
+                        engine.cache_key = key;
+                    }
+                    return Ok(None);
+                }
+                Err(Failure::Closed) => return Err(Failure::Closed),
+                Err(failure) => {
+                    let retry = !*started && engine.auto_vulkan_key.is_some() && allow_retry;
+                    self.reject_automatic_worker(
+                        &mut engine,
+                        "qualified Vulkan worker failed a request",
+                    );
+                    self.stop(&mut engine).await;
+                    if !retry {
+                        return Err(failure);
+                    }
+                    allow_retry = false;
+                    abort.armed = true;
+                    self.start(&mut engine, &model).await?;
+                    abort.armed = false;
+                    body["cache_prompt"] = json!(false);
+                }
             }
         }
     }
@@ -853,6 +935,7 @@ impl Supervisor {
                 input,
                 plan.output(&scratch).as_deref(),
                 false,
+                None,
             )
             .map_err(|_| unavailable("speech runtime could not start"))?;
             {
@@ -946,6 +1029,10 @@ impl Supervisor {
             if over {
                 self.kill_worker();
                 if let Ok(mut engine) = self.engine.try_lock() {
+                    self.reject_automatic_worker(
+                        &mut engine,
+                        "qualified Vulkan worker exceeded budget",
+                    );
                     self.stop(&mut engine).await;
                 }
             } else if let Ok(mut engine) = self.engine.try_lock() {

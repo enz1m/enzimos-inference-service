@@ -54,6 +54,7 @@ pub(super) fn spawn(
     input: Stdio,
     output: Option<&Path>,
     capture_errors: bool,
+    leaf: Option<&crate::scheduler::cgroup::Leaf>,
 ) -> std::io::Result<Child> {
     let stdout = match output {
         Some(path) => {
@@ -81,7 +82,20 @@ pub(super) fn spawn(
             Stdio::null()
         })
         .kill_on_drop(true);
-    unsafe { command.pre_exec(harden(cpus, libc::getpid())) };
+    let procs = leaf
+        .map(crate::scheduler::cgroup::Leaf::procs)
+        .transpose()?;
+    // The child joins the bounded leaf before the runtime can allocate.
+    unsafe {
+        let mut harden = harden(cpus, libc::getpid());
+        command.pre_exec(move || {
+            if let Some(procs) = &procs {
+                use std::os::fd::AsRawFd as _;
+                crate::scheduler::cgroup::join_child(procs.as_raw_fd())?;
+            }
+            harden()
+        })
+    };
     command.spawn()
 }
 

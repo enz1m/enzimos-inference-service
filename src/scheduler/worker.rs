@@ -81,10 +81,7 @@ fn child_setup(fd: i32, procs: Option<i32>) -> std::io::Result<()> {
     unsafe {
         // Join the cgroup before dup2 can replace its descriptor.
         if let Some(procs) = procs {
-            // "0" moves the writing process: the worker joins its leaf before exec.
-            if libc::write(procs, b"0".as_ptr().cast(), 1) != 1 {
-                return Err(std::io::Error::last_os_error());
-            }
+            super::cgroup::join_child(procs)?;
         }
         if fd == 3 {
             let flags = libc::fcntl(3, libc::F_GETFD);

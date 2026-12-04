@@ -382,6 +382,16 @@ impl Scheduler {
     }
 
     fn snapshot_with_dictation(&self, inner: &Inner, reserve_inactive: bool) -> Snapshot {
+        let chat = lock(&self.chat).as_ref().map_or(0, |h| h().reserved_mib);
+        self.snapshot_with_reservation(inner, reserve_inactive, chat)
+    }
+
+    fn snapshot_with_reservation(
+        &self,
+        inner: &Inner,
+        reserve_inactive: bool,
+        chat: u64,
+    ) -> Snapshot {
         let headroom = self
             .own_cgroup()
             .and_then(|p| cgroup::headroom(&self.cfg.paths.cgroup_root, &p).mib);
@@ -391,13 +401,47 @@ impl Scheduler {
             .filter(|l| l.state != LaneState::Idle)
             .map(|l| l.expected_peak_mib.saturating_sub(l.resident_mib()))
             .sum();
-        let chat = lock(&self.chat).as_ref().map_or(0, |h| h().reserved_mib);
         Snapshot {
             cgroup_headroom_mib: headroom,
             host_available_mib: self.cfg.paths.mem_available_mib(),
             psi_some_avg10: self.cfg.paths.psi(),
             reserved_mib: lanes + chat + self.dictation_reserve_mib(reserve_inactive),
         }
+    }
+
+    pub(crate) fn chat_qualification_leaf(&self, lane: &str, budget: u64) -> Option<cgroup::Leaf> {
+        // The text lock is held and the previous worker has exited. Use the
+        // new worker's full budget once and keep other services' reservations.
+        let snapshot = self.snapshot_with_reservation(
+            &lock(&self.inner),
+            self.app_text_active
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+        );
+        if snapshot.psi_some_avg10.is_none()
+            || snapshot.host_available_mib.is_none()
+            || snapshot.cgroup_headroom_mib.is_none()
+            || snapshot.under_pressure()
+            || snapshot.available_mib() < budget
+        {
+            return None;
+        }
+        let leaf = self.delegated.as_ref()?.worker_leaf(lane, budget).ok()?;
+        let swap = std::fs::read_to_string(leaf.dir.join("memory.swap.max")).ok()?;
+        (swap.trim() == "0").then_some(leaf)
+    }
+
+    pub(crate) fn chat_qualification_under_pressure(&self) -> bool {
+        !self
+            .cfg
+            .paths
+            .psi()
+            .is_some_and(|psi| psi <= admission::PSI_ADMIT_MAX)
+            || !self
+                .cfg
+                .paths
+                .mem_available_mib()
+                .is_some_and(|mib| mib >= admission::HOST_RESERVE_MIB)
     }
 
     fn expected_peak(inner: &Inner, model: &Model) -> u64 {

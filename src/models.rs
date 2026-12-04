@@ -362,6 +362,20 @@ pub fn fresh_config(runtimes: &Path) -> Value {
     config
 }
 
+/// Makes an installed Vulkan runtime available to existing model registries.
+pub fn adopt_vulkan(config: &mut Value, runtimes: &Path) {
+    let path = runtimes.join("vulkan/llama-server");
+    if let Some(registered) = config["runtimes"].as_object_mut()
+        && !registered.contains_key("vulkan")
+        && path.is_file()
+    {
+        registered.insert(
+            "vulkan".into(),
+            json!({"server": path, "revision": "installed"}),
+        );
+    }
+}
+
 /// sherpa-onnx's offline recogniser, under the runtimes.
 pub const ONNX_RUNTIME: &str = "speech-onnx/sherpa-onnx-offline";
 
