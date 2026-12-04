@@ -91,12 +91,10 @@ impl Supervisor {
         }
         // Retire the Assistant's process before measuring memory for a fresh worker.
         self.stop(&mut engine).await;
-        let (_reservation, _job) = scheduler.admit_app_text(
-            capability,
-            limit_mib,
-            weights_mib,
-            |budget| self.admit_with_budget(Some(budget)).map_err(|()| busy()),
-        )?;
+        let (_reservation, _job) =
+            scheduler.admit_app_text(capability, limit_mib, weights_mib, |budget| {
+                self.admit_with_budget(Some(budget)).map_err(|()| busy())
+            })?;
         let mut abort = Abort {
             supervisor: self,
             armed: true,
@@ -114,12 +112,16 @@ impl Supervisor {
                 }
                 _ => Failure::internal("worker-crashed"),
             })?;
+            let body = Value::Object(body);
+            self.ensure_request_context(&mut engine, &model, PATH, &body)
+                .await
+                .map_err(|_| Failure::internal("worker-crashed"))?;
             let _ = out.send(Frame::new(Message::Progress {
                 id,
                 phase: Phase::Running,
                 fraction: -1.0,
             }));
-            let result = stream(self.engine_socket(), Value::Object(body)).await;
+            let result = stream(self.engine_socket(), body).await;
             self.stop(&mut engine).await;
             let out_of_memory = self
                 .state

@@ -88,6 +88,8 @@ pub struct Engine {
     cache_key: Option<CacheKey>,
     preloaded: bool,
     auto_vulkan_key: Option<String>,
+    compact_context: Option<u64>,
+    context_fallback: bool,
 }
 
 struct CacheKey {
@@ -347,6 +349,8 @@ impl Supervisor {
         engine.cache_key = None;
         engine.preloaded = false;
         engine.auto_vulkan_key = None;
+        engine.compact_context = None;
+        engine.context_fallback = false;
         {
             let mut state = self.state.lock().unwrap();
             state.pid = None;
@@ -414,7 +418,9 @@ impl Supervisor {
             .is_some_and(|c| c.try_wait().ok().flatten().is_none());
         if runtime.is_none()
             && alive
-            && !(qualify && engine.preloaded && self.auto_vulkan_candidate(model))
+            && !(qualify
+                && (engine.context_fallback
+                    || (engine.preloaded && self.auto_vulkan_candidate(model))))
             && self.state.lock().unwrap().loaded.as_deref() == Some(model)
         {
             return Ok(());
@@ -754,13 +760,16 @@ impl Supervisor {
         };
         self.start(&mut engine, &model).await?;
         let mut abort = abort;
+        let mut body = Value::Object(body);
+        self.ensure_request_context(&mut engine, &model, path, &body)
+            .await?;
         abort.armed = false;
         engine.preloaded = false;
         let key = match path {
             "/tokenize" => None,
             _ => session.map(|session| CacheKey {
                 session: Some(session),
-                prefix: static_prefix(path, &body),
+                prefix: static_prefix(path, body.as_object().unwrap()),
             }),
         };
         let _boost = (path != "/tokenize").then(Boost::while_processing);
@@ -782,9 +791,8 @@ impl Supervisor {
                         .is_ok_and(|result| result.is_ok());
                 }
             }
-            body.insert("cache_prompt".into(), json!(reuse));
+            body["cache_prompt"] = json!(reuse);
         }
-        let mut body = Value::Object(body);
         let mut allow_retry = true;
         loop {
             let relay = async {

@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, Write};
 
 const MARGIN_MIB: u64 = 64;
+const DEFAULT_VULKAN_CONTEXT: u64 = 8192;
+const COMPACT_VULKAN_CONTEXT: u64 = 4096;
+const WORKER_HEADROOM: &str = "worker has insufficient memory headroom";
+const WORKER_OOM: &str = "worker exceeded its memory limit";
 const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROMPT_TOKENS: usize = 256;
 const OUTPUT_TOKENS: u64 = 16;
@@ -33,10 +37,14 @@ impl Measurement {
 #[serde(tag = "result", rename_all = "snake_case")]
 enum Outcome {
     Qualified {
+        #[serde(default)]
+        context: u64,
         cpu: Measurement,
         vulkan: Measurement,
     },
     Slower {
+        #[serde(default)]
+        context: u64,
         cpu: Measurement,
         vulkan: Measurement,
     },
@@ -121,11 +129,49 @@ fn key(config: &Value, hw: &Value, model: &str, cpu: &Value, vulkan: &Value) -> 
         ]))
     };
     Some(policy::fingerprint(&json!({
-        "schema": 1, "hardware": hw, "vulkan_drivers": policy::vulkan_driver_identity(),
+        "schema": 2, "hardware": hw, "vulkan_drivers": policy::vulkan_driver_identity(),
         "weights": config["models"][model]["sha256"], "budget": policy::memory_mib(config),
         "context": policy::context_for_model(config, model),
         "cpu": [runtime("cpu")?, cpu], "vulkan": [runtime("vulkan")?, vulkan],
     })))
+}
+
+fn compact_retry(config: &Value, full_context: u64, reason: &str) -> bool {
+    config["context"].is_null()
+        && full_context == DEFAULT_VULKAN_CONTEXT
+        && matches!(reason, WORKER_HEADROOM | WORKER_OOM)
+}
+
+fn context_fits(input: u64, output: u64, context: u64) -> bool {
+    input.saturating_add(output) < context
+}
+
+async fn input_tokens(socket: &Path, path: &str, body: &Value) -> Option<u64> {
+    if path == "/v1/chat/completions" {
+        return native_request(socket, "/v1/chat/completions/input_tokens", body)
+            .await
+            .ok()?["input_tokens"]
+            .as_u64();
+    }
+    let prompt = &body["prompt"];
+    // A flat integer array is already tokenized. Other arrays can encode
+    // mixed or batched prompts and use the full-context worker.
+    if let Some(tokens) = prompt.as_array() {
+        return tokens
+            .iter()
+            .all(Value::is_u64)
+            .then_some(tokens.len() as u64);
+    }
+    let reply = native_request(
+        socket,
+        "/tokenize",
+        &json!({
+            "content": prompt.as_str()?, "add_special": true, "parse_special": true,
+        }),
+    )
+    .await
+    .ok()?;
+    Some(reply["tokens"].as_array()?.len() as u64)
 }
 
 fn timings(reply: &Value) -> Option<(f64, f64)> {
@@ -235,7 +281,7 @@ impl<'a> Memory<'a> {
             self.total = self.total.max(rss_mib(pid) + driver);
         }
         if self.leaf.oom_kills() != self.oom_kills {
-            return Err("worker exceeded its memory limit");
+            return Err(WORKER_OOM);
         }
         Ok(())
     }
@@ -280,21 +326,38 @@ impl Supervisor {
         let Some(key) = key(config, hw, model, cpu, &vulkan) else {
             return false;
         };
+        let full_context = policy::context_for_model(config, model);
         let cached = self.auto_vulkan.lock().unwrap().get(&key);
+        let mut gpu_config = config.clone();
         let outcome = match cached {
             Some(Outcome::Qualified {
+                context,
                 cpu,
                 vulkan: result,
-            }) if result.peak_mib + MARGIN_MIB as f64 <= budget as f64 => {
+            }) if (context == full_context
+                || (context == COMPACT_VULKAN_CONTEXT
+                    && compact_retry(config, full_context, WORKER_HEADROOM)))
+                && result.peak_mib + MARGIN_MIB as f64 <= budget as f64 =>
+            {
                 let Some(leaf) = scheduler.chat_qualification_leaf("chat-auto-vulkan", budget)
                 else {
                     return false;
                 };
+                gpu_config["context"] = json!(context);
                 match self
-                    .check_worker(engine, model, config, &vulkan, &scheduler, &leaf, false)
+                    .check_worker(
+                        engine,
+                        model,
+                        &gpu_config,
+                        &vulkan,
+                        &scheduler,
+                        &leaf,
+                        false,
+                    )
                     .await
                 {
                     Ok(_) => Outcome::Qualified {
+                        context,
                         cpu,
                         vulkan: result,
                     },
@@ -313,23 +376,26 @@ impl Supervisor {
                     .await;
                 self.stop(engine).await;
                 let measured = match cpu {
-                    Ok(cpu) => {
-                        let Some(leaf) =
-                            scheduler.chat_qualification_leaf("chat-auto-vulkan", budget)
-                        else {
-                            return false;
-                        };
-                        self.check_worker(engine, model, config, &vulkan, &scheduler, &leaf, true)
-                            .await
-                            .map(|gpu| (cpu, gpu))
-                    }
+                    Ok(cpu) => self
+                        .qualify_gpu_context(engine, model, config, &vulkan, &scheduler)
+                        .await
+                        .map(|result| result.map(|(context, gpu)| (context, cpu, gpu))),
                     Err(reason) => Err(reason),
                 };
                 match measured {
-                    Ok((cpu, vulkan)) if vulkan.score() < cpu.score() * 0.9 => {
-                        Outcome::Qualified { cpu, vulkan }
+                    Ok(Some((context, cpu, vulkan))) if vulkan.score() < cpu.score() * 0.9 => {
+                        Outcome::Qualified {
+                            context,
+                            cpu,
+                            vulkan,
+                        }
                     }
-                    Ok((cpu, vulkan)) => Outcome::Slower { cpu, vulkan },
+                    Ok(Some((context, cpu, vulkan))) => Outcome::Slower {
+                        context,
+                        cpu,
+                        vulkan,
+                    },
+                    Ok(None) => return false,
                     Err(reason) => Outcome::Failed {
                         reason: reason.into(),
                     },
@@ -337,7 +403,9 @@ impl Supervisor {
             }
         };
         let qualified = matches!(outcome, Outcome::Qualified { .. });
-        if qualified {
+        if let Outcome::Qualified { context, .. } = &outcome {
+            vulkan["context"] = json!(context);
+            engine.compact_context = (*context < full_context).then_some(*context);
             vulkan["calibrated"] = json!(true);
             vulkan["qualification"] = json!("automatic");
             self.state.lock().unwrap().profile = vulkan;
@@ -349,6 +417,39 @@ impl Supervisor {
             self.auto_vulkan.lock().unwrap().record(key, outcome);
         }
         qualified
+    }
+
+    async fn qualify_gpu_context(
+        &self,
+        engine: &mut Engine,
+        model: &str,
+        config: &Value,
+        profile: &Value,
+        scheduler: &Scheduler,
+    ) -> Result<Option<(u64, Measurement)>, &'static str> {
+        let budget = policy::memory_mib(config) as u64;
+        let full_context = policy::context_for_model(config, model);
+        let Some(leaf) = scheduler.chat_qualification_leaf("chat-auto-vulkan", budget) else {
+            return Ok(None);
+        };
+        let first = self
+            .check_worker(engine, model, config, profile, scheduler, &leaf, true)
+            .await;
+        if !first
+            .as_ref()
+            .is_err_and(|reason| compact_retry(config, full_context, reason))
+        {
+            return first.map(|measurement| Some((full_context, measurement)));
+        }
+        self.stop(engine).await;
+        let Some(leaf) = scheduler.chat_qualification_leaf("chat-auto-vulkan", budget) else {
+            return Ok(None);
+        };
+        let mut compact = config.clone();
+        compact["context"] = json!(COMPACT_VULKAN_CONTEXT);
+        self.check_worker(engine, model, &compact, profile, scheduler, &leaf, true)
+            .await
+            .map(|measurement| Some((COMPACT_VULKAN_CONTEXT, measurement)))
     }
 
     async fn check_worker(
@@ -366,10 +467,19 @@ impl Supervisor {
         let gpu = profile["backend"] == "vulkan";
         let margin = if gpu { MARGIN_MIB as f64 } else { 0.0 };
         let limit = policy::memory_mib(config) - margin;
+        let memory_oom = memory.oom_kills;
         let work = async {
             self.launch_text(engine, model, config, profile, Some(leaf))
                 .await
-                .map_err(|_| "calibration worker could not load")?;
+                .map_err(|error| {
+                    if leaf.oom_kills() != memory_oom
+                        || matches!(error, Failure::ModelLoad("model-out-of-memory"))
+                    {
+                        WORKER_OOM
+                    } else {
+                        "calibration worker could not load"
+                    }
+                })?;
             if benchmark {
                 workload(&socket).await
             } else {
@@ -379,7 +489,7 @@ impl Supervisor {
         let check_memory = |memory: &mut Memory<'_>| {
             memory.sample(self.state.lock().unwrap().pid)?;
             if memory.total > limit {
-                return Err("worker has insufficient memory headroom");
+                return Err(WORKER_HEADROOM);
             }
             if scheduler.chat_qualification_under_pressure() {
                 return Err("host memory pressure during calibration");
@@ -413,6 +523,39 @@ impl Supervisor {
         })
     }
 
+    pub(super) async fn ensure_request_context(
+        &self,
+        engine: &mut Engine,
+        model: &str,
+        path: &str,
+        body: &Value,
+    ) -> Result<(), Failure> {
+        let Some(context) = engine.compact_context else {
+            return Ok(());
+        };
+        let output = match path {
+            "/v1/chat/completions" => body["max_tokens"].as_u64(),
+            "/completion" => body["n_predict"].as_u64(),
+            _ => return Ok(()),
+        };
+        let socket = self.engine_socket();
+        let input = tokio::time::timeout(Duration::from_secs(2), input_tokens(&socket, path, body))
+            .await
+            .ok()
+            .flatten();
+        if input
+            .zip(output)
+            .is_some_and(|(input, output)| context_fits(input, output, context))
+        {
+            return Ok(());
+        }
+        // Keep the prompt intact and let the full-context runtime apply its
+        // normal size error if the request also exceeds that context.
+        self.start_on(engine, model, Some("cpu")).await?;
+        engine.context_fallback = true;
+        Ok(())
+    }
+
     pub(super) fn reject_automatic_worker(&self, engine: &mut Engine, reason: &str) {
         if let Some(key) = engine.auto_vulkan_key.take() {
             self.auto_vulkan.lock().unwrap().record(
@@ -429,6 +572,81 @@ impl Supervisor {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn short_context_retries_only_an_automatic_8k_memory_failure() {
+        let config = json!({});
+        for reason in [WORKER_HEADROOM, WORKER_OOM] {
+            assert!(compact_retry(&config, 8192, reason));
+            assert!(!compact_retry(&config, 4096, reason));
+            assert!(!compact_retry(&json!({"context":8192}), 8192, reason));
+        }
+        for reason in [
+            "incorrect calibration answer",
+            "host memory pressure during calibration",
+            "calibration timed out",
+        ] {
+            assert!(!compact_retry(&config, 8192, reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_context_counts_chat_and_reserves_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native");
+        let listener = UnixListener::bind(&path).unwrap();
+        let native = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let length = client.read(&mut request).await.unwrap();
+            let request = std::str::from_utf8(&request[..length]).unwrap();
+            assert!(request.starts_with("POST /v1/chat/completions/input_tokens HTTP/1.1\r\n"));
+            let body = r#"{"input_tokens":4000}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(response.as_bytes()).await.unwrap();
+        });
+        let input = input_tokens(&path, "/v1/chat/completions", &json!({"messages":[]}))
+            .await
+            .unwrap();
+        native.await.unwrap();
+        assert!(context_fits(input, 95, 4096));
+        assert!(!context_fits(input, 96, 4096));
+        assert!(!context_fits(u64::MAX, 1, 4096));
+        assert_eq!(
+            input_tokens(&path, "/completion", &json!({"prompt":[1,2,3]})).await,
+            Some(3)
+        );
+        assert_eq!(
+            input_tokens(&path, "/completion", &json!({"prompt":[[1,2],[3]]})).await,
+            None
+        );
+    }
+
+    #[test]
+    fn restores_the_selected_compact_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = Some(directory.path());
+        let measurement = Measurement {
+            prompt_ms: 1.0,
+            generation_ms: 1.0,
+            peak_mib: 1.0,
+        };
+        Store::open(path).record(
+            "fingerprint".into(),
+            Outcome::Qualified {
+                context: 4096,
+                cpu: measurement.clone(),
+                vulkan: measurement,
+            },
+        );
+        assert!(matches!(
+            Store::open(path).get("fingerprint"),
+            Some(Outcome::Qualified { context: 4096, .. })
+        ));
+    }
 
     #[test]
     fn remembers_failures_privately_for_each_fingerprint() {

@@ -137,6 +137,19 @@ fixture runtime. They do not download models or establish native CPU/GPU model
 quality, speed or memory qualification. Test installed runtimes and cgroup policy
 in a disposable guest before deploying the sample units.
 
+## Automatic Vulkan context
+
+When an automatic 8,192-token Vulkan qualification runs out of worker memory
+headroom, the supervisor makes one attempt at 4,096 tokens under the same cap.
+It records the winning context with the qualification measurements. Explicit
+context and backend choices take precedence.
+
+For a qualified 4,096-token fallback profile, the supervisor asks the native
+runtime for the templated chat input size or tokenizes the raw prompt. If the
+prompt and requested answer cannot fit, or the size is unavailable, the
+full-context CPU worker handles the original request. The runtime's usual
+context error applies beyond the full context.
+
 ## Opt-in CPU calibration
 
 `enzimos-inference-calibrate` measures a registered local text model using an
