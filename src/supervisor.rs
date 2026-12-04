@@ -148,7 +148,7 @@ pub struct Supervisor {
     gpus: Arc<std::sync::OnceLock<Vec<policy::Gpu>>>,
     auto_vulkan: Mutex<auto_vulkan::Store>,
     openvino_devices: std::sync::RwLock<Option<openvino::DeviceProbe>>,
-    acceleration_hardware: std::sync::OnceLock<Vec<openvino::HardwareUnit>>,
+    acceleration_hardware: std::sync::OnceLock<Option<Vec<openvino::HardwareUnit>>>,
     openvino_receipts: Mutex<openvino::Receipts>,
     openvino_preempt: tokio::sync::Notify,
 }
@@ -1259,7 +1259,7 @@ impl Supervisor {
         let s = self.state.lock().unwrap();
         json!({"ready": true, "loaded_model": s.loaded, "backend": s.backend, "installed_runtimes": s.config["runtimes"].as_object().map(|r| r.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
                "gpus": self.gpus.get().map(|gpus| gpus.iter().map(|gpu| json!({"runtime": gpu.runtime, "id": gpu.id, "name": gpu.name, "memory_mib": gpu.memory_mib})).collect::<Vec<_>>()).unwrap_or_default(),
-               "profile": s.profile, "processing_units": units, "acceleration_hardware": hardware, "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
+               "profile": s.profile, "processing_units": units, "acceleration_hardware": hardware, "acceleration_discovery": self.acceleration_discovery(), "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {

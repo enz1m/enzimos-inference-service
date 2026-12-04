@@ -360,6 +360,18 @@ fn result(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+async fn discover_hardware(
+    program: &str,
+    timeout: std::time::Duration,
+) -> Option<Vec<HardwareUnit>> {
+    let mut command = tokio::process::Command::new(program);
+    command.arg("ai-hardware").kill_on_drop(true);
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => serde_json::from_slice(&output.stdout).ok(),
+        _ => None,
+    }
+}
+
 impl Supervisor {
     pub(super) fn set_openvino_state(&self, directory: Option<&Path>) {
         *self.openvino_receipts.lock().unwrap() = Receipts::open(directory);
@@ -427,9 +439,18 @@ impl Supervisor {
         Some(probe.devices.clone())
     }
 
+    pub(super) fn acceleration_discovery(&self) -> &'static str {
+        match self.acceleration_hardware.get() {
+            None => "pending",
+            Some(None) => "unavailable",
+            Some(Some(_)) => "complete",
+        }
+    }
+
     pub(super) fn acceleration_status(&self, devices: Option<&Devices>) -> Vec<Value> {
         self.acceleration_hardware
             .get()
+            .and_then(Option::as_ref)
             .into_iter()
             .flatten()
             .map(|row| {
@@ -460,21 +481,20 @@ impl Supervisor {
         units
     }
 
+    /// Discover optional hardware once at service startup.
+    pub async fn discover_acceleration(&self) {
+        let hardware = discover_hardware(
+            "/usr/lib/enzimos-native/enzimos-live-gate",
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        let _ = self.acceleration_hardware.set(hardware);
+    }
+
     /// Probe the optional native runtime and qualify the installed speech bundle.
     /// Before qualification, Automatic uses the established speech path.
     pub async fn qualify_openvino(self: Arc<Self>) {
         let config = self.state.lock().unwrap().config.clone();
-        if self.acceleration_hardware.get().is_none()
-            && let Ok(output) =
-                tokio::process::Command::new("/usr/lib/enzimos-native/enzimos-live-gate")
-                    .arg("ai-hardware")
-                    .output()
-                    .await
-            && output.status.success()
-            && let Ok(hardware) = serde_json::from_slice(&output.stdout)
-        {
-            let _ = self.acceleration_hardware.set(hardware);
-        }
         let Some(identity) = probe_identity(worker(&config)) else {
             return;
         };
@@ -1215,5 +1235,41 @@ mod tests {
         assert!(devices.supports("CPU"));
         assert!(devices.supports("GPU"));
         assert!(!devices.supports("NPU"));
+    }
+}
+
+#[cfg(test)]
+mod hardware_discovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unresponsive_hardware_helper_has_a_deadline() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("helper");
+        fs::write(&executable, "#!/bin/sh\nexec /usr/bin/sleep 120\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            discover_hardware(executable.to_str().unwrap(), Duration::from_millis(100)),
+        )
+        .await;
+        assert!(result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_or_nonreporting_helper_is_unavailable() {
+        let deadline = std::time::Duration::from_millis(100);
+        assert!(
+            discover_hardware("/missing/enzimos-live-gate", deadline)
+                .await
+                .is_none()
+        );
+        assert!(
+            discover_hardware("/usr/bin/false", deadline)
+                .await
+                .is_none()
+        );
     }
 }
