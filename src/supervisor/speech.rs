@@ -78,20 +78,7 @@ impl Plan {
 
     pub(super) fn input(&self, audio: &[u8], scratch: &Path) -> std::io::Result<(PathBuf, Stdio)> {
         match self {
-            Self::Whisper { .. } => {
-                use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-                let mut file = std::fs::File::from(memfd_create(
-                    "whisper-audio",
-                    MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-                )?);
-                file.write_all(audio)?;
-                file.rewind()?;
-                fcntl_add_seals(
-                    &file,
-                    SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
-                )?;
-                Ok((PathBuf::from("/proc/self/fd/0"), Stdio::from(file)))
-            }
+            Self::Whisper { .. } => pcm_input(audio),
             Self::Sherpa { .. } => {
                 let wav = scratch.join("audio.wav");
                 std::fs::write(&wav, audio)?;
@@ -192,6 +179,21 @@ impl Plan {
             }
         }
     }
+}
+
+pub(super) fn pcm_input(audio: &[u8]) -> std::io::Result<(PathBuf, Stdio)> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    let mut file = std::fs::File::from(memfd_create(
+        "whisper-audio",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?);
+    file.write_all(audio)?;
+    file.rewind()?;
+    fcntl_add_seals(
+        &file,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )?;
+    Ok((PathBuf::from("/proc/self/fd/0"), Stdio::from(file)))
 }
 
 /// The text of sherpa-onnx-offline's result: its last JSON line's `text`.

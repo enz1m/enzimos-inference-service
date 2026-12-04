@@ -4,7 +4,7 @@
 use enzimos_ai_ipc::{ErrorName, Failure};
 use ort::{
     environment::Environment,
-    session::{RunOptions, Session, SessionInputs, builder::GraphOptimizationLevel},
+    session::{RunOptions, Session as CpuSession, SessionInputs, builder::GraphOptimizationLevel},
 };
 use std::{
     os::fd::OwnedFd,
@@ -36,6 +36,20 @@ fn internal(e: impl std::fmt::Display) -> Failure {
     f
 }
 
+/// CPU graph and optional device-qualified graph for the first input shape.
+pub struct Session {
+    cpu: CpuSession,
+    device: Option<crate::accelerator::Graph>,
+}
+
+impl std::ops::Deref for Session {
+    type Target = CpuSession;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cpu
+    }
+}
+
 /// Builds a CPU session from model bytes already verified by hash.
 ///
 /// # Errors
@@ -59,7 +73,7 @@ pub fn session_with(
     let step = |r: Result<ort::session::builder::SessionBuilder, ort::Error<_>>| {
         r.map_err(|e| internal(e.to_string()))
     };
-    let mut b = Session::builder(env).map_err(internal)?;
+    let mut b = CpuSession::builder(env).map_err(internal)?;
     b = step(b.with_optimization_level(GraphOptimizationLevel::Level3))?;
     b = step(b.with_memory_pattern(!low_memory))?;
     b = step(
@@ -72,11 +86,13 @@ pub fn session_with(
     // Let idle worker threads sleep so concurrent work can use those cores.
     b = step(b.with_intra_op_spinning(false))?;
     b = step(b.with_config_entry("session.inter_op.allow_spinning", "0"))?;
-    b.commit_from_memory(bytes).map_err(|e| {
+    let cpu = b.commit_from_memory(bytes).map_err(|e| {
         let mut f = Failure::new(ErrorName::InvalidInput, "model rejected by the runtime");
         f.reason = Some(format!("{e}"));
         f
-    })
+    })?;
+    let device = crate::accelerator::Graph::load(bytes, &cpu);
+    Ok(Session { cpu, device })
 }
 
 /// Why a job stopped early.
@@ -243,6 +259,23 @@ impl Ctx {
         inputs: impl Into<SessionInputs<'i, 'v, N>>,
     ) -> Result<Vec<Tensor>, Failure> {
         self.check()?;
+        let inputs = inputs.into();
+        let cpu = &mut session.cpu;
+        let run = |inputs| self.run_cpu(cpu, inputs);
+        let result = if let Some(device) = &mut session.device {
+            device.run(inputs, run, || self.check().is_ok())
+        } else {
+            self.run_cpu(cpu, inputs)
+        };
+        self.check()?;
+        result
+    }
+
+    fn run_cpu<const N: usize>(
+        &self,
+        session: &mut CpuSession,
+        inputs: SessionInputs<'_, '_, N>,
+    ) -> Result<Vec<Tensor>, Failure> {
         let outputs = match session.run_with_options(inputs, &*self.options) {
             Ok(o) => o,
             Err(e) => {

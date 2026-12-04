@@ -94,6 +94,7 @@ impl Store {
 fn candidate(config: &Value, hw: &Value, model: &str) -> bool {
     config["backend"].as_str().unwrap_or("auto") == "auto"
         && config["gpu_device"].is_null()
+        && matches!(config["processing_unit"].as_str(), None | Some("auto"))
         && config["default_model"] == model
         && config["runtimes"]["vulkan"]["server"].is_string()
         && hw["devices"]
@@ -101,7 +102,7 @@ fn candidate(config: &Value, hw: &Value, model: &str) -> bool {
             .is_some_and(|devices| !devices.is_empty())
 }
 
-fn runtime_libraries(directory: &Path) -> Option<Map<String, Value>> {
+pub(super) fn runtime_libraries(directory: &Path) -> Option<Map<String, Value>> {
     let libraries = std::fs::read_dir(directory)
         .ok()?
         .flatten()
@@ -291,6 +292,7 @@ impl Supervisor {
     /// Use the service's private state directory for automatic calibration receipts.
     pub fn set_qualification_state(&self, directory: Option<&Path>) {
         *self.auto_vulkan.lock().unwrap() = Store::open(directory);
+        self.set_openvino_state(directory);
     }
 
     pub(super) fn auto_vulkan_candidate(&self, model: &str) -> bool {

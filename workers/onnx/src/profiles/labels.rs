@@ -3,12 +3,13 @@
 use super::{
     IMAGENET_MEAN, IMAGENET_STD, Model, Output, id2label, known_options, opt_f64, opt_u64,
 };
+use crate::runtime::Session;
 use crate::{
     intake,
     runtime::{self, Ctx, fail},
 };
 use enzimos_ai_ipc::{Capability, ErrorName, Failure, Job};
-use ort::{environment::Environment, session::Session};
+use ort::environment::Environment;
 use serde_json::{Map, Value, json};
 use std::os::fd::OwnedFd;
 

@@ -127,8 +127,12 @@ def build(args):
                 if not path.is_file():
                     fail(f"{oid}: {path} is not a file")
                 entry["url"] = f"{origin}/v2/models/{oid}/{name}"
-                entry["bytes"] = path.stat().st_size
-                entry["sha256"] = sha256(path)
+                size = path.stat().st_size
+                digest = sha256(path)
+                if entry.get("bytes", size) != size or entry.get("sha256", digest) != digest:
+                    fail(f"{oid}: {path} does not match the pinned size and hash")
+                entry["bytes"] = size
+                entry["sha256"] = digest
                 staged.append((path, Path("v2/models") / oid / name))
             name = entry.get("url", "").rpartition("/")[2]
             if not entry.get("url", "").startswith(f"{origin}/v2/models/{oid}/") \

@@ -90,6 +90,9 @@ pub struct Engine {
     auto_vulkan_key: Option<String>,
     compact_context: Option<u64>,
     context_fallback: bool,
+    openvino_key: Option<String>,
+    openvino_leaf: Option<openvino::RemoveLeaf>,
+    openvino_cache: Option<openvino::CompileCache>,
 }
 
 struct CacheKey {
@@ -144,6 +147,9 @@ pub struct Supervisor {
     /// Graphics devices the GPU runtimes report, listed once in the background.
     gpus: Arc<std::sync::OnceLock<Vec<policy::Gpu>>>,
     auto_vulkan: Mutex<auto_vulkan::Store>,
+    openvino_devices: std::sync::OnceLock<openvino::Devices>,
+    openvino_receipts: Mutex<openvino::Receipts>,
+    openvino_preempt: tokio::sync::Notify,
 }
 
 const IDLE_MEMORY_RESERVE_MIB: f64 = 768.0;
@@ -157,7 +163,7 @@ fn available_memory_mib() -> Option<f64> {
     Some(kib.split_whitespace().next()?.parse::<f64>().ok()? / 1024.0)
 }
 
-const PREFERENCE_KEYS: [&str; 7] = [
+const PREFERENCE_KEYS: [&str; 8] = [
     "cpu_threads",
     "memory_mib",
     "idle_seconds",
@@ -165,6 +171,7 @@ const PREFERENCE_KEYS: [&str; 7] = [
     "backend",
     "default_model",
     "gpu_device",
+    "processing_unit",
 ];
 
 mod power_boost;
@@ -175,6 +182,7 @@ pub(crate) use process::{harden, rss_mib};
 pub(crate) mod app_chat;
 mod auto_vulkan;
 mod benchmark;
+pub(crate) mod openvino;
 mod speech;
 mod writing_tools;
 
@@ -232,7 +240,7 @@ impl Supervisor {
         let base = config.clone();
         let defaults = json!({"cpu_threads": config.get("cpu_threads").cloned().unwrap_or(Value::Null), "memory_mib": config.get("memory_mib").cloned().unwrap_or(json!(1900)),
             "idle_seconds": config.get("idle_seconds").cloned().unwrap_or_else(|| json!(60)), "context": config["context"].clone(),
-            "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"], "gpu_device": config["gpu_device"]});
+            "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"], "gpu_device": config["gpu_device"], "processing_unit": config.get("processing_unit").cloned().unwrap_or(json!("auto"))});
         let checked = config.clone();
         let validate: preferences::Validate = Box::new(move |value| {
             if value.len() != PREFERENCE_KEYS.len()
@@ -262,6 +270,12 @@ impl Supervisor {
                     .is_some_and(policy::valid_device_name)
             {
                 return Err("invalid GPU device".into());
+            }
+            if !matches!(
+                value["processing_unit"].as_str(),
+                Some("auto" | "cpu" | "gpu" | "npu")
+            ) {
+                return Err("invalid processing unit".into());
             }
             let backend = value["backend"].as_str().unwrap_or_default();
             if backend != "auto" && checked["runtimes"].get(backend).is_none() {
@@ -316,6 +330,9 @@ impl Supervisor {
             app_text_preempt: tokio::sync::Notify::new(),
             gpus,
             auto_vulkan: Mutex::default(),
+            openvino_devices: std::sync::OnceLock::new(),
+            openvino_receipts: Mutex::default(),
+            openvino_preempt: tokio::sync::Notify::new(),
         }))
     }
 
@@ -351,6 +368,7 @@ impl Supervisor {
         engine.auto_vulkan_key = None;
         engine.compact_context = None;
         engine.context_fallback = false;
+        engine.openvino_key = None;
         {
             let mut state = self.state.lock().unwrap();
             state.pid = None;
@@ -369,6 +387,8 @@ impl Supervisor {
                 let _ = child.kill().await;
             }
         }
+        engine.openvino_leaf = None;
+        engine.openvino_cache = None;
         let _ = std::fs::remove_file(self.engine_socket());
     }
 
@@ -418,6 +438,7 @@ impl Supervisor {
             .is_some_and(|c| c.try_wait().ok().flatten().is_none());
         if runtime.is_none()
             && alive
+            && engine.openvino_leaf.is_none()
             && !(qualify
                 && (engine.context_fallback
                     || (engine.preloaded && self.auto_vulkan_candidate(model))))
@@ -431,6 +452,7 @@ impl Supervisor {
                 || state.failure.as_deref() == Some(MEMORY_BUDGET_EXCEEDED)
         };
         if worker_failed {
+            self.reject_openvino_text(engine);
             self.reject_automatic_worker(
                 engine,
                 "qualified Vulkan worker exited or exceeded budget",
@@ -459,6 +481,7 @@ impl Supervisor {
         }
         if let Some(runtime) = runtime {
             config["backend"] = json!(runtime);
+            config["processing_unit"] = json!("auto");
         }
         let mut plan = execution_plan(&config, model, &hw).map_err(bad)?;
         if memory_constrained && plan["backend"] == "cpu" && plan["repack"] != false {
@@ -484,7 +507,8 @@ impl Supervisor {
                 plan.clone()
             } else {
                 let mut cpu_only = config.clone();
-                cpu_only["backend"] = json!("auto");
+                cpu_only["backend"] = json!("cpu");
+                cpu_only["processing_unit"] = json!("cpu");
                 cpu_only["gpu_device"] = Value::Null;
                 cpu_only["calibration"] = json!(
                     config["calibration"]
@@ -624,6 +648,7 @@ impl Supervisor {
     }
 
     fn admit(&self) -> Result<Job<'_>, ()> {
+        self.openvino_preempt.notify_waiters();
         self.admit_with_budget(None)
     }
 
@@ -758,7 +783,12 @@ impl Supervisor {
             supervisor: self,
             armed: true,
         };
-        self.start(&mut engine, &model).await?;
+        let mut native_openvino = self
+            .try_openvino_text(&mut engine, &config, &model, path, &body)
+            .await;
+        if !native_openvino {
+            self.start(&mut engine, &model).await?;
+        }
         let mut abort = abort;
         let mut body = Value::Object(body);
         self.ensure_request_context(&mut engine, &model, path, &body)
@@ -794,6 +824,7 @@ impl Supervisor {
             body["cache_prompt"] = json!(reuse);
         }
         let mut allow_retry = true;
+        let mut openvino_input_rejected = false;
         loop {
             let relay = async {
                 let mut native = UnixStream::connect(self.engine_socket())
@@ -817,15 +848,39 @@ impl Supervisor {
                     }
                     let prefix = n.min(OK.len() - status.len());
                     status.extend_from_slice(&chunk[..prefix]);
+                    if engine
+                        .openvino_cache
+                        .as_ref()
+                        .is_some_and(|cache| !cache.within_limit())
+                    {
+                        return Err(unavailable("OpenVINO compiler cache exceeds its limit"));
+                    }
                     total += n;
+                    let data = if native_openvino && !*started {
+                        if status.len() < OK.len() {
+                            continue;
+                        }
+                        if status != OK {
+                            openvino_input_rejected = status.get(9) == Some(&b'4');
+                            return Err(unavailable("OpenVINO rejected the request"));
+                        }
+                        // A split status line must still be forwarded in full.
+                        let previous = status.len() - prefix;
+                        if previous > 0 {
+                            writer
+                                .write_all(&status[..previous])
+                                .await
+                                .map_err(|_| Failure::Closed)?;
+                        }
+                        &chunk[..n]
+                    } else {
+                        &chunk[..n]
+                    };
                     if total > 4 * 1024 * 1024 {
                         return Err(unavailable("runtime response exceeds limit"));
                     }
                     *started = true;
-                    writer
-                        .write_all(&chunk[..n])
-                        .await
-                        .map_err(|_| Failure::Closed)?;
+                    writer.write_all(data).await.map_err(|_| Failure::Closed)?;
                 }
                 if total == 0 {
                     let failure = self.state.lock().unwrap().failure.clone();
@@ -843,7 +898,12 @@ impl Supervisor {
                 }
                 Err(Failure::Closed) => return Err(Failure::Closed),
                 Err(failure) => {
-                    let retry = !*started && engine.auto_vulkan_key.is_some() && allow_retry;
+                    let retry = !*started
+                        && (native_openvino || engine.auto_vulkan_key.is_some())
+                        && allow_retry;
+                    if native_openvino && !openvino_input_rejected {
+                        self.reject_openvino_text(&mut engine);
+                    }
                     self.reject_automatic_worker(
                         &mut engine,
                         "qualified Vulkan worker failed a request",
@@ -853,8 +913,11 @@ impl Supervisor {
                         return Err(failure);
                     }
                     allow_retry = false;
+                    native_openvino = false;
                     abort.armed = true;
                     self.start(&mut engine, &model).await?;
+                    self.ensure_request_context(&mut engine, &model, path, &body)
+                        .await?;
                     abort.armed = false;
                     body["cache_prompt"] = json!(false);
                 }
@@ -904,94 +967,117 @@ impl Supervisor {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         };
         self.app_text_preempt.notify_waiters();
-        let cli = plan.cli().to_owned();
         let mut engine = self.engine.lock().await;
         self.stop(&mut engine).await;
+        if !benchmark
+            && let Some(text) = self
+                .try_openvino_speech(&config, &model, &language, &audio)
+                .await
+        {
+            return Ok(Some((200, json!({"text": text.trim(), "model": model}))));
+        }
+        let (text, elapsed, memory) = self
+            .run_speech(
+                &plan,
+                &config["models"][&model],
+                &model,
+                &audio,
+                benchmark,
+                None,
+            )
+            .await?;
+        if benchmark {
+            return Ok(Some((
+                200,
+                json!({
+                    "audio_seconds": (audio.len() - 44) as f64 / 32_000.0,
+                    "elapsed_seconds": elapsed.as_secs_f64(),
+                    "memory_mib": memory,
+                }),
+            )));
+        }
+        Ok(Some((200, json!({"text": text.trim(), "model": model}))))
+    }
+
+    async fn run_speech(
+        &self,
+        plan: &speech::Plan,
+        item: &Value,
+        model: &str,
+        audio: &[u8],
+        benchmark: bool,
+        leaf: Option<&crate::scheduler::cgroup::Leaf>,
+    ) -> Result<(String, Duration, f64), Failure> {
         let scratch = tempfile_dir(&self.directory)
             .map_err(|_| unavailable("speech workspace unavailable"))?;
-        // Cancellation drops this future mid-wait: the guard still deletes the
-        // user's audio and clears the worker identity the monitor watches.
         let _cleanup = Speech {
             supervisor: self,
             scratch: scratch.clone(),
         };
-        async {
-            let (wav, input) = plan
-                .input(&audio, &scratch)
-                .map_err(|_| unavailable("speech workspace unavailable"))?;
-            let cpus = self.worker_cpus();
-            let args = plan.args(&config["models"][&model], &wav, &scratch, cpus.len());
-            let env = [
-                (
-                    "LD_LIBRARY_PATH".to_owned(),
-                    Path::new(&cli)
-                        .parent()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                (
-                    "PATH".to_owned(),
-                    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into()),
-                ),
-                ("OMP_NUM_THREADS".to_owned(), cpus.len().to_string()),
-            ];
-            let mut child = spawn(
-                &args,
-                &env,
-                cpus,
-                input,
-                plan.output(&scratch).as_deref(),
-                false,
-                None,
-            )
-            .map_err(|_| unavailable("speech runtime could not start"))?;
-            {
-                let mut s = self.state.lock().unwrap();
-                s.pid = child.id();
-                s.loaded = Some(model.clone());
-                s.backend = Some("cpu".into());
-            }
-            let started = Instant::now();
-            let wait = tokio::time::timeout(Duration::from_secs(120), child.wait());
-            let (status, memory) = if benchmark {
-                benchmark::measure_memory(self, wait).await
-            } else {
-                (wait.await, 0.0)
-            };
-            {
-                let mut s = self.state.lock().unwrap();
-                s.pid = None;
-                s.loaded = None;
-            }
-            let status = match status {
-                Ok(Ok(status)) => status,
-                _ => {
-                    let _ = child.kill().await;
-                    return Err(unavailable("speech inference timed out"));
-                }
-            };
-            let failure = self.state.lock().unwrap().failure.clone();
-            let text = status
-                .success()
-                .then(|| plan.transcript(&scratch))
-                .flatten()
-                .ok_or_else(|| {
-                    unavailable(failure.unwrap_or_else(|| "speech inference failed".into()))
-                })?;
-            if benchmark {
-                return Ok(Some((
-                    200,
-                    json!({
-                        "audio_seconds": (audio.len() - 44) as f64 / 32_000.0,
-                        "elapsed_seconds": started.elapsed().as_secs_f64(),
-                        "memory_mib": memory,
-                    }),
-                )));
-            }
-            Ok(Some((200, json!({"text": text.trim(), "model": model}))))
+        let (wav, input) = plan
+            .input(audio, &scratch)
+            .map_err(|_| unavailable("speech workspace unavailable"))?;
+        let cpus = self.worker_cpus();
+        let args = plan.args(item, &wav, &scratch, cpus.len());
+        let env = [
+            (
+                "LD_LIBRARY_PATH".to_owned(),
+                Path::new(plan.cli())
+                    .parent()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                "PATH".to_owned(),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into()),
+            ),
+            ("OMP_NUM_THREADS".to_owned(), cpus.len().to_string()),
+        ];
+        let started = Instant::now();
+        let mut child = spawn(
+            &args,
+            &env,
+            cpus,
+            input,
+            plan.output(&scratch).as_deref(),
+            false,
+            leaf,
+        )
+        .map_err(|_| unavailable("speech runtime could not start"))?;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.pid = child.id();
+            s.loaded = Some(model.to_owned());
+            s.backend = Some("cpu".into());
+            s.failure = None;
         }
-        .await
+        self.started.notify_one();
+        let wait = tokio::time::timeout(Duration::from_secs(120), child.wait());
+        let (status, memory) = if benchmark {
+            benchmark::measure_memory(self, wait).await
+        } else {
+            (wait.await, 0.0)
+        };
+        let status = match status {
+            Ok(Ok(status)) => status,
+            _ => {
+                let _ = child.kill().await;
+                return Err(unavailable("speech inference timed out"));
+            }
+        };
+        // Clear the PID immediately after reaping so the monitor cannot
+        // signal an unrelated process that reuses it.
+        self.state.lock().unwrap().pid = None;
+        let failure = self.state.lock().unwrap().failure.clone();
+        let text = status
+            .success()
+            .then(|| plan.transcript(&scratch))
+            .flatten()
+            .ok_or_else(|| {
+                unavailable(failure.unwrap_or_else(|| "speech inference failed".into()))
+            })?;
+        Ok((text, started.elapsed(), memory))
     }
 
     /// Enforce the RAM budget and unload an idle worker.
@@ -1037,6 +1123,7 @@ impl Supervisor {
             if over {
                 self.kill_worker();
                 if let Ok(mut engine) = self.engine.try_lock() {
+                    self.reject_openvino_text(&mut engine);
                     self.reject_automatic_worker(
                         &mut engine,
                         "qualified Vulkan worker exceeded budget",
@@ -1116,6 +1203,13 @@ impl Supervisor {
     }
 
     async fn configure(&self, body: &Map<String, Value>) -> Result<Option<(u16, Value)>, Failure> {
+        if let Some(unit) = body
+            .get("preferences")
+            .and_then(|p| p["processing_unit"].as_str())
+            && !self.processing_units().contains(&unit)
+        {
+            return Err(bad("processing unit unavailable"));
+        }
         let busy = || {
             Ok(Some((
                 409,
@@ -1158,7 +1252,7 @@ impl Supervisor {
         let s = self.state.lock().unwrap();
         json!({"ready": true, "loaded_model": s.loaded, "backend": s.backend, "installed_runtimes": s.config["runtimes"].as_object().map(|r| r.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
                "gpus": self.gpus.get().map(|gpus| gpus.iter().map(|gpu| json!({"runtime": gpu.runtime, "id": gpu.id, "name": gpu.name, "memory_mib": gpu.memory_mib})).collect::<Vec<_>>()).unwrap_or_default(),
-               "profile": s.profile, "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
+               "profile": s.profile, "processing_units": self.processing_units(), "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {

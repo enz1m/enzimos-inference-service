@@ -7,7 +7,7 @@ zbus = { git = "https://github.com/enz1m/enzim-zbus.git", rev = "1ee6ac7d0779ad9
 
 [package]
 name = "enzimos-inference-service"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"

@@ -118,6 +118,7 @@ pub fn serve(stream: UnixStream, options: &Options) -> Result<(), String> {
     // rustix reads the page size from /proc/self/auxv on first use.
     let page_kib = rustix::param::page_size() as u64 / 1024;
     let started = Instant::now();
+    crate::accelerator::prepare();
     if let Err(e) = enzimos_ai_confine::confine(&options.policy) {
         return Err(fail_load(
             &mut chan,
@@ -155,6 +156,7 @@ pub fn serve(stream: UnixStream, options: &Options) -> Result<(), String> {
         Ok(m) => m,
         Err(f) => return Err(fail_load(&mut chan, f)),
     };
+    crate::accelerator::finish_loading();
     drop(bytes);
     let rss = rss_kib(statm.as_ref(), page_kib);
     eprintln!(

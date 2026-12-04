@@ -515,6 +515,19 @@ pub fn execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, 
         .and_then(Value::as_str)
         .unwrap_or("auto")
         .to_owned();
+    match config["processing_unit"].as_str() {
+        Some("cpu") => backend = "cpu".into(),
+        Some("gpu") if matches!(backend.as_str(), "auto" | "cpu") => {
+            if let Some(gpu) = BACKENDS
+                .into_iter()
+                .skip(1)
+                .find(|gpu| config["runtimes"].get(gpu).is_some())
+            {
+                backend = gpu.into();
+            }
+        }
+        _ => {}
+    }
     if backend == "auto"
         && let Some(device) = config["gpu_device"].as_str()
         && let Some(explicit) = BACKENDS

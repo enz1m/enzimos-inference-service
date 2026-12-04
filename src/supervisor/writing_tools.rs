@@ -106,12 +106,21 @@ impl Supervisor {
                 phase: Phase::Loading,
                 fraction: -1.0,
             }));
-            self.start(&mut engine, &model).await.map_err(|e| match e {
-                super::Failure::ModelLoad("model-out-of-memory") => {
-                    Failure::internal("worker-out-of-memory")
-                }
-                _ => Failure::internal("worker-crashed"),
-            })?;
+            // The broker stream cannot retry once it owns the output pipe.
+            // Keep larger input on the engine that can preflight its context.
+            let small_enough = serde_json::to_vec(&body).is_ok_and(|bytes| bytes.len() <= 2048);
+            if !small_enough
+                || !self
+                    .try_openvino_text(&mut engine, &config, &model, PATH, &body)
+                    .await
+            {
+                self.start(&mut engine, &model).await.map_err(|e| match e {
+                    super::Failure::ModelLoad("model-out-of-memory") => {
+                        Failure::internal("worker-out-of-memory")
+                    }
+                    _ => Failure::internal("worker-crashed"),
+                })?;
+            }
             let body = Value::Object(body);
             self.ensure_request_context(&mut engine, &model, PATH, &body)
                 .await

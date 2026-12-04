@@ -5,13 +5,14 @@
 //! `DBPostProcess`, `RecResizeImg` and `CTCLabelDecode`, including its
 //! habit of applying ImageNet means to BGR channels.
 use super::{Model, Output, json_box, known_options, opt_str};
+use crate::runtime::Session;
 use crate::{
     intake,
     runtime::{self, Ctx, fail},
 };
 use enzimos_ai_ipc::{Capability, ErrorName, Failure, Job};
 use image::{Rgb, RgbImage};
-use ort::{environment::Environment, session::Session};
+use ort::environment::Environment;
 use serde_json::{Map, Value, json};
 use std::os::fd::OwnedFd;
 

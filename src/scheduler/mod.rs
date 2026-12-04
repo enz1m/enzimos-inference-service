@@ -192,6 +192,7 @@ struct Inner {
     lanes: BTreeMap<String, Lane>,
     keep_warm: HashMap<(Caller, Capability), Instant>,
     measured: BTreeMap<String, u64>,
+    failed_onnx_devices: HashMap<String, String>,
     running: usize,
 }
 
@@ -269,6 +270,7 @@ impl Scheduler {
             policy: memory_policy::Store::open(state("ai-memory.json")),
             lanes: BTreeMap::new(),
             keep_warm: HashMap::new(),
+            failed_onnx_devices: HashMap::new(),
             measured,
             running: 0,
         };
@@ -713,6 +715,9 @@ impl Scheduler {
                     }
                     Some(Err(_)) | None => {
                         let reason = worker.ended().await;
+                        if !worker.onnx_devices.is_empty() {
+                            lock(&self.inner).failed_onnx_devices.insert(model.id.clone(), worker.onnx_devices.clone());
+                        }
                         self.finish(&model, None, 0);
                         return Err(if cancelling.is_some() { cancelled() } else { Failure::internal(reason) });
                     }
@@ -732,13 +737,35 @@ impl Scheduler {
         outcome
     }
 
+    fn onnx_devices(&self, model: &Model) -> String {
+        if self.delegated.is_none() || !model.openvino_eligible() {
+            return String::new();
+        }
+        let units = self
+            .legacy()
+            .map_or_else(String::new, |legacy| legacy.openvino_onnx_devices());
+        if lock(&self.inner).failed_onnx_devices.get(&model.id) == Some(&units) {
+            String::new()
+        } else {
+            units
+        }
+    }
+
     /// One admission step under the lock.
     fn admit_step(&self, model: &Model, evicting: bool) -> Step {
+        let onnx_devices = self.onnx_devices(model);
         let mut inner = lock(&self.inner);
         let now = Instant::now();
         let expected = Self::expected_peak(&inner, model);
         let (need, idle) = match inner.lanes.get(&model.id) {
             Some(l) if l.state != LaneState::Idle => return Step::Wait,
+            Some(l)
+                if l.worker.as_ref().is_some_and(|worker| {
+                    worker.leaf.is_some() && worker.onnx_devices != onnx_devices
+                }) =>
+            {
+                return Step::Evict(inner.lanes.remove(&model.id).and_then(|lane| lane.worker));
+            }
             Some(l) => (expected.saturating_sub(l.resident_mib()), true),
             None => (expected, false),
         };
@@ -816,11 +843,23 @@ impl Scheduler {
             .cfg
             .worker_dir
             .join(format!("enzimos-ai-{}", model.host));
+        let onnx_devices = if leaf.is_some() {
+            self.onnx_devices(model)
+        } else {
+            String::new()
+        };
+        let mut env = self.cfg.worker_env.clone();
+        if let Some(path) = self.legacy().and_then(|legacy| {
+            legacy.openvino_onnx_cache(model, &onnx_devices, worker_limit_mib(expected, model, cap))
+        }) {
+            env.push(("ENZIMOS_AI_ONNX_RECEIPTS".into(), path));
+        }
         let spawn = worker::Spawn {
             exe,
             cpus: self.cfg.cpus.clone(),
-            env: self.cfg.worker_env.clone(),
+            env,
             leaf,
+            onnx_devices,
         };
         let mut worker = Worker::start(spawn).await.map_err(|e| {
             eprintln!("inference: {e}");
@@ -848,6 +887,11 @@ impl Scheduler {
             }
             Err(reason) => {
                 worker.kill().await;
+                if !worker.onnx_devices.is_empty() && reason != "cancelled" {
+                    lock(&self.inner)
+                        .failed_onnx_devices
+                        .insert(model.id.clone(), worker.onnx_devices.clone());
+                }
                 Err(match reason {
                     "cancelled" => Failure::new(ErrorName::Cancelled, "cancelled"),
                     "not-installed" => Failure::new(ErrorName::NotInstalled, "model files missing"),

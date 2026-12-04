@@ -34,6 +34,8 @@ pub struct Spawn {
     pub env: Vec<(String, String)>,
     /// Its cgroup leaf, when delegated.
     pub leaf: Option<Leaf>,
+    /// Effective OpenVINO preference for this lane.
+    pub onnx_devices: String,
 }
 
 /// A live worker.
@@ -46,6 +48,8 @@ pub struct Worker {
     pub frames: mpsc::Receiver<Result<Frame, IpcError>>,
     /// Its cgroup leaf.
     pub leaf: Option<Leaf>,
+    /// Effective OpenVINO preference for this lane.
+    pub onnx_devices: String,
     oom_baseline: u64,
     killed_by_us: bool,
 }
@@ -113,6 +117,7 @@ impl Worker {
         command
             .env_clear()
             .envs(spawn.env.iter().map(|(k, v)| (k, v)))
+            .env("ENZIMOS_AI_ONNX_DEVICES", &spawn.onnx_devices)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -155,6 +160,7 @@ impl Worker {
             channel,
             frames,
             leaf: spawn.leaf,
+            onnx_devices: spawn.onnx_devices,
             oom_baseline,
             killed_by_us: false,
         };

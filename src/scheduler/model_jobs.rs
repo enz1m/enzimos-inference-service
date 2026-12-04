@@ -261,6 +261,12 @@ impl Scheduler {
                 .find(|m| m.id == model || m.id.starts_with(&format!("{model}.")))
                 .map(|m| m.source.clone())
         };
+        let source = source.or_else(|| {
+            crate::supervisor::openvino::installed_companions()
+                .iter()
+                .any(|bundle| bundle.id == model)
+                .then(|| "catalog".to_owned())
+        });
         match source.as_deref() {
             Some("catalog") => {}
             Some(_) => return Err(Failure::new(ErrorName::Denied, "model is not removable")),

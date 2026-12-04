@@ -74,8 +74,9 @@ pub const CAPABILITIES: [&str; 9] = [
 ];
 
 /// Runtime engines this client knows.
-pub const ENGINES: [&str; 5] = [
+pub const ENGINES: [&str; 6] = [
     "onnxruntime",
+    "openvino",
     "llama.cpp",
     "whisper.cpp",
     "sherpa-onnx",

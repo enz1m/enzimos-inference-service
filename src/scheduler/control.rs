@@ -269,22 +269,43 @@ impl Scheduler {
             .map(|m| Self::model_entry(&inner, m))
             .collect();
         out.extend(legacy);
+        for bundle in crate::supervisor::openvino::installed_companions() {
+            if service.is_some_and(|s| !bundle.capabilities.iter().any(|c| c == s)) {
+                continue;
+            }
+            out.push(json!({
+                "id": bundle.id, "title": bundle.title, "services": bundle.capabilities,
+                "installed": true, "source": "catalog", "selected_for": [],
+                "bytes": bundle.files.iter().map(|file| file.bytes).sum::<u64>(),
+                "memory_mib": bundle.memory.peak_mib, "license": bundle.license,
+                "license_url": bundle.license_url, "attribution": bundle.attribution,
+                "runtimes": ["openvino"], "languages": bundle.languages,
+                "quality": bundle.quality, "removable": true, "accelerator_bundle": true,
+            }));
+        }
+        let openvino = self
+            .legacy()
+            .is_some_and(|supervisor| supervisor.openvino_available());
         for offer in offers {
             let installed = inner
                 .models
                 .values()
                 .any(|m| m.id == offer.id || m.id.starts_with(&format!("{}.", offer.id)));
-            if installed || service.is_some_and(|s| !offer.capabilities.iter().any(|c| c == s)) {
+            let accelerator_bundle = offer.runtime.engine == "openvino";
+            if installed
+                || (accelerator_bundle && out.iter().any(|row| row["id"] == offer.id))
+                || service.is_some_and(|s| !offer.capabilities.iter().any(|c| c == s))
+            {
                 continue;
             }
             out.push(json!({
                 "id": offer.id, "title": offer.title, "services": offer.capabilities,
-                "installed": false, "downloadable": true, "source": "catalog",
+                "installed": false, "downloadable": !accelerator_bundle || openvino, "source": "catalog",
                 "selected_for": [], "bytes": offer.bytes(),
                 "memory_mib": offer.memory.peak_mib, "license": offer.license,
                 "license_url": offer.license_url, "attribution": offer.attribution,
                 "runtimes": ["cpu"], "languages": offer.languages,
-                "quality": offer.quality, "removable": false,
+                "quality": offer.quality, "removable": false, "accelerator_bundle": accelerator_bundle,
             }));
         }
         Value::Array(out)
@@ -367,7 +388,10 @@ impl Scheduler {
     fn set_runtime(&self, args: &Map<String, Value>) -> Result<Value, Failure> {
         let service = arg_str(args, "service")?;
         let runtime = arg_str(args, "runtime")?;
-        if matches!(Capability::from_id(service), Some(Capability::Text | Capability::Chat)) {
+        if matches!(
+            Capability::from_id(service),
+            Some(Capability::Text | Capability::Chat)
+        ) {
             return Err(unsupported(
                 "Writing Tools uses the Assistant's local runtime",
             ));

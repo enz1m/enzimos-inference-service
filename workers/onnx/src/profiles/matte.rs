@@ -3,10 +3,11 @@
 //! U²-Net-p, preprocessed like rembg): a full-size alpha matte, an RGBA
 //! cutout and the subject box.
 use super::{IMAGENET_MEAN, IMAGENET_STD, Model, Output, json_box, known_options, opt_str};
+use crate::runtime::Session;
 use crate::runtime::{self, Ctx, fail};
 use enzimos_ai_ipc::{Capability, ErrorName, Failure, Job};
 use image::{GrayImage, ImageEncoder, RgbaImage};
-use ort::{environment::Environment, session::Session};
+use ort::environment::Environment;
 use serde_json::{Map, Value};
 use std::os::fd::OwnedFd;
 

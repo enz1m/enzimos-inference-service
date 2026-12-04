@@ -4,9 +4,10 @@
 //! encoder pass per sentence and greedy decoding with the merged decoder's
 //! key/value cache.
 use super::{Model, Output, known_options};
+use crate::runtime::Session;
 use crate::runtime::{self, Ctx, fail};
 use enzimos_ai_ipc::{Capability, ErrorName, Failure, Job};
-use ort::{environment::Environment, session::Session};
+use ort::environment::Environment;
 use serde_json::{Map, Value};
 use std::{collections::HashMap, os::fd::OwnedFd};
 use unicode_normalization::UnicodeNormalization;

@@ -87,6 +87,43 @@ fn two() -> u32 {
 }
 
 impl Model {
+    /// Driver acceleration is limited to the exact release-pinned graph and
+    /// profile. User-registered graphs always run inside the CPU sandbox.
+    pub(super) fn openvino_eligible(&self) -> bool {
+        if self.source == "user"
+            || !matches!(
+                self.capability,
+                Capability::Ocr
+                    | Capability::Embeddings
+                    | Capability::VisionDetect
+                    | Capability::VisionLabels
+                    | Capability::RemoveBackground
+            )
+        {
+            return false;
+        }
+        static PINS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("../../deploy/catalog-v2/offers.in.json"))
+                .unwrap_or_default()
+        });
+        PINS["offers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|offer| {
+                offer["id"] == self.id
+                    && offer["profile"] == self.profile
+                    && offer["files"].as_array().is_some_and(|files| {
+                        files.len() == self.files.len()
+                            && self.files.iter().all(|file| {
+                                files.iter().any(|pin| {
+                                    pin["role"] == file.role && pin["sha256"] == file.sha256
+                                })
+                            })
+                    })
+            })
+    }
+
     /// Expected peak before a local measurement exists: the hint plus 25%,
     /// with a floor so an unset hint cannot admit a model for free.
     pub fn fallback_peak_mib(&self) -> u64 {
