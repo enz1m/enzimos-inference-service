@@ -341,7 +341,12 @@ impl Graph {
             );
         }
         if !driver.prefer && !driver.broken && allowed() {
-            let _ = driver.send(&json!({"graph": self.id, "save": [descriptors, winner]}));
+            let saved = driver
+                .send(&json!({"graph": self.id, "save": [descriptors, winner]}))
+                .and_then(|()| driver.reply());
+            if saved.is_none() {
+                driver.disable();
+            }
         }
         self.qualified = Some((descriptors, winner));
         Ok(output)

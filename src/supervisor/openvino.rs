@@ -179,7 +179,11 @@ impl CompileCache {
     }
 
     fn warm(&self) -> bool {
-        std::fs::read_dir(&self.0).is_ok_and(|mut entries| entries.next().is_some())
+        self.0.join(".ready").is_file()
+    }
+
+    fn mark_ready(&self) {
+        let _ = memory_policy::write_private_atomic(&self.0.join(".ready"), b"1");
     }
 
     fn environment(&self) -> [(String, String); 1] {
@@ -678,11 +682,15 @@ impl Supervisor {
             }
         }).await.ok()??;
         let tokens = reply["usage"]["completion_tokens"].as_u64()?;
-        (tokens >= 8
-            && reply["choices"][0]["message"]["content"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty()))
-        .then(|| started.elapsed().as_secs_f64() / tokens as f64)
+        let answer = reply["choices"][0]["message"]["content"].as_str()?;
+        let grounded = match task {
+            ChatTask::Image => {
+                let answer = answer.to_ascii_lowercase();
+                answer.contains("red") && answer.contains("blue")
+            }
+            ChatTask::Text => !answer.trim().is_empty(),
+        };
+        (tokens >= 8 && grounded).then(|| started.elapsed().as_secs_f64() / tokens as f64)
     }
 
     async fn launch_openvino_text(
@@ -766,6 +774,9 @@ impl Supervisor {
             }
         }).await.unwrap_or(false);
         if ready && cache.as_ref().is_none_or(CompileCache::within_limit) {
+            if let Some(cache) = &cache {
+                cache.mark_ready();
+            }
             let mut state = self.state.lock().unwrap();
             state.loaded = Some(model.into());
             state.profile["phase"] = json!("ready");
@@ -999,6 +1010,9 @@ impl Supervisor {
         }
         let reply = result(&output)?;
         let text = reply["text"].as_str()?.to_owned();
+        if let Some(cache) = &cache {
+            cache.mark_ready();
+        }
         self.state.lock().unwrap().profile["phase"] = json!("ready");
         Some((text, started.elapsed().as_secs_f64() * 1000.0))
     }
@@ -1115,6 +1129,10 @@ mod tests {
         let first = "a".repeat(64);
         let second = "b".repeat(64);
         let cache = CompileCache::new(state.path(), "npu", &first, CACHE_MIB).unwrap();
+        std::fs::write(cache.0.join("partial.blob"), b"test").unwrap();
+        assert!(!cache.warm());
+        cache.mark_ready();
+        assert!(cache.warm());
         drop(cache);
         let cache = CompileCache::new(state.path(), "npu", &second, CACHE_MIB).unwrap();
         assert!(!state.path().join("npu").join(first).exists());
