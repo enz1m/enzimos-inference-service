@@ -1,0 +1,12 @@
+[Unit]
+Description=Schedule catalog refresh for installed models
+After=enzimos-ai-setup.service
+PartOf=enzui-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/enzimos-inference-models sync-catalog-timer
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=enzui-session.target

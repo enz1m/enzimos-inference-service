@@ -121,6 +121,121 @@ fn flags(default: bool, removable: bool) -> &'static str {
     }
 }
 
+fn has_legacy_models(registry: &serde_json::Value) -> bool {
+    registry["models"].as_object().is_some_and(|models| {
+        models.values().any(|model| {
+            model["path"]
+                .as_str()
+                .is_some_and(|path| std::path::Path::new(path).exists())
+        })
+    })
+}
+
+fn sync_catalog_timer(
+    config_dir: &std::path::Path,
+    data_home: &std::path::Path,
+) -> Result<(), String> {
+    let legacy = match std::fs::read(config_dir.join("inference.json")) {
+        Ok(raw) => has_legacy_models(&serde_json::from_slice(&raw).map_err(|e| e.to_string())?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    let v2 = models::catalog_v2::Store::for_user()?.registry()?;
+    let streaming = data_home.join("enzimos/streaming-speech");
+    let installed = legacy
+        || !v2.models.is_empty()
+        || streaming::ASSETS
+            .iter()
+            .any(|(id, _, _)| streaming::status(&streaming, id).0);
+    set_catalog_timer(std::path::Path::new("/usr/bin/systemctl"), installed)
+}
+
+fn set_catalog_timer(systemctl: &std::path::Path, installed: bool) -> Result<(), String> {
+    let status = std::process::Command::new(systemctl)
+        .args([
+            "--user",
+            "--no-block",
+            if installed { "start" } else { "stop" },
+            "enzimos-model-catalog.timer",
+        ])
+        .status()
+        .map_err(|error| format!("could not update catalog timer: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("could not update catalog timer ({status})"))
+    }
+}
+
+/// Reschedules the catalog timer after a model change. A failure leaves the
+/// change in place and is retried at the next model change or sign-in.
+fn reschedule_catalog(config_dir: &std::path::Path, data_home: &std::path::Path) {
+    if let Err(error) = sync_catalog_timer(config_dir, data_home) {
+        warn(&format!(
+            "catalog refresh not rescheduled ({error}); retrying at the next model change or sign-in"
+        ));
+    }
+}
+
+/// Writes a warning to stderr and to the journal, since callers such as
+/// Settings discard the tool's stderr when the command itself succeeds.
+fn warn(message: &str) {
+    eprintln!("enzimos-inference-models: {message}");
+    let entry = format!(
+        "PRIORITY=4\nSYSLOG_IDENTIFIER=enzimos-inference-models\nMESSAGE={}\n",
+        message.replace('\n', " ")
+    );
+    if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
+        let _ = socket.send_to(entry.as_bytes(), "/run/systemd/journal/socket");
+    }
+}
+
+fn refresh_catalog_on_browse(state: &std::path::Path) -> std::io::Result<()> {
+    let v2 = state.join(models::catalog_v2::install::CACHE);
+    let recent = |file: &std::fs::Metadata, interval| {
+        file.modified()
+            .and_then(|time| time.elapsed().map_err(std::io::Error::other))
+            .is_ok_and(|age| age < interval)
+    };
+    if v2
+        .metadata()
+        .is_ok_and(|metadata| recent(&metadata, Duration::from_secs(86_400)))
+    {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(state)?;
+    let lease = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(state.join("catalog-browse.lock"))?;
+    if lease.try_lock().is_err() {
+        return Ok(());
+    }
+    let metadata = lease.metadata()?;
+    if metadata.len() != 0 && recent(&metadata, Duration::from_secs(300)) {
+        return Ok(());
+    }
+    if std::process::Command::new("/usr/bin/systemctl")
+        .args([
+            "--user",
+            "--no-block",
+            "start",
+            "enzimos-model-catalog.service",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?
+        .success()
+    {
+        lease.set_len(1)?;
+        lease.set_modified(std::time::SystemTime::now())?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut raw = std::env::args_os().skip(1);
     let first = raw
@@ -145,6 +260,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let config_dir = config_home.join("enzimos");
+    if args == ["sync-catalog-timer"] {
+        return report(sync_catalog_timer(&config_dir, &data_home));
+    }
     let Some(state_home) = home("XDG_STATE_HOME", ".local/state") else {
         return report(Err("no state directory".into()));
     };
@@ -174,11 +292,11 @@ fn main() -> ExitCode {
         };
     }
     if args.first().map(String::as_str) == Some("catalog-v2") {
-        return report(catalog_v2_command(
-            &args[1..],
-            &state_home,
-            fixture || unmetered(),
-        ));
+        let result = catalog_v2_command(&args[1..], &state_home, fixture || unmetered());
+        if result.is_ok() {
+            reschedule_catalog(&config_dir, &data_home);
+        }
+        return report(result);
     }
     if args == ["setup"] {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -255,6 +373,7 @@ fn main() -> ExitCode {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
+            reschedule_catalog(&config_dir, &data_home);
         }
         return report(result);
     }
@@ -351,6 +470,9 @@ fn main() -> ExitCode {
             .map(|alias| format!("added {alias}"))
         }
         Some("catalog") if args.len() == 1 => {
+            if !fixture && let Some(state) = cache.parent() {
+                let _ = refresh_catalog_on_browse(state);
+            }
             let mut out = std::io::stdout();
             let offers = catalog.offers(&cache).unwrap_or_default();
             for offer in &offers {
@@ -490,6 +612,7 @@ fn main() -> ExitCode {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
+            reschedule_catalog(&config_dir, &data_home);
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -607,3 +730,50 @@ fn catalog_v2_command(
 
 /// The client version compared with offers' `min_client`.
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn catalog_timer_requires_an_installed_legacy_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let model = temp.path().join("model.gguf");
+        let registry = json!({"models": {"registered": {"path": model}}});
+        assert!(!has_legacy_models(&json!({"models": {}})));
+        assert!(!has_legacy_models(&registry));
+        std::fs::write(&model, b"installed").unwrap();
+        assert!(has_legacy_models(&registry));
+    }
+
+    #[test]
+    fn catalog_timer_reports_a_failed_systemctl() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let calls = temp.path().join("calls");
+        let fake = |name: &str, status: u8| {
+            let path = temp.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {}\nexit {status}\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let failing = fake("failing", 3);
+        let error = set_catalog_timer(&failing, true).unwrap_err();
+        assert!(error.contains("could not update catalog timer"), "{error}");
+        assert!(set_catalog_timer(&temp.path().join("missing"), true).is_err());
+        set_catalog_timer(&fake("working", 0), false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "--user --no-block start enzimos-model-catalog.timer\n\
+             --user --no-block stop enzimos-model-catalog.timer\n"
+        );
+    }
+}
