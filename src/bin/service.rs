@@ -116,14 +116,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
         tokio::spawn(supervisor.clone().monitor());
-        let qualification = Arc::clone(&supervisor);
-        tokio::spawn(async move {
-            qualification.discover_acceleration().await;
-            loop {
-                Arc::clone(&qualification).qualify_openvino().await;
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            }
-        });
+        tokio::spawn(Arc::clone(&supervisor).monitor_acceleration());
         tokio::select! {
             () = supervisor.clone().serve(listener) => {}
             _ = term.recv() => {}

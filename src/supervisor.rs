@@ -151,6 +151,7 @@ pub struct Supervisor {
     acceleration_hardware: std::sync::OnceLock<Option<Vec<openvino::HardwareUnit>>>,
     openvino_receipts: Mutex<openvino::Receipts>,
     openvino_preempt: tokio::sync::Notify,
+    openvino_requested: tokio::sync::Notify,
 }
 
 const IDLE_MEMORY_RESERVE_MIB: f64 = 768.0;
@@ -191,6 +192,7 @@ mod writing_tools;
 struct Job<'a> {
     supervisor: &'a Supervisor,
     app_text: bool,
+    qualify_after: bool,
 }
 impl Drop for Job<'_> {
     fn drop(&mut self) {
@@ -200,6 +202,9 @@ impl Drop for Job<'_> {
             state.app_text_memory_mib = None;
         }
         state.last_used = Instant::now();
+        if self.qualify_after {
+            self.supervisor.openvino_requested.notify_one();
+        }
     }
 }
 
@@ -335,6 +340,7 @@ impl Supervisor {
             acceleration_hardware: std::sync::OnceLock::new(),
             openvino_receipts: Mutex::default(),
             openvino_preempt: tokio::sync::Notify::new(),
+            openvino_requested: tokio::sync::Notify::new(),
         }))
     }
 
@@ -651,7 +657,9 @@ impl Supervisor {
 
     fn admit(&self) -> Result<Job<'_>, ()> {
         self.openvino_preempt.notify_waiters();
-        self.admit_with_budget(None)
+        let mut job = self.admit_with_budget(None)?;
+        job.qualify_after = true;
+        Ok(job)
     }
 
     fn admit_with_budget(&self, app_text_memory_mib: Option<u64>) -> Result<Job<'_>, ()> {
@@ -666,6 +674,7 @@ impl Supervisor {
         Ok(Job {
             supervisor: self,
             app_text: app_text_memory_mib.is_some(),
+            qualify_after: false,
         })
     }
 
@@ -1147,6 +1156,7 @@ impl Supervisor {
                 };
                 if should_stop {
                     self.stop(&mut engine).await;
+                    self.openvino_requested.notify_one();
                 }
             }
         }

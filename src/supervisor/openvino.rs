@@ -225,6 +225,19 @@ fn worker(config: &Value) -> &Path {
     Path::new(config["openvino_worker"].as_str().unwrap_or(WORKER))
 }
 
+fn device_links(class: &Path) -> Vec<(std::ffi::OsString, PathBuf)> {
+    let mut devices: Vec<_> = std::fs::read_dir(class)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            Some((entry.file_name(), std::fs::read_link(entry.path()).ok()?))
+        })
+        .collect();
+    devices.sort_unstable();
+    devices
+}
+
 fn probe_identity(exe: &Path) -> Option<Value> {
     let dir = exe.parent()?;
     Some(json!([
@@ -234,6 +247,8 @@ fn probe_identity(exe: &Path) -> Option<Value> {
         policy::file_identity(Path::new("/usr/lib/libze_loader.so.1")),
         policy::file_identity(Path::new("/usr/lib/libze_intel_npu.so.1")),
         policy::file_identity(Path::new("/usr/lib/libze_intel_vpu.so.1")),
+        device_links(Path::new("/sys/class/drm")),
+        device_links(Path::new("/sys/class/accel")),
     ]))
 }
 
@@ -481,8 +496,16 @@ impl Supervisor {
         units
     }
 
-    /// Discover optional hardware once at service startup.
-    pub async fn discover_acceleration(&self) {
+    /// Qualify at startup and when foreground work releases the runtime.
+    pub async fn monitor_acceleration(self: Arc<Self>) {
+        self.discover_acceleration().await;
+        loop {
+            self.qualify_openvino().await;
+            self.openvino_requested.notified().await;
+        }
+    }
+
+    async fn discover_acceleration(&self) {
         let hardware = discover_hardware(
             "/usr/lib/enzimos-native/enzimos-live-gate",
             std::time::Duration::from_secs(3),
@@ -493,7 +516,7 @@ impl Supervisor {
 
     /// Probe the optional native runtime and qualify the installed speech bundle.
     /// Before qualification, Automatic uses the established speech path.
-    pub async fn qualify_openvino(self: Arc<Self>) {
+    async fn qualify_openvino(&self) {
         let config = self.state.lock().unwrap().config.clone();
         let Some(identity) = probe_identity(worker(&config)) else {
             return;
@@ -1271,5 +1294,24 @@ mod hardware_discovery_tests {
                 .await
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn device_identity_tracks_new_devices_and_replaced_links() {
+        let class = tempfile::tempdir().unwrap();
+        let card = class.path().join("card0");
+        let empty = device_links(class.path());
+        symlink("../../devices/first", &card).unwrap();
+        let first = device_links(class.path());
+        assert_ne!(first, empty);
+        std::fs::remove_file(&card).unwrap();
+        symlink("../../devices/second", &card).unwrap();
+        assert_ne!(device_links(class.path()), first);
     }
 }
