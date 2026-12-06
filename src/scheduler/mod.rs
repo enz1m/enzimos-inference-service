@@ -202,6 +202,8 @@ pub struct Scheduler {
     inner: Mutex<Inner>,
     /// Lane state changed: a queued job may proceed.
     changed: Notify,
+    /// A lane was created, so [`Self::monitor`] has something to sweep.
+    lane_added: Notify,
     delegated: Option<cgroup::Delegated>,
     chat: Mutex<Option<UsageHook>>,
     external_services: Mutex<Option<ServicesHook>>,
@@ -281,6 +283,7 @@ impl Scheduler {
             cfg,
             inner: Mutex::new(inner),
             changed: Notify::new(),
+            lane_added: Notify::new(),
             delegated,
             chat: Mutex::new(None),
             external_services: Mutex::new(None),
@@ -827,6 +830,7 @@ impl Scheduler {
                             keep_warm_until: None,
                         },
                     );
+                    self.lane_added.notify_one();
                     Step::Run(None)
                 }
             }
@@ -1032,9 +1036,12 @@ impl Scheduler {
         self.changed.notify_waiters();
     }
 
-    /// Runs [`Self::sweep`] every second.
+    /// Runs [`Self::sweep`] every second while any lane is resident.
     pub async fn monitor(self: Arc<Self>) {
         loop {
+            if lock(&self.inner).lanes.is_empty() {
+                self.lane_added.notified().await;
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
             self.sweep().await;
         }
