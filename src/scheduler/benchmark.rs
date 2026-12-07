@@ -20,6 +20,7 @@ pub(crate) enum Benchmark {
 
 impl Scheduler {
     pub(crate) fn benchmark_args(&self, args: &Map<String, Value>) -> Result<Benchmark, Failure> {
+        self.refresh_models();
         let invalid = || Failure::new(ErrorName::InvalidInput, "invalid benchmark parameters");
         let unavailable = || Failure::new(ErrorName::NotInstalled, "model is not installed");
         let unsupported = || {

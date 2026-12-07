@@ -187,6 +187,8 @@ impl Lane {
 
 struct Inner {
     models: BTreeMap<String, Model>,
+    /// Identity of each model table file when `models` was read.
+    model_stamps: Vec<Option<SourceStamp>>,
     services: services::Store,
     policy: memory_policy::Store,
     lanes: BTreeMap<String, Lane>,
@@ -194,6 +196,29 @@ struct Inner {
     measured: BTreeMap<String, u64>,
     failed_onnx_devices: HashMap<String, String>,
     running: usize,
+}
+
+/// A model table file's identity: device, inode, size and change times. A
+/// replaced or rewritten file differs in at least one of them.
+type SourceStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn source_stamps(sources: &[(PathBuf, String)]) -> Vec<Option<SourceStamp>> {
+    use std::os::unix::fs::MetadataExt as _;
+    sources
+        .iter()
+        .map(|(path, _)| {
+            let m = std::fs::metadata(path).ok()?;
+            Some((
+                m.dev(),
+                m.ino(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ))
+        })
+        .collect()
 }
 
 /// The scheduler.
@@ -269,8 +294,10 @@ impl Scheduler {
             .and_then(|p| memory_policy::read_private(&p).ok().flatten())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let model_stamps = source_stamps(&cfg.model_sources);
         let inner = Inner {
             models: profiles::load(&cfg.model_sources),
+            model_stamps,
             services: services::Store::open(state("ai-services.json")),
             policy: memory_policy::Store::open(state("ai-memory.json")),
             lanes: BTreeMap::new(),
@@ -329,9 +356,26 @@ impl Scheduler {
 
     /// Re-reads the model tables after an install or removal.
     pub fn reload_models(&self) {
+        // Stamp first: a change during the read is then seen by the next check.
+        let stamps = source_stamps(&self.cfg.model_sources);
         let models = profiles::load(&self.cfg.model_sources);
-        lock(&self.inner).models = models;
+        {
+            let mut inner = lock(&self.inner);
+            inner.models = models;
+            inner.model_stamps = stamps;
+        }
         self.emit(&["models", "services", "capabilities"]);
+    }
+
+    /// Re-reads the model tables if one changed since they were read: a
+    /// system package or the model tool can install a model while we run.
+    /// Checked when a request arrives rather than watched, so an idle
+    /// service stays asleep.
+    pub fn refresh_models(&self) {
+        let stamps = source_stamps(&self.cfg.model_sources);
+        if lock(&self.inner).model_stamps != stamps {
+            self.reload_models();
+        }
     }
 
     /// `Changed` notifications for Settings.
@@ -582,6 +626,7 @@ impl Scheduler {
         out: mpsc::UnboundedSender<Frame>,
     ) {
         let id = job.id;
+        self.refresh_models();
         if let Err(failure) = self.execute(job, fds, &mut cancel, &out, None).await {
             let _ = out.send(Frame::new(Message::Failed { id, failure }));
         }

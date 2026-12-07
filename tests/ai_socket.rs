@@ -802,3 +802,53 @@ async fn install_and_remove_run_the_model_tool() {
         .unwrap_err();
     assert_eq!(bad.error, ErrorName::InvalidInput);
 }
+
+#[tokio::test]
+async fn model_tables_changed_outside_the_service_apply_without_a_restart() {
+    let f = start(None);
+    let mut b = connect(&f).await;
+    let shipped = std::fs::read_to_string(f.path("ai-models.json")).unwrap();
+    let mut table: Value = serde_json::from_str(&shipped).unwrap();
+    // Package and command-line installs replace the table file in one rename.
+    let publish = |table: &Value| {
+        let pending = f.path("ai-models.json.pending");
+        std::fs::write(&pending, table.to_string()).unwrap();
+        std::fs::rename(&pending, f.path("ai-models.json")).unwrap();
+    };
+    assert!(pid(&b.run(Capability::Ocr, json!({})).await) > 0);
+
+    let ocr = table["models"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fake-ocr")
+        .unwrap();
+    publish(&table);
+    let gone = b.run(Capability::Ocr, json!({})).await;
+    assert_eq!(failure(&gone).error, ErrorName::NotInstalled);
+    let caps = b
+        .control("GetCapabilities", json!({"capabilities": ["ocr"]}))
+        .await
+        .unwrap();
+    assert_eq!(caps["ocr"]["state"], "unavailable");
+
+    table["models"]["fake-ocr"] = ocr;
+    publish(&table);
+    let listed = b
+        .control("ListModels", json!({"service": "ocr"}))
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["id"], "fake-ocr");
+    assert!(pid(&b.run(Capability::Ocr, json!({})).await) > 0);
+
+    // An unchanged table is not re-read or announced again.
+    let mut changes = f.scheduler.subscribe();
+    b.control("ListModels", json!({"service": "ocr"}))
+        .await
+        .unwrap();
+    assert!(changes.try_recv().is_err());
+    publish(&table);
+    b.control("ListModels", json!({"service": "ocr"}))
+        .await
+        .unwrap();
+    assert!(changes.try_recv().unwrap().contains(&"models".to_owned()));
+}

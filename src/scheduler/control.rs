@@ -73,6 +73,7 @@ impl Scheduler {
     /// # Errors
     /// The typed failure for the reply.
     pub async fn control(&self, method: &str, args: &Map<String, Value>) -> Result<Value, Failure> {
+        self.refresh_models();
         match method {
             "GetCapabilities" => Ok(self.capabilities(args)),
             "ListServices" => Ok(self.list_services()),
