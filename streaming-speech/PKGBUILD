@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 pkgname=enzimos-streaming-speech
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Offline streaming English recognition for enzimOS Voice Typing'
 arch=('x86_64')
 url='https://github.com/enz1m/enzimos-inference-service'
@@ -45,7 +45,9 @@ package() {
     local glibc onnxruntime
     glibc=$(pacman -Q glibc)
     onnxruntime=$(pacman -Q onnxruntime-cpu)
-    depends+=("glibc=${glibc#* }" "onnxruntime-cpu=${onnxruntime#* }")
+    onnxruntime=${onnxruntime#* }
+    # libonnxruntime versions its symbols by upstream release, so any pkgrel of it links.
+    depends+=("glibc=${glibc#* }" "onnxruntime=${onnxruntime%-*}")
     local dest="$pkgdir/usr/lib/enzimos-inference/streaming-speech"
     local notices="$pkgdir/usr/share/licenses/$pkgname"
     local units="$pkgdir/usr/lib/systemd/user"
