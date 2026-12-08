@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 [Unit]
-Description=Set up on-device AI for this account (first login)
+Description=Set up on-device AI for this account
+ConditionPathExists=%E/enzimos/local-ai-enabled
+ConditionPathExists=!%E/enzimos/local-ai-disabled
 ConditionPathExists=|!%E/enzimos/inference.json
 ConditionPathExists=|!%E/enzimos/ai-providers.json
 PartOf=enzui-session.target

@@ -79,14 +79,15 @@ Installed models remain available when an offer disappears from the catalog.
 and dictation uses it. Removing the model removes the choice (dictation then
 falls back to `whisper-base`).
 
-## First login
+## Account setup
 
-The `enzimos-ai-setup` user unit runs `enzimos-inference-models setup` before
-the inference and gateway services start. It validates every entry in
+Welcome and Settings start the `enzimos-ai-setup` user unit when the account
+enables local AI. The unit checks the account's opt-in and disabled markers in
+the user manager's XDG configuration directory. It validates every entry in
 `/usr/share/enzimos/models/models.tsv` before publishing a new model registry.
 The models remain in their installed location. Setup also creates the local
 gateway configuration when it is absent. Existing configuration files are
-preserved. The units use the user manager's XDG configuration directory.
+preserved.
 
 ## Request contract
 
