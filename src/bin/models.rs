@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID | catalog-v2 refresh | catalog-v2 install ID [--allow-metered] | catalog-v2 remove ID";
+const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID | catalog-v2 refresh | catalog-v2 install ID [--allow-metered] | catalog-v2 remove ID | catalog-v2 recommended";
 
 fn home(var: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(var)
@@ -293,7 +293,8 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("catalog-v2") {
         let result = catalog_v2_command(&args[1..], &state_home, fixture || unmetered());
-        if result.is_ok() {
+        // Listing changes nothing, and Settings repeats it while open.
+        if result.is_ok() && args[1..] != ["recommended"] {
             reschedule_catalog(&config_dir, &data_home);
         }
         return report(result);
@@ -659,10 +660,11 @@ fn discard_partial(store: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// `catalog-v2 refresh | install ID | remove ID`. Runs outside the inference
+/// `catalog-v2 refresh | install ID | remove ID | recommended`. Runs outside the inference
 /// sandbox (inference has no network and a read-only home): inference starts
 /// it in a transient unit for `Control.InstallModel` / `RemoveModel`.
 /// `install` prints `progress DONE TOTAL` lines (bytes) on stdout.
+/// `recommended` lists the suggested default for each capability.
 fn catalog_v2_command(
     args: &[String],
     state_home: &std::path::Path,
@@ -724,8 +726,52 @@ fn catalog_v2_command(
                 .map(|_| ())
         }
         [cmd, id] if cmd == "remove" => store.remove(id),
+        [cmd] if cmd == "recommended" => {
+            let verified = match source.open(&cache, now) {
+                Ok(v) if !v.expired || !may_download => v,
+                Ok(_) => source.refresh(&cache, now).map_err(|e| e.to_string())?,
+                Err(_) if may_download => source.refresh(&cache, now).map_err(|e| e.to_string())?,
+                Err(e) => return Err(e.to_string()),
+            };
+            let registry = store.registry()?;
+            let mut out = std::io::stdout();
+            out.write_all(recommended(&verified, &registry).as_bytes())
+                .map_err(|e| e.to_string())
+        }
         _ => Err(USAGE.into()),
     }
+}
+
+/// One line per capability an offer is the suggested default for:
+/// `ID<TAB>CAPABILITY<TAB>BYTES<TAB>STATE<TAB>TITLE`. STATE is `installed`
+/// when any installed bundle already serves the capability, else `available`.
+fn recommended(
+    verified: &enzimos_inference_service::models::catalog_v2::Verified,
+    registry: &enzimos_inference_service::models::catalog_v2::install::Registry,
+) -> String {
+    use std::fmt::Write as _;
+    let mut lines = String::new();
+    for offer in verified.offers(CLIENT_VERSION) {
+        for capability in offer
+            .default_for
+            .iter()
+            .filter(|capability| offer.capabilities.contains(capability))
+        {
+            let served = registry
+                .models
+                .values()
+                .any(|model| model.capabilities.contains(capability));
+            let title: String = offer.title.chars().filter(|c| !c.is_control()).collect();
+            let _ = writeln!(
+                lines,
+                "{}\t{capability}\t{}\t{}\t{title}",
+                offer.id,
+                offer.bytes(),
+                if served { "installed" } else { "available" },
+            );
+        }
+    }
+    lines
 }
 
 /// The client version compared with offers' `min_client`.
@@ -735,6 +781,47 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recommended_lists_each_default_and_whether_its_capability_is_served() {
+        use enzimos_inference_service::models::catalog_v2::{Catalog, Verified, install::Registry};
+        let offer = |id: &str, capability: &str, default: bool| {
+            json!({
+                "id": id, "revision": 1, "title": format!("{id} title"), "description": "d",
+                "capabilities": [capability], "profile": "p",
+                "runtime": {"engine": "onnxruntime"}, "languages": ["en"],
+                "files": [{"role": "model", "url": "u", "bytes": 1000, "sha256": "s"},
+                          {"role": "dict", "url": "u", "bytes": 24, "sha256": "s"}],
+                "license": "MIT", "license_url": "u", "attribution": "a",
+                "memory": {"resident_mib": 1, "peak_mib": 1}, "quality": "standard",
+                "default_for": if default { vec![capability] } else { Vec::new() },
+            })
+        };
+        let catalog: Catalog = serde_json::from_value(json!({
+            "schema": 2, "sequence": 1, "generated": "g", "expires": "e", "revoked": [],
+            "offers": [offer("ocr-a", "ocr", true), offer("ocr-b", "ocr", false),
+                       offer("detect", "vision.detect", true)],
+        }))
+        .unwrap();
+        let verified = Verified {
+            catalog,
+            expired: false,
+            sha256: String::new(),
+        };
+        let mut installed = offer("ocr-b", "ocr", false);
+        let extra = json!({"path": "/m", "digest": "d", "files": [], "catalog_sequence": 1});
+        installed
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let registry: Registry =
+            serde_json::from_value(json!({"schema": 1, "models": {"ocr-b": installed}})).unwrap();
+        assert_eq!(
+            recommended(&verified, &registry),
+            "ocr-a\tocr\t1024\tinstalled\tocr-a title\n\
+             detect\tvision.detect\t1024\tavailable\tdetect title\n"
+        );
+    }
 
     #[test]
     fn catalog_timer_requires_an_installed_legacy_model() {
