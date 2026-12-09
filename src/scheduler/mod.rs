@@ -1021,6 +1021,17 @@ impl Scheduler {
         }
     }
 
+    /// The effective dedicated GPU memory budget. Detecting GPUs may query
+    /// a driver tool, so this can block briefly.
+    pub(crate) fn gpu_cap_mib(&self) -> u64 {
+        let machine = self.machine();
+        lock(&self.inner)
+            .policy
+            .stored
+            .effective(&machine)
+            .gpu_cap_mib
+    }
+
     /// The machine with its GPUs, for the GPU budget.
     fn machine(&self) -> memory_policy::Machine {
         memory_policy::Machine {

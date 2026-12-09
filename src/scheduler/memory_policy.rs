@@ -115,13 +115,12 @@ pub fn parse_nvidia_smi(text: &str) -> NvidiaMemory {
         .collect()
 }
 
-fn query_nvidia_smi() -> Option<NvidiaMemory> {
+/// Runs `nvidia-smi` with `args` and returns its output, or `None` when the
+/// tool is missing, fails or does not answer in time.
+fn run_nvidia_smi(args: &[&str]) -> Option<String> {
     use std::io::Read as _;
     let mut child = std::process::Command::new(NVIDIA_SMI)
-        .args([
-            "--query-gpu=pci.bus_id,memory.total,memory.used",
-            "--format=csv,noheader,nounits",
-        ])
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -148,7 +147,41 @@ fn query_nvidia_smi() -> Option<NvidiaMemory> {
         .take(64 * 1024)
         .read_to_string(&mut text)
         .ok()?;
-    Some(parse_nvidia_smi(&text))
+    Some(text)
+}
+
+fn query_nvidia_smi() -> Option<NvidiaMemory> {
+    run_nvidia_smi(&[
+        "--query-gpu=pci.bus_id,memory.total,memory.used",
+        "--format=csv,noheader,nounits",
+    ])
+    .map(|text| parse_nvidia_smi(&text))
+}
+
+/// The VRAM in MiB that `nvidia-smi --query-compute-apps=pid,used_memory
+/// --format=csv,noheader,nounits` attributes to `pid`, summed over GPUs.
+/// `None` when the process holds no reported VRAM.
+pub fn parse_nvidia_process_vram(text: &str, pid: u32) -> Option<u64> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(str::trim);
+            (fields.next()?.parse::<u32>().ok()? == pid)
+                .then(|| fields.next()?.parse::<u64>().ok())
+                .flatten()
+        })
+        .reduce(u64::saturating_add)
+        .filter(|mib| *mib > 0)
+}
+
+/// Dedicated VRAM the NVIDIA driver attributes to `pid`. The proprietary
+/// driver reports none of it through DRM fdinfo. Blocks for at most a few
+/// seconds.
+pub fn nvidia_process_vram_mib(pid: u32) -> Option<u64> {
+    let text = run_nvidia_smi(&[
+        "--query-compute-apps=pid,used_memory",
+        "--format=csv,noheader,nounits",
+    ])?;
+    parse_nvidia_process_vram(&text, pid)
 }
 
 /// VRAM of the NVIDIA GPUs, from the driver's management tool.
@@ -755,6 +788,16 @@ mod tests {
         let policy = next.describe(&m, 0);
         assert_eq!(policy["gpus"][0]["vram_free_mib"], 15359);
         assert_eq!(policy["gpus"][0]["unified"], false);
+    }
+
+    #[test]
+    fn nvidia_process_rows() {
+        let text = "4242, 1162\n17, 300\n4242, 10\n42, 99\n[N/A], 5\n";
+        assert_eq!(parse_nvidia_process_vram(text, 4242), Some(1172));
+        assert_eq!(parse_nvidia_process_vram(text, 17), Some(300));
+        assert_eq!(parse_nvidia_process_vram(text, 9), None);
+        assert_eq!(parse_nvidia_process_vram("9, [N/A]\n9, 0\n", 9), None);
+        assert_eq!(parse_nvidia_process_vram("", 9), None);
     }
 
     #[test]

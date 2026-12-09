@@ -23,6 +23,9 @@ struct Measurement {
     prompt_ms: f64,
     generation_ms: f64,
     peak_mib: f64,
+    /// Dedicated VRAM, where it is not part of `peak_mib`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu_mib: Option<u64>,
 }
 
 impl Measurement {
@@ -102,6 +105,35 @@ fn candidate(config: &Value, hw: &Value, model: &str) -> bool {
             .is_some_and(|devices| !devices.is_empty())
 }
 
+/// Whether the machine has an NVIDIA GPU, whose dedicated memory the driver
+/// reports only through its own tool.
+fn nvidia_device(hw: &Value) -> bool {
+    hw["devices"]
+        .as_array()
+        .is_some_and(|devices| devices.iter().any(|d| d["driver"] == "nvidia"))
+}
+
+/// Checks that a Vulkan worker's GPU memory is accounted for. Memory the DRM
+/// driver attributes to the worker is system RAM and already counts against
+/// its memory limit. Dedicated NVIDIA VRAM is held to the GPU budget instead.
+fn gpu_memory(
+    driver_mib: f64,
+    vram_mib: Option<u64>,
+    gpu_cap_mib: Option<u64>,
+) -> Result<Option<u64>, &'static str> {
+    if let (Some(vram), Some(cap)) = (vram_mib, gpu_cap_mib) {
+        return if vram + MARGIN_MIB > cap {
+            Err(WORKER_HEADROOM)
+        } else {
+            Ok(Some(vram))
+        };
+    }
+    if driver_mib <= 0.0 {
+        return Err("Vulkan worker has no attributable GPU system memory");
+    }
+    Ok(None)
+}
+
 pub(super) fn runtime_libraries(directory: &Path) -> Option<Map<String, Value>> {
     let libraries = std::fs::read_dir(directory)
         .ok()?
@@ -117,7 +149,14 @@ pub(super) fn runtime_libraries(directory: &Path) -> Option<Map<String, Value>> 
     Some(libraries)
 }
 
-fn key(config: &Value, hw: &Value, model: &str, cpu: &Value, vulkan: &Value) -> Option<String> {
+fn key(
+    config: &Value,
+    hw: &Value,
+    model: &str,
+    cpu: &Value,
+    vulkan: &Value,
+    gpu_cap_mib: Option<u64>,
+) -> Option<String> {
     let runtime = |backend: &str| {
         let config = &config["runtimes"][backend];
         let path = Path::new(config["server"].as_str()?);
@@ -129,12 +168,16 @@ fn key(config: &Value, hw: &Value, model: &str, cpu: &Value, vulkan: &Value) -> 
             runtime_libraries(path.parent()?)?
         ]))
     };
-    Some(policy::fingerprint(&json!({
+    let mut identity = json!({
         "schema": 2, "hardware": hw, "vulkan_drivers": policy::vulkan_driver_identity(),
         "weights": config["models"][model]["sha256"], "budget": policy::memory_mib(config),
         "context": policy::context_for_model(config, model),
         "cpu": [runtime("cpu")?, cpu], "vulkan": [runtime("vulkan")?, vulkan],
-    })))
+    });
+    if let Some(cap) = gpu_cap_mib {
+        identity["gpu_budget"] = json!(cap);
+    }
+    Some(policy::fingerprint(&identity))
 }
 
 fn compact_retry(config: &Value, full_context: u64, reason: &str) -> bool {
@@ -325,7 +368,15 @@ impl Supervisor {
         vulkan["load_mode"] = json!("none");
         vulkan["repack"] = json!(false);
         vulkan["ubatch_size"] = json!(32);
-        let Some(key) = key(config, hw, model, cpu, &vulkan) else {
+        let gpu_cap = if nvidia_device(hw) {
+            let scheduler = std::sync::Arc::clone(&scheduler);
+            tokio::task::spawn_blocking(move || scheduler.gpu_cap_mib())
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let Some(key) = key(config, hw, model, cpu, &vulkan, gpu_cap) else {
             return false;
         };
         let full_context = policy::context_for_model(config, model);
@@ -355,6 +406,7 @@ impl Supervisor {
                         &scheduler,
                         &leaf,
                         false,
+                        gpu_cap,
                     )
                     .await
                 {
@@ -374,12 +426,12 @@ impl Supervisor {
                     return false;
                 };
                 let cpu = self
-                    .check_worker(engine, model, config, cpu, &scheduler, &leaf, true)
+                    .check_worker(engine, model, config, cpu, &scheduler, &leaf, true, None)
                     .await;
                 self.stop(engine).await;
                 let measured = match cpu {
                     Ok(cpu) => self
-                        .qualify_gpu_context(engine, model, config, &vulkan, &scheduler)
+                        .qualify_gpu_context(engine, model, config, &vulkan, &scheduler, gpu_cap)
                         .await
                         .map(|result| result.map(|(context, gpu)| (context, cpu, gpu))),
                     Err(reason) => Err(reason),
@@ -428,6 +480,7 @@ impl Supervisor {
         config: &Value,
         profile: &Value,
         scheduler: &Scheduler,
+        gpu_cap: Option<u64>,
     ) -> Result<Option<(u64, Measurement)>, &'static str> {
         let budget = policy::memory_mib(config) as u64;
         let full_context = policy::context_for_model(config, model);
@@ -435,7 +488,9 @@ impl Supervisor {
             return Ok(None);
         };
         let first = self
-            .check_worker(engine, model, config, profile, scheduler, &leaf, true)
+            .check_worker(
+                engine, model, config, profile, scheduler, &leaf, true, gpu_cap,
+            )
             .await;
         if !first
             .as_ref()
@@ -449,9 +504,11 @@ impl Supervisor {
         };
         let mut compact = config.clone();
         compact["context"] = json!(COMPACT_VULKAN_CONTEXT);
-        self.check_worker(engine, model, &compact, profile, scheduler, &leaf, true)
-            .await
-            .map(|measurement| Some((COMPACT_VULKAN_CONTEXT, measurement)))
+        self.check_worker(
+            engine, model, &compact, profile, scheduler, &leaf, true, gpu_cap,
+        )
+        .await
+        .map(|measurement| Some((COMPACT_VULKAN_CONTEXT, measurement)))
     }
 
     async fn check_worker(
@@ -463,6 +520,7 @@ impl Supervisor {
         scheduler: &Scheduler,
         leaf: &Leaf,
         benchmark: bool,
+        gpu_cap: Option<u64>,
     ) -> Result<Measurement, &'static str> {
         let mut memory = Memory::new(leaf).map_err(|_| "worker memory accounting unavailable")?;
         let socket = self.engine_socket();
@@ -512,16 +570,28 @@ impl Supervisor {
             } => return Err(error),
         };
         check_memory(&mut memory)?;
-        if self.state.lock().unwrap().pid.is_none() {
+        let Some(pid) = self.state.lock().unwrap().pid else {
             return Err("calibration worker exited");
-        }
-        if gpu && memory.driver <= 0.0 {
-            return Err("Vulkan worker has no attributable GPU system memory");
-        }
+        };
+        let gpu_mib = if gpu {
+            let vram = match gpu_cap {
+                Some(_) => {
+                    tokio::task::spawn_blocking(move || memory_policy::nvidia_process_vram_mib(pid))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
+            gpu_memory(memory.driver, vram, gpu_cap)?
+        } else {
+            None
+        };
         Ok(Measurement {
             prompt_ms,
             generation_ms,
             peak_mib: memory.total,
+            gpu_mib,
         })
     }
 
@@ -635,6 +705,7 @@ mod tests {
             prompt_ms: 1.0,
             generation_ms: 1.0,
             peak_mib: 1.0,
+            gpu_mib: None,
         };
         Store::open(path).record(
             "fingerprint".into(),
@@ -682,7 +753,8 @@ mod tests {
         let hw = json!({"worker_cpus":[1,2], "devices": [{"driver":"graphics"}]});
         let cpu = json!({"backend":"cpu"});
         let vulkan = json!({"backend":"vulkan"});
-        let make_key = |config: &Value, hw: &Value| key(config, hw, "m", &cpu, &vulkan).unwrap();
+        let make_key =
+            |config: &Value, hw: &Value| key(config, hw, "m", &cpu, &vulkan, None).unwrap();
         let original = make_key(&config, &hw);
         std::fs::write(dir.path().join("unrelated.json"), "{}").unwrap();
         assert_eq!(make_key(&config, &hw), original);
@@ -702,9 +774,48 @@ mod tests {
         assert_ne!(upgraded, original);
         config["runtimes"]["vulkan"]["revision"] = json!("updated");
         assert_ne!(make_key(&config, &hw), upgraded);
+        // A GPU budget is part of the identity only where it applies.
+        let budgeted = |cap| key(&config, &hw, "m", &cpu, &vulkan, Some(cap)).unwrap();
+        assert_ne!(budgeted(7680), upgraded);
+        assert_ne!(budgeted(7680), budgeted(1024));
         assert!(candidate(&config, &hw, "m"));
         config["gpu_device"] = json!("Vulkan1");
         assert!(!candidate(&config, &hw, "m"));
+    }
+
+    #[test]
+    fn nvidia_vram_counts_against_the_gpu_budget() {
+        assert!(nvidia_device(&json!({"devices":[
+            {"driver":"i915"}, {"driver":"nvidia"}
+        ]})));
+        assert!(!nvidia_device(&json!({"devices":[{"driver":"amdgpu"}]})));
+        // DRM-attributed system memory keeps its meaning on other drivers.
+        assert_eq!(gpu_memory(512.0, None, None), Ok(None));
+        assert_eq!(
+            gpu_memory(0.0, None, None),
+            Err("Vulkan worker has no attributable GPU system memory")
+        );
+        // An NVIDIA GPU without a per-process reading is still refused.
+        assert_eq!(
+            gpu_memory(0.0, None, Some(7680)),
+            Err("Vulkan worker has no attributable GPU system memory")
+        );
+        assert_eq!(gpu_memory(0.0, Some(1162), Some(7680)), Ok(Some(1162)));
+        // Dedicated VRAM over the budget asks for the compact context.
+        assert_eq!(
+            gpu_memory(0.0, Some(1162), Some(1200)),
+            Err(WORKER_HEADROOM)
+        );
+        assert!(compact_retry(
+            &json!({}),
+            DEFAULT_VULKAN_CONTEXT,
+            WORKER_HEADROOM
+        ));
+        // An integrated GPU beside the NVIDIA card does not hide its VRAM.
+        assert_eq!(
+            gpu_memory(30.0, Some(1162), Some(1024)),
+            Err(WORKER_HEADROOM)
+        );
     }
 
     #[test]
