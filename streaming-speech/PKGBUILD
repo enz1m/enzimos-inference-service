@@ -47,7 +47,7 @@ package() {
     onnxruntime=$(pacman -Q onnxruntime-cpu)
     onnxruntime=${onnxruntime#* }
     # libonnxruntime versions its symbols by upstream release, so any pkgrel of it links.
-    depends+=("glibc=${glibc#* }" "onnxruntime=${onnxruntime%-*}")
+    depends+=("glibc>=${glibc#* }" "onnxruntime=${onnxruntime%-*}")
     local dest="$pkgdir/usr/lib/enzimos-inference/streaming-speech"
     local notices="$pkgdir/usr/share/licenses/$pkgname"
     local units="$pkgdir/usr/lib/systemd/user"
