@@ -452,11 +452,12 @@ impl Scheduler {
     }
 
     fn memory_policy(&self) -> Value {
+        let machine = self.machine();
         let inner = lock(&self.inner);
         inner
             .policy
             .stored
-            .describe(&self.machine(), self.used_mib(&inner))
+            .describe(&machine, self.used_mib(&inner))
     }
 
     async fn set_memory_policy(&self, args: &Map<String, Value>) -> Result<Value, Failure> {

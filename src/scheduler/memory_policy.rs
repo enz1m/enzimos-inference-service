@@ -83,14 +83,113 @@ pub fn gpu_safe_max_mib(gpus: &[Gpu]) -> u64 {
 /// Integrated GPUs report at most this much "VRAM" (a firmware carve-out).
 const UNIFIED_CARVEOUT_MAX_MIB: u64 = 2048;
 
+/// NVIDIA's management tool, shipped with its proprietary driver.
+const NVIDIA_SMI: &str = "/usr/bin/nvidia-smi";
+/// How long an NVIDIA memory reading is reused.
+const NVIDIA_CACHE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Longest wait for the NVIDIA query.
+const NVIDIA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Total and used VRAM in MiB by normalized PCI slot.
+pub type NvidiaMemory = std::collections::HashMap<String, (u64, u64)>;
+
+/// `0000:00:1e.0` from `00000000:00:1E.0`.
+fn normalize_pci_slot(id: &str) -> Option<String> {
+    let (domain, rest) = id.trim().split_once(':')?;
+    let domain = u32::from_str_radix(domain, 16).ok()?;
+    Some(format!("{domain:04x}:{}", rest.to_ascii_lowercase()))
+}
+
+/// Parses `nvidia-smi --query-gpu=pci.bus_id,memory.total,memory.used
+/// --format=csv,noheader,nounits`. Devices without a memory reading
+/// (`[N/A]`, as on GPUs that share system memory) are left out.
+pub fn parse_nvidia_smi(text: &str) -> NvidiaMemory {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(str::trim);
+            let slot = normalize_pci_slot(fields.next()?)?;
+            let total = fields.next()?.parse::<u64>().ok()?;
+            let used = fields.next()?.parse::<u64>().ok()?;
+            (total > 0).then_some((slot, (total, used.min(total))))
+        })
+        .collect()
+}
+
+fn query_nvidia_smi() -> Option<NvidiaMemory> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(NVIDIA_SMI)
+        .args([
+            "--query-gpu=pci.bus_id,memory.total,memory.used",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if start.elapsed() < NVIDIA_TIMEOUT => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    child
+        .stdout
+        .take()?
+        .take(64 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(parse_nvidia_smi(&text))
+}
+
+/// VRAM of the NVIDIA GPUs, from the driver's management tool.
+///
+/// Readings are reused for a few seconds, and indefinitely while every
+/// NVIDIA GPU is runtime-suspended, so that reading the policy neither
+/// spawns a query per call nor wakes a sleeping GPU.
+fn nvidia_memory(suspended: bool) -> NvidiaMemory {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, NvidiaMemory)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, memory)) = cache.as_ref()
+        && (suspended || at.elapsed() < NVIDIA_CACHE)
+    {
+        return memory.clone();
+    }
+    let memory = query_nvidia_smi().unwrap_or_default();
+    *cache = Some((std::time::Instant::now(), memory.clone()));
+    memory
+}
+
 /// Reads GPUs from `<sysfs>/class/drm/card*/device`.
 ///
 /// amdgpu exposes `mem_info_vram_total` / `mem_info_vram_used`; a device
 /// with at most a 2 GiB carve-out is treated as an APU sharing system RAM.
-/// i915 and xe without VRAM files are integrated. Other drivers (the
-/// proprietary NVIDIA driver exposes nothing here) are not listed.
+/// i915 and xe without VRAM files are integrated. The proprietary NVIDIA
+/// driver exposes no memory here; its VRAM comes from `nvidia-smi`. Other
+/// drivers are not listed.
 pub fn detect_gpus(sysfs: &Path) -> Vec<Gpu> {
+    detect_gpus_with(sysfs, nvidia_memory)
+}
+
+/// [`detect_gpus`] with the NVIDIA memory query supplied. It is called at
+/// most once, only when an NVIDIA device is present, with whether every
+/// NVIDIA device is runtime-suspended.
+pub fn detect_gpus_with(sysfs: &Path, nvidia: impl FnOnce(bool) -> NvidiaMemory) -> Vec<Gpu> {
     let mut gpus = Vec::new();
+    let mut nvidia = Some(nvidia);
+    let mut nvidia_vram: Option<NvidiaMemory> = None;
     let Ok(entries) = std::fs::read_dir(sysfs.join("class/drm")) else {
         return gpus;
     };
@@ -134,6 +233,25 @@ pub fn detect_gpus(sysfs: &Path) -> Vec<Gpu> {
                 vram_used_mib: 0,
                 unified: true,
             },
+            ("nvidia", None) => {
+                if nvidia_vram.is_none() {
+                    let suspended = nvidia_all_suspended(sysfs);
+                    nvidia_vram = Some(nvidia.take().map(|q| q(suspended)).unwrap_or_default());
+                }
+                let Some(&(total, used)) = normalize_pci_slot(&slot)
+                    .and_then(|s| nvidia_vram.as_ref().and_then(|m| m.get(&s)))
+                else {
+                    continue;
+                };
+                // Discrete whatever its size: a small dedicated VRAM is
+                // not a carve-out from system RAM.
+                Gpu {
+                    name: format!("{driver} {slot}"),
+                    vram_total_mib: total,
+                    vram_used_mib: used,
+                    unified: false,
+                }
+            }
             _ => continue,
         };
         // One DRM device may have multiple card entries.
@@ -142,6 +260,27 @@ pub fn detect_gpus(sysfs: &Path) -> Vec<Gpu> {
         }
     }
     gpus
+}
+
+/// Every NVIDIA DRM device reports runtime PM status `suspended`.
+fn nvidia_all_suspended(sysfs: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(sysfs.join("class/drm")) else {
+        return false;
+    };
+    let mut any = false;
+    for entry in entries.flatten() {
+        let device = entry.path().join("device");
+        let uevent = std::fs::read_to_string(device.join("uevent")).unwrap_or_default();
+        if !uevent.lines().any(|l| l == "DRIVER=nvidia") {
+            continue;
+        }
+        any = true;
+        let status = std::fs::read_to_string(device.join("power/runtime_status"));
+        if !status.is_ok_and(|s| s.trim() == "suspended") {
+            return false;
+        }
+    }
+    any
 }
 
 /// `MemTotal` and `MemAvailable` in MiB from `/proc/meminfo` text.
@@ -535,13 +674,110 @@ mod tests {
             None,
         );
         std::fs::create_dir_all(dir.path().join("class/drm/card1-DP-1")).unwrap();
-        let gpus = detect_gpus(dir.path());
+        let mut queried = false;
+        let gpus = detect_gpus_with(dir.path(), |_| {
+            queried = true;
+            NvidiaMemory::new()
+        });
+        assert!(!queried, "no NVIDIA query without an NVIDIA device");
         assert_eq!(gpus.len(), 3, "{gpus:?}");
         assert!(gpus[0].unified && gpus[0].name.starts_with("i915"));
         assert!(!gpus[1].unified);
         assert_eq!(gpus[1].vram_total_mib, 8176);
         assert_eq!(gpus[1].vram_used_mib, 300);
         assert!(gpus[2].unified, "a 512 MiB carve-out is an APU");
+    }
+
+    fn nvidia_fixture(runtime_status: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let card = |n: &str, uevent: &str| {
+            let d = dir.path().join("class/drm").join(n).join("device");
+            std::fs::create_dir_all(d.join("power")).unwrap();
+            std::fs::write(d.join("uevent"), uevent).unwrap();
+            std::fs::write(d.join("power/runtime_status"), runtime_status).unwrap();
+        };
+        card("card0", "DRIVER=simple-framebuffer\n");
+        card(
+            "card1",
+            "DRIVER=nvidia\nPCI_ID=10DE:1EB8\nPCI_SLOT_NAME=0000:00:1e.0\n",
+        );
+        dir
+    }
+
+    #[test]
+    fn nvidia_smi_rows() {
+        let text = "00000000:00:1E.0, 15360, 1\n00000000:65:00.0, [N/A], [N/A]\n\
+                    00000001:02:00.0, 2048, 100\ngarbage\n";
+        let memory = parse_nvidia_smi(text);
+        assert_eq!(memory.len(), 2, "{memory:?}");
+        assert_eq!(memory.get("0000:00:1e.0"), Some(&(15360, 1)));
+        assert_eq!(memory.get("0001:02:00.0"), Some(&(2048, 100)));
+    }
+
+    #[test]
+    fn nvidia_gpus_are_discrete_with_driver_reported_vram() {
+        let dir = nvidia_fixture("active\n");
+        let mut asked = Vec::new();
+        let gpus = detect_gpus_with(dir.path(), |suspended| {
+            asked.push(suspended);
+            parse_nvidia_smi("00000000:00:1E.0, 15360, 1\n")
+        });
+        assert_eq!(asked, [false], "queried once, awake");
+        assert_eq!(
+            gpus,
+            [Gpu {
+                name: "nvidia 0000:00:1e.0".into(),
+                vram_total_mib: 15360,
+                vram_used_mib: 1,
+                unified: false,
+            }]
+        );
+        // Same margins as other dedicated GPUs: half by default, at most 85%.
+        assert_eq!(default_gpu_cap_mib(&gpus), 7680);
+        assert_eq!(gpu_safe_max_mib(&gpus), 13056);
+        let m = Machine {
+            ram_total_mib: 15_600,
+            ram_available_mib: 12_000,
+            gpus,
+        };
+        let s = Stored {
+            schema: 1,
+            ..Stored::default()
+        };
+        assert_eq!(s.effective(&m).gpu_cap_mib, 7680);
+        let mut changes = Map::new();
+        changes.insert("gpu_cap_mib".into(), json!(1024));
+        let next = s.change(&changes, "0", &m).expect("in range");
+        assert_eq!(next.effective(&m).gpu_cap_mib, 1024);
+        changes.insert("gpu_cap_mib".into(), json!(13057));
+        let e = next.change(&changes, "1", &m).unwrap_err();
+        assert_eq!(e.error, ErrorName::InvalidInput);
+        let policy = next.describe(&m, 0);
+        assert_eq!(policy["gpus"][0]["vram_free_mib"], 15359);
+        assert_eq!(policy["gpus"][0]["unified"], false);
+    }
+
+    #[test]
+    fn small_nvidia_vram_is_not_a_carve_out() {
+        let dir = nvidia_fixture("active\n");
+        let gpus = detect_gpus_with(dir.path(), |_| {
+            parse_nvidia_smi("00000000:00:1E.0, 2048, 0\n")
+        });
+        assert!(!gpus[0].unified, "{gpus:?}");
+        assert_eq!(default_gpu_cap_mib(&gpus), 1024);
+    }
+
+    #[test]
+    fn nvidia_without_a_reading_is_not_listed() {
+        let dir = nvidia_fixture("suspended\n");
+        let mut asked = Vec::new();
+        let gpus = detect_gpus_with(dir.path(), |suspended| {
+            asked.push(suspended);
+            NvidiaMemory::new()
+        });
+        assert_eq!(asked, [true], "a suspended GPU is reported as such");
+        assert!(gpus.is_empty(), "{gpus:?}");
+        assert_eq!(gpu_safe_max_mib(&gpus), 0);
     }
 
     #[test]

@@ -907,7 +907,7 @@ impl Scheduler {
     ) -> Result<Worker, Failure> {
         let (expected, cap) = {
             let inner = lock(&self.inner);
-            let machine = self.machine();
+            let machine = self.ram_machine();
             (
                 Self::expected_peak(&inner, model),
                 inner.policy.stored.effective(&machine).cap_mib,
@@ -1021,7 +1021,17 @@ impl Scheduler {
         }
     }
 
+    /// The machine with its GPUs, for the GPU budget.
     fn machine(&self) -> memory_policy::Machine {
+        memory_policy::Machine {
+            gpus: memory_policy::detect_gpus(&self.cfg.sysfs),
+            ..self.ram_machine()
+        }
+    }
+
+    /// The machine without GPU detection, which may query a driver tool;
+    /// the RAM cap and idle grace do not depend on GPUs.
+    fn ram_machine(&self) -> memory_policy::Machine {
         let (ram_total_mib, ram_available_mib) = std::fs::read_to_string(&self.cfg.paths.meminfo)
             .ok()
             .and_then(|t| memory_policy::parse_meminfo(&t))
@@ -1029,7 +1039,7 @@ impl Scheduler {
         memory_policy::Machine {
             ram_total_mib,
             ram_available_mib,
-            gpus: memory_policy::detect_gpus(&self.cfg.sysfs),
+            gpus: Vec::new(),
         }
     }
 
@@ -1044,7 +1054,7 @@ impl Scheduler {
                 inner
                     .policy
                     .stored
-                    .effective(&self.machine())
+                    .effective(&self.ram_machine())
                     .idle_unload_seconds,
             );
             let shed = admission::should_shed(&self.snapshot(&inner));
@@ -1110,7 +1120,7 @@ impl Scheduler {
         }
         let cap = {
             let inner = lock(&self.inner);
-            inner.policy.stored.effective(&self.machine()).cap_mib
+            inner.policy.stored.effective(&self.ram_machine()).cap_mib
         };
         let Some(unit) = self.service_cgroup().and_then(|p| cap_unit(&p)) else {
             eprintln!("inference: no unit to apply the AI memory cap to");
