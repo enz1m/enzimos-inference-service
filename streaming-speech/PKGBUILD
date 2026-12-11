@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 pkgname=enzimos-streaming-speech
 pkgver=0.1.0
-pkgrel=5
+pkgrel=7
 pkgdesc='Offline streaming English recognition for enzimOS Voice Typing'
 arch=('x86_64')
 url='https://github.com/enz1m/enzimos-inference-service'
