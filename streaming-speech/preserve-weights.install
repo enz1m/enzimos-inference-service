@@ -1,6 +1,8 @@
 # Pacman removes files dropped by a package upgrade. Every account's session
 # service reads the saved copy, so it stays outside the root-only /var/lib/enzimos.
-pre_upgrade() {
+# A failed copy is logged and skipped: a managed live update treats a failed
+# scriptlet as an interrupted transaction, which would refuse later updates.
+_preserve_weights() {
     local source=/usr/lib/enzimos-inference/streaming-speech
     local destination=/var/lib/enzimos-streaming-speech
     local file
@@ -9,7 +11,17 @@ pre_upgrade() {
     local temporary
     temporary=$(mktemp -d "$destination.XXXXXXXX") || return 1
     for file in encoder.onnx decoder.onnx joiner.onnx silero_vad.onnx tokens.txt; do
-        install -o root -g root -m644 "$source/$file" "$temporary/$file" || return 1
+        install -o root -g root -m644 "$source/$file" "$temporary/$file" || {
+            rm -rf -- "$temporary"
+            return 1
+        }
     done
     chmod 755 "$temporary" && mv -T "$temporary" "$destination"
+}
+pre_upgrade() {
+    _preserve_weights && return 0
+    local status=$?
+    printf 'enzimOS: saving the speech recognition weights failed with status %d; continuing\n' "$status" >&2
+    logger -t enzimos-package-step -p user.warning -- "saving the speech recognition weights failed with status $status" 2>/dev/null || :
+    return 0
 }
