@@ -280,6 +280,16 @@ enum Step {
     Refuse(Failure),
 }
 
+fn log_refusal(model: &str, failure: &Failure) {
+    if matches!(
+        failure.message.as_str(),
+        "memory-headroom" | "memory-pressure" | "host-memory"
+    ) {
+        eprintln!("inference-memory: refused");
+    }
+    eprintln!("inference: {model} refused: {}", failure.message);
+}
+
 impl Scheduler {
     /// Builds the scheduler; with `cfg.delegate`, moves this process into
     /// its `supervisor` leaf first.
@@ -682,7 +692,7 @@ impl Scheduler {
                     evicting = true;
                 }
                 Step::Refuse(f) => {
-                    eprintln!("inference: {} refused: {}", model.id, f.message);
+                    log_refusal(&model.id, &f);
                     return Err(f);
                 }
                 Step::Wait => {
@@ -705,7 +715,7 @@ impl Scheduler {
                         () = tokio::time::sleep(Duration::from_millis(250)) => {}
                         () = until_cancelled(cancel) => return Err(cancelled()),
                         () = tokio::time::sleep_until(deadline) => {
-                            eprintln!("inference: {} refused: {}", model.id, f.message);
+                            log_refusal(&model.id, &f);
                             return Err(f);
                         }
                     }

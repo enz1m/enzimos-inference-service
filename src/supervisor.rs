@@ -1125,6 +1125,9 @@ impl Supervisor {
                 // Summed conservatively: some driver buffers may also appear in RSS.
                 let over = rss + driver > s.worker_memory_mib();
                 if over {
+                    if s.jobs > 0 && s.failure.as_deref() != Some(MEMORY_BUDGET_EXCEEDED) {
+                        eprintln!("inference-memory: stopped");
+                    }
                     s.failure = Some(MEMORY_BUDGET_EXCEEDED.into());
                 }
                 (over, policy::get_u64(&s.config, "idle_seconds", 60))
