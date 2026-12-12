@@ -548,7 +548,7 @@ impl Supervisor {
             let Ok(mut child) = spawn(
                 &args,
                 &[],
-                self.worker_cpus(),
+                self.auxiliary_cpus(),
                 Stdio::null(),
                 Some(&output),
                 false,
@@ -836,7 +836,7 @@ impl Supervisor {
         let Ok(child) = spawn(
             &args,
             env.as_ref().map(|env| env.as_slice()).unwrap_or_default(),
-            self.worker_cpus(),
+            self.auxiliary_cpus(),
             Stdio::null(),
             None,
             false,
@@ -1068,7 +1068,7 @@ impl Supervisor {
         let mut child = spawn(
             &args,
             env.as_ref().map(|env| env.as_slice()).unwrap_or_default(),
-            self.worker_cpus(),
+            self.auxiliary_cpus(),
             input,
             Some(&output),
             false,

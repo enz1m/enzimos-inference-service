@@ -16,7 +16,7 @@ StateDirectoryMode=0700
 UMask=0077
 Nice=15
 CPUWeight=20
-CPUQuota=200%
+CPUQuota=400%
 IOWeight=10
 # The AI memory cap (MemoryHigh/MemoryMax) is on enzimos-ai.slice, shared
 # with Voice Typing, and follows the user's setting.

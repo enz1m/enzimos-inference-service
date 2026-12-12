@@ -116,9 +116,12 @@ tool definitions, the runtime can reuse their shared prefix after replacing the
 previous chat's private tokens with an empty user message. The service keeps
 one runtime slot and writes no session transcript or disk prompt cache.
 
-The default inference memory budget is 1,900 MiB. The user unit also sets
-`MemoryHigh=2400M`, `MemoryMax=2688M`, `MemorySwapMax=0`, `CPUQuota=200%`,
-`CPUWeight=20` and `Nice=15`. Workers use at most two threads. GPU allocations need separate driver accounting and installed cgroup tests;
+The default inference memory budget is 1,900 MiB. The shared AI slice applies
+the configured memory cap. The user unit sets `MemorySwapMax=0`, `CPUQuota=400%`,
+`CPUWeight=20` and `Nice=15`. Automatic llama.cpp inference uses up to four
+distinct physical cores. The one- and two-thread preferences still cap the
+worker. Speech, OpenVINO and catalog workers keep their two-core limit.
+GPU allocations need separate driver accounting and installed cgroup tests;
 RSS alone is not a total-memory guarantee. Unqualified GPU calibration is refused.
 
 ## Build and test
@@ -156,7 +159,7 @@ context error applies beyond the full context.
 `enzimos-inference-calibrate` measures a registered local text model using an
 actual4096-token prompt and up to32 generated tokens, with no network downloads.
 It creates a transient user scope (2GiB memory, no swap,64 tasks, one CPU quota),
-uses at most two worker CPUs at low priority, and refuses an unbounded fallback.
+uses the same text worker affinity at low priority, and refuses an unbounded fallback.
 Existing inference services and their jobs/configuration remain untouched.
 
 The input config must be an owned mode0600 regular file. Runtime revision and

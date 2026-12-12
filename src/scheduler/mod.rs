@@ -126,7 +126,7 @@ impl Config {
             apply_cap: ours,
             dictation_unit: "enzimos-streaming-speech.service".into(),
             dictation_reserve_mib: 512,
-            cpus: crate::policy::cpu_budget(None),
+            cpus: crate::policy::cpu_budget(Some(2)),
             sysfs: "/sys".into(),
             load_cooldown: admission::LOAD_COOLDOWN,
             model_tool: std::env::var_os("ENZIMOS_AI_MODEL_TOOL").map_or_else(

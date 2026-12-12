@@ -358,6 +358,11 @@ impl Supervisor {
             .collect()
     }
 
+    fn auxiliary_cpus(&self) -> Vec<u32> {
+        let mut cpus = self.worker_cpus();
+        cpus.split_off(cpus.len().saturating_sub(2))
+    }
+
     /// SIGKILL the worker without waiting for it; used where nothing can be awaited.
     #[allow(unsafe_code, reason = "Linux syscall ABI (kill).")]
     fn kill_worker(&self) {
@@ -1028,7 +1033,7 @@ impl Supervisor {
         let (wav, input) = plan
             .input(audio, &scratch)
             .map_err(|_| unavailable("speech workspace unavailable"))?;
-        let cpus = self.worker_cpus();
+        let cpus = self.auxiliary_cpus();
         let args = plan.args(item, &wav, &scratch, cpus.len());
         let env = [
             (

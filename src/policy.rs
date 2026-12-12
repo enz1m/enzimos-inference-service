@@ -198,7 +198,8 @@ fn siblings(cpu: u32) -> String {
     .map_or_else(|_| cpu.to_string(), |s| s.trim().to_owned())
 }
 
-/// At most two worker CPUs, avoiding both SMT siblings of one core.
+/// Use up to four distinct cores for automatic text inference. Explicit
+/// preferences retain their lower limits.
 pub fn cpu_budget_with(
     available: &[u32],
     requested: Option<u64>,
@@ -206,8 +207,7 @@ pub fn cpu_budget_with(
 ) -> Vec<u32> {
     let mut available = available.to_vec();
     available.sort();
-    let wanted = requested.unwrap_or(2) as usize;
-    let count = wanted.min(2).min(available.len()).max(1);
+    let count = requested.map_or(4, |n| n.clamp(1, 2) as usize);
     let mut chosen = Vec::new();
     let mut seen = BTreeSet::new();
     for cpu in available.iter().rev() {
@@ -931,7 +931,11 @@ pub(crate) mod tests {
         let core = |c: u32| (c / 2).to_string();
         assert_eq!(
             cpu_budget_with(&(0..16).collect::<Vec<_>>(), None, &core),
-            [13, 15]
+            [9, 11, 13, 15]
+        );
+        assert_eq!(
+            cpu_budget_with(&(0..8).collect::<Vec<_>>(), Some(2), &core),
+            [5, 7]
         );
         assert_eq!(cpu_budget_with(&[0, 1], None, &core), [1]);
         assert_eq!(cpu_budget_with(&[0, 2], None, &core), [0, 2]);
