@@ -1199,3 +1199,23 @@ async fn inference_restart_fails_in_flight_work_and_reconnects() {
     let (code, _, _) = response(&mut stream, path.as_str()).await;
     assert_eq!(code, 0, "reconnected");
 }
+
+#[tokio::test]
+async fn idle_connection_recovers_without_a_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("inference.sock");
+    let fake = Fake::spawn(&socket);
+    let client = enzimos_ai_broker::inference::Inference::new(socket);
+    let mut changes = client.subscribe_changed();
+    let task = tokio::spawn(Arc::clone(&client).maintain());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        changes.recv().await.unwrap();
+        fake.kill_connections();
+        changes.recv().await.unwrap();
+        changes.recv().await.unwrap();
+        assert!(client.connected().await);
+    })
+    .await
+    .unwrap();
+    task.abort();
+}

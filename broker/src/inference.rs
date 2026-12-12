@@ -42,6 +42,7 @@ struct Conn {
     jobs: Mutex<HashMap<u64, mpsc::UnboundedSender<JobEvent>>>,
     controls: Mutex<HashMap<u64, oneshot::Sender<ControlReply>>>,
     dead: AtomicBool,
+    disconnected: tokio::sync::Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -63,6 +64,7 @@ impl Conn {
 
     fn fail_all(&self) {
         self.dead.store(true, Ordering::SeqCst);
+        self.disconnected.notify_one();
         for (_, tx) in lock(&self.jobs).drain() {
             let _ = tx.send(JobEvent::Failed(lost()));
         }
@@ -206,6 +208,7 @@ impl Inference {
             jobs: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             dead: AtomicBool::new(false),
+            disconnected: tokio::sync::Notify::new(),
         });
         let reader = Arc::clone(&conn);
         let changed = self.changed.clone();
@@ -232,10 +235,13 @@ impl Inference {
     /// Keeps trying to connect in the background so `Changed` flows.
     pub async fn maintain(self: Arc<Self>) {
         loop {
-            if !self.connected().await {
-                let _ = self.connection().await;
+            let retry = tokio::time::Instant::now() + Duration::from_secs(5);
+            if let Ok(conn) = self.connection().await {
+                // A stored permit also covers a disconnect during the handshake.
+                conn.disconnected.notified().await;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            // Bound retries even when the peer repeatedly accepts and closes.
+            tokio::time::sleep_until(retry).await;
         }
     }
 
