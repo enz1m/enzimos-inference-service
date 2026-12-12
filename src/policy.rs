@@ -198,8 +198,8 @@ fn siblings(cpu: u32) -> String {
     .map_or_else(|_| cpu.to_string(), |s| s.trim().to_owned())
 }
 
-/// Use up to four distinct cores for automatic text inference. Explicit
-/// preferences retain their lower limits.
+/// Use up to four distinct cores for automatic text inference, leaving one
+/// physical core free. Explicit preferences retain their lower limits.
 pub fn cpu_budget_with(
     available: &[u32],
     requested: Option<u64>,
@@ -207,7 +207,15 @@ pub fn cpu_budget_with(
 ) -> Vec<u32> {
     let mut available = available.to_vec();
     available.sort();
-    let count = requested.map_or(4, |n| n.clamp(1, 2) as usize);
+    // Automatic inference leaves one physical core for the desktop.
+    let cores = available
+        .iter()
+        .map(|cpu| core_of(*cpu))
+        .collect::<BTreeSet<_>>()
+        .len();
+    let count = requested.map_or(cores.saturating_sub(1).clamp(2, 4), |n| {
+        n.clamp(1, 2) as usize
+    });
     let mut chosen = Vec::new();
     let mut seen = BTreeSet::new();
     for cpu in available.iter().rev() {
@@ -936,6 +944,10 @@ pub(crate) mod tests {
         assert_eq!(
             cpu_budget_with(&(0..8).collect::<Vec<_>>(), Some(2), &core),
             [5, 7]
+        );
+        assert_eq!(
+            cpu_budget_with(&(0..8).collect::<Vec<_>>(), None, &core),
+            [3, 5, 7]
         );
         assert_eq!(cpu_budget_with(&[0, 1], None, &core), [1]);
         assert_eq!(cpu_budget_with(&[0, 2], None, &core), [0, 2]);
