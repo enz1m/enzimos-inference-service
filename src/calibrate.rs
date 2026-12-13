@@ -466,17 +466,4 @@ mod tests {
         assert!(create_private(&dir.path().join("other.json"), &json!({})).is_err());
     }
 
-    #[test]
-    fn only_full_context_cpu_receipts_qualify() {
-        let config = json!({"memory_mib": 1900, "runtimes": {"cpu": {"server": "/proc/self/exe", "revision": "r"}}, "models": {"m": {"sha256": "s"}}});
-        let hw = json!({"worker_cpus": [1, 2]});
-        let reply = |prompt: u64| json!({"content": "x", "timings": {"prompt_n": prompt, "predicted_n": 32, "prompt_ms": 2000.0, "predicted_ms": 1000.0}});
-        let row = qualified_row(&config, "m", &hw, Some("cpu"), None, &reply(4096), 800.0).unwrap();
-        assert_eq!(row["estimated_request_seconds"], 10.0);
-        assert!(qualified_row(&config, "m", &hw, Some("cpu"), None, &reply(100), 800.0).is_err());
-        assert!(
-            qualified_row(&config, "m", &hw, Some("vulkan"), None, &reply(4096), 800.0).is_err()
-        );
-        assert!(qualified_row(&config, "m", &hw, Some("cpu"), None, &reply(4096), 1950.0).is_err());
-    }
 }

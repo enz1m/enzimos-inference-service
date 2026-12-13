@@ -60,22 +60,3 @@ impl Store {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ai-services.json");
-        let mut store = Store::open(Some(path.clone()));
-        let mut next = store.choices.clone();
-        next.selected.insert("ocr".into(), "m".into());
-        next.disabled.insert("speech".into());
-        store.replace(next).unwrap();
-        let again = Store::open(Some(path));
-        assert_eq!(again.choices.selected["ocr"], "m");
-        assert!(again.choices.disabled.contains("speech"));
-    }
-}

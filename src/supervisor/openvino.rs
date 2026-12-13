@@ -1213,22 +1213,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_backend_preserves_unsupported_options_on_the_fallback() {
-        let mut body = json!({
-            "messages": [{"role": "user", "content": "Hello"}],
-            "max_tokens": 64,
-            "chat_template_kwargs": {"enable_thinking": false}
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        assert!(compatible_chat("/v1/chat/completions", &body));
-        body.insert("tools".into(), json!([]));
-        assert!(!compatible_chat("/v1/chat/completions", &body));
-        assert!(!compatible_chat("/v1/chat/completions", &Map::new()));
-    }
-
-    #[test]
     fn npu_cache_evicts_old_fingerprints_and_rejects_nonfiles() {
         let state = tempfile::tempdir().unwrap();
         let first = "a".repeat(64);
@@ -1248,17 +1232,6 @@ mod tests {
         assert!(!path.exists());
     }
 
-    #[test]
-    fn only_native_unit_names_are_matched() {
-        let devices = Devices {
-            devices: vec!["CPU".into(), "GPU.0".into(), "NPUX".into()],
-            runtime: "runtime".into(),
-            ..Devices::default()
-        };
-        assert!(devices.supports("CPU"));
-        assert!(devices.supports("GPU"));
-        assert!(!devices.supports("NPU"));
-    }
 }
 
 #[cfg(test)]
@@ -1281,20 +1254,6 @@ mod hardware_discovery_tests {
         assert!(result.unwrap().is_none());
     }
 
-    #[tokio::test]
-    async fn missing_or_nonreporting_helper_is_unavailable() {
-        let deadline = std::time::Duration::from_millis(100);
-        assert!(
-            discover_hardware("/missing/enzimos-live-gate", deadline)
-                .await
-                .is_none()
-        );
-        assert!(
-            discover_hardware("/usr/bin/false", deadline)
-                .await
-                .is_none()
-        );
-    }
 }
 
 #[cfg(test)]

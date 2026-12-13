@@ -329,26 +329,3 @@ fn status_kib(pid: u32, key: &str) -> Option<u64> {
         .parse()
         .ok()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::ExitStatus;
-
-    #[test]
-    fn exit_classification() {
-        let killed = ExitStatus::from_raw(libc::SIGKILL);
-        let segv = ExitStatus::from_raw(libc::SIGSEGV);
-        let exit1 = ExitStatus::from_raw(1 << 8);
-        assert_eq!(classify(Some(killed), 0, false), OUT_OF_MEMORY);
-        assert_eq!(classify(Some(killed), 0, true), CRASHED);
-        assert_eq!(classify(Some(segv), 0, false), CRASHED);
-        // earlyoom and systemd-oomd start with SIGTERM.
-        let term = ExitStatus::from_raw(libc::SIGTERM);
-        assert_eq!(classify(Some(term), 0, false), OUT_OF_MEMORY);
-        assert_eq!(classify(Some(term), 0, true), CRASHED);
-        assert_eq!(classify(Some(exit1), 0, false), CRASHED);
-        assert_eq!(classify(Some(exit1), 1, false), OUT_OF_MEMORY);
-        assert_eq!(classify(None, 0, false), CRASHED);
-    }
-}

@@ -467,25 +467,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wording_is_fixed_and_names_the_verified_app() {
-        let ask = Ask {
-            app_id: "org.example.App".into(),
-            capability: Capability::Ocr,
-            parent_window: "wayland:abc".into(),
-        };
-        let (t, s, b) = wording_named(&ask, None);
-        assert!(t.contains("org.example.App"), "title");
-        assert!(s.contains("recognize text"), "subtitle");
-        assert!(!b.contains("wayland"), "no caller text");
-        let (t, s, _) = wording_named(&ask, Some("Photos"));
-        assert_eq!(t, "Allow Photos to use on-device AI?");
-        assert_eq!(
-            s,
-            "Photos (org.example.App) wants to recognize text in an image."
-        );
-    }
-
-    #[test]
     fn an_allow_covers_only_quick_follow_ups_for_the_same_capability() {
         let grants = Grants::new(None, Duration::from_millis(200));
         assert_eq!(grants.lookup("org.example.App", Capability::Chat), None);

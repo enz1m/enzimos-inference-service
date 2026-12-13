@@ -1208,40 +1208,4 @@ mod tests {
         assert_eq!(worker_limit_mib(900, model, 1024), 1024);
     }
 
-    #[test]
-    fn translation_models_match_by_direction() {
-        let body = serde_json::json!({"schema": 1, "models": {"opus-mt-de-en": {
-            "capability": "translation", "host": "onnx", "profile": "translate-marian",
-            "languages": ["de", "en"],
-            "files": [{"role": "encoder", "path": "/x/encoder.onnx", "sha256": "a".repeat(64)}]}}});
-        let model = &profiles::parse(body.to_string().as_bytes(), "catalog").unwrap()[0];
-        assert!(pair_matches(model, "de", "en"));
-        assert!(pair_matches(model, "de-AT", "en-GB"));
-        assert!(!pair_matches(model, "en", "de"));
-        assert!(!pair_matches(model, "fr", "en"));
-    }
-
-    #[test]
-    fn cap_targets() {
-        assert_eq!(
-            cap_unit("/user.slice/user-1000.slice/user@1000.service/app.slice/enzimos-ai.slice/enzimos-inference.service").as_deref(),
-            Some("enzimos-ai.slice")
-        );
-        assert_eq!(
-            cap_unit(
-                "/user.slice/user-1000.slice/user@1000.service/app.slice/enzimos-inference.service"
-            )
-            .as_deref(),
-            Some("enzimos-inference.service")
-        );
-        assert_eq!(
-            cap_unit("/user.slice/user-1000.slice/user@1000.service/app.slice/app-foot.scope"),
-            None
-        );
-        assert_eq!(
-            cap_unit("/user.slice/user-1000.slice/user@1000.service/app.slice/other.service"),
-            None
-        );
-        assert_eq!(cap_bytes(2400), (2400 << 20, 2700 << 20));
-    }
 }

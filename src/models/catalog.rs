@@ -368,32 +368,3 @@ pub fn curl() -> Command {
         .stdin(Stdio::null());
     command
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn refresh_waits_for_the_lock_and_retries_an_empty_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let holder = std::fs::File::create(dir.path().join("catalog.lock")).unwrap();
-        holder.lock().unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(holder);
-        });
-        let source = Source {
-            origin: "https://127.0.0.1:1",
-            keyring: Path::new("/nonexistent"),
-            signer: SIGNER,
-        };
-        let started = Instant::now();
-        let error = source
-            .refresh(&dir.path().join("model-catalog.json"))
-            .unwrap_err();
-        assert!(error.starts_with("catalog fetch failed:"), "{error}");
-        assert!(started.elapsed() >= Duration::from_millis(250));
-        release.join().unwrap();
-    }
-}

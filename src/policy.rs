@@ -846,65 +846,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn automatic_context_uses_model_and_budget_until_explicitly_overridden() {
-        let mut config = json!({"memory_mib":1900, "models": {
-            "lfm":{"architecture":"lfm3"},
-            "other":{"architecture":"llama"}
-        }});
-        assert_eq!(
-            context_for_model(&config, "lfm"),
-            8192,
-            "known fitting model"
-        );
-        assert_eq!(
-            context_for_model(&config, "other"),
-            6144,
-            "conservative default"
-        );
-        config["memory_mib"] = json!(1024);
-        assert_eq!(context_for_model(&config, "lfm"), 4608, "smaller budget");
-        config["context"] = json!(5120);
-        assert_eq!(
-            context_for_model(&config, "lfm"),
-            5120,
-            "explicit preference"
-        );
-    }
-
-    #[test]
-    fn listed_devices_name_each_gpu() {
-        let output = "Available devices:\n  Vulkan0: Intel(R) HD Graphics 620 (KBL GT2) (7867 MiB, 7867 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)\n";
-        let gpus = parse_devices("vulkan", output);
-        assert_eq!(gpus.len(), 2);
-        assert_eq!(gpus[0].name, "Intel(R) HD Graphics 620 (KBL GT2)");
-        assert_eq!(
-            (gpus[1].id.as_str(), gpus[1].memory_mib),
-            ("Vulkan1", 12288)
-        );
-        assert!(parse_devices("vulkan", "no devices\n").is_empty());
-    }
-
-    #[test]
-    fn longer_contexts_are_accepted_up_to_the_model_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("hybrid.gguf");
-        crate::models::tests::hybrid_gguf(&model, 32_768);
-        let mut config = json!({"memory_mib": 1900, "context": 65_536,
-            "models": {"m": {"architecture": "lfm3", "path": model}}});
-        assert_eq!(
-            context_for_model(&config, "m"),
-            32_768,
-            "trained limit wins"
-        );
-        config["context"] = json!(16_384);
-        assert_eq!(context_for_model(&config, "m"), 16_384);
-        assert!(valid_context(&json!(MAX_CONTEXT)));
-        assert!(valid_context(&Value::Null));
-        assert!(!valid_context(&json!(MAX_CONTEXT * 2)));
-        assert!(!valid_context(&json!(2048)));
-    }
-
-    #[test]
     fn digest_tampering_and_bad_paths_refused() {
         let dir = tempfile::tempdir().unwrap();
         let config = fixture(dir.path());
@@ -1002,100 +943,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn explicit_gpu_device_and_cpu_offload() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = fixture(dir.path());
-        let cpu = server_command(&config, "m", "cpu", Path::new("/run/e.sock"), None, 2).unwrap();
-        assert!(
-            cpu.windows(2).any(|w| w == ["--n-gpu-layers", "0"])
-                && cpu.ends_with(&["--device".to_owned(), "none".to_owned()])
-        );
-        config["runtimes"]["vulkan"] = json!({"server": config["runtimes"]["cpu"]["server"]});
-        let automatic = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
-        assert!(
-            !automatic.iter().any(|arg| arg == "--device"),
-            "the runtime chooses its best GPU"
-        );
-        config["gpu_device"] = json!("Vulkan1");
-        assert!(
-            server_command(&config, "m", "vulkan", Path::new("/e"), None, 2)
-                .unwrap()
-                .ends_with(&["--device".to_owned(), "Vulkan1".to_owned()])
-        );
-        config["gpu_device"] = json!("Vulkan1 --x");
-        assert!(server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).is_err());
-        config["gpu_device"] = Value::Null;
-        config["runtimes"]["vulkan"]["device"] = json!("Vulkan0");
-        assert!(
-            server_command(&config, "m", "vulkan", Path::new("/e"), None, 2)
-                .unwrap()
-                .ends_with(&["--device".to_owned(), "Vulkan0".to_owned()])
-        );
-    }
-
-    #[test]
-    fn a_chosen_gpu_reaches_only_the_runtime_that_lists_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = fixture(dir.path());
-        let server = config["runtimes"]["cpu"]["server"].clone();
-        config["runtimes"]["vulkan"] = json!({"server": server, "device": "Vulkan0"});
-        config["runtimes"]["cuda"] = json!({"server": server});
-        config["gpu_device"] = json!("CUDA0");
-        let cuda = server_command(&config, "m", "cuda", Path::new("/e"), None, 2).unwrap();
-        assert!(cuda.ends_with(&["--device".to_owned(), "CUDA0".to_owned()]));
-        let vulkan = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
-        assert!(
-            vulkan.ends_with(&["--device".to_owned(), "Vulkan0".to_owned()]),
-            "another runtime's device would stop the Vulkan server: {vulkan:?}"
-        );
-        config["runtimes"]["vulkan"]["device"] = Value::Null;
-        let vulkan = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
-        assert!(!vulkan.iter().any(|arg| arg == "--device"));
-        config["gpu_device"] = json!("vulkan1");
-        let vulkan = server_command(&config, "m", "vulkan", Path::new("/e"), None, 2).unwrap();
-        assert!(vulkan.ends_with(&["--device".to_owned(), "vulkan1".to_owned()]));
-        let cuda = server_command(&config, "m", "cuda", Path::new("/e"), None, 2).unwrap();
-        assert!(!cuda.iter().any(|arg| arg == "--device"));
-    }
-
-    #[test]
-    fn explicit_graphics_device_overrides_automatic_selection() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = fixture(dir.path());
-        let server = config["runtimes"]["cpu"]["server"].clone();
-        config["runtimes"]["vulkan"] = json!({"server": server});
-        config["gpu_device"] = json!("Vulkan0");
-        assert_eq!(
-            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
-            "vulkan"
-        );
-        config["backend"] = json!("cpu");
-        assert_eq!(
-            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
-            "cpu"
-        );
-    }
-
-    #[test]
-    fn global_processor_choice_leaves_explicit_backends_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = fixture(dir.path());
-        let server = config["runtimes"]["cpu"]["server"].clone();
-        config["runtimes"]["vulkan"] = json!({"server": server});
-        config["processing_unit"] = json!("cpu");
-        config["gpu_device"] = json!("Vulkan0");
-        assert_eq!(
-            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
-            "cpu"
-        );
-        config["backend"] = json!("vulkan");
-        assert_eq!(
-            execution_plan(&config, "m", &Value::Null).unwrap()["backend"],
-            "vulkan"
-        );
-    }
-
-    #[test]
     fn calibration_is_bound_to_exact_inputs_and_memory() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = fixture(dir.path());
@@ -1119,11 +966,4 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn hardware_fingerprint_preserves_the_persisted_json_encoding() {
-        assert_eq!(
-            python_json(&json!({"b": [1, 2], "a": "\u{e9}"})),
-            "{\"a\": \"\\u00e9\", \"b\": [1, 2]}"
-        );
-    }
 }

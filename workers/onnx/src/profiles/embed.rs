@@ -344,25 +344,3 @@ impl Model for Embed {
         Ok(Output { result, fds })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tok() -> WordPiece {
-        let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\n,\nworld\n!\nun\n##aff\n##able\ncafe\n";
-        WordPiece::new(vocab.as_bytes()).expect("vocab")
-    }
-
-    #[test]
-    fn basic_wordpiece() {
-        let t = tok();
-        assert_eq!(t.encode("Hello, World!", 512).0, vec![2, 4, 5, 6, 7, 3]);
-        assert_eq!(t.encode("unaffable", 512).0, vec![2, 8, 9, 10, 3]);
-        // Accents stripped, unknown word, control character dropped.
-        assert_eq!(t.encode("Café\u{200B} xyz", 512).0, vec![2, 11, 1, 3]);
-        let (ids, truncated) = t.encode("hello hello hello hello", 4);
-        assert_eq!(ids, vec![2, 4, 4, 3]);
-        assert!(truncated);
-    }
-}

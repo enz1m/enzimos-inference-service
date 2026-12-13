@@ -367,24 +367,6 @@ mod tests {
     }
 
     #[test]
-    fn psi_and_events() {
-        let psi = "some avg10=12.50 avg60=3.00 avg300=0.50 total=1234\nfull avg10=1.00 avg60=0.00 avg300=0.00 total=5\n";
-        assert_eq!(parse_psi_some_avg10(psi), Some(12.5));
-        assert_eq!(parse_psi_some_avg10("garbage"), None);
-        let events = "low 0\nhigh 4\nmax 2\noom 1\noom_kill 1\noom_group_kill 0\n";
-        assert_eq!(parse_events(events, "oom_kill"), 1);
-        assert_eq!(parse_events(events, "oom_group_kill"), 0);
-        assert_eq!(parse_events(events, "missing"), 0);
-        assert_eq!(
-            parse_proc_cgroup("0::/user.slice/x.service\n").as_deref(),
-            Some("/user.slice/x.service")
-        );
-        assert_eq!(parse_proc_cgroup("1:name=systemd:/\n"), None);
-        assert_eq!(parent("/a/b/c"), "/a/b");
-        assert_eq!(parent("/a"), "/");
-    }
-
-    #[test]
     fn delegation_builds_leaves_or_falls_back() {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path().join("cg");

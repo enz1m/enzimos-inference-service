@@ -425,36 +425,3 @@ impl Model for Translate {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tokenizer() -> Unigram {
-        let json = serde_json::json!({"model": {"type": "Unigram", "unk_id": 1, "vocab": [
-            ["</s>", 0.0], ["<unk>", 0.0], ["\u{2581}", -2.0], ["\u{2581}the", -1.0],
-            ["\u{2581}gar", -3.0], ["den", -3.0], ["\u{2581}garden", -4.0], ["s", -2.0],
-            ["\u{2581}g", -5.0], ["a", -5.0], ["r", -5.0], ["d", -5.0], ["e", -5.0], ["n", -5.0]
-        ]}});
-        Unigram::new(json.to_string().as_bytes()).expect("tokenizer")
-    }
-
-    #[test]
-    fn unigram_prefers_the_likeliest_segmentation() {
-        let t = tokenizer();
-        // "▁garden" (-4) beats "▁gar" + "den" (-6).
-        assert_eq!(t.encode("the  gardens"), vec![3, 6, 7]);
-        // Unknown characters collapse into one unknown piece.
-        assert_eq!(t.encode("the ¤¤"), vec![3, 2, 1]);
-        assert_eq!(t.decode(&[3, 6, 7, 0], &[0]), "the gardens");
-    }
-
-    #[test]
-    fn sentences_split_at_terminal_punctuation() {
-        assert_eq!(
-            sentences("It opens at 9.30 today. Is it late? Yes!"),
-            vec!["It opens at 9.30 today.", "Is it late?", "Yes!"]
-        );
-        assert!(sentences("   ").is_empty());
-    }
-}

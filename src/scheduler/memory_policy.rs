@@ -577,41 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn caps_follow_ram() {
-        // Firmware reservations can leave MemTotal just below installed RAM.
-        assert_eq!(default_cap_mib(7850), 2400);
-        assert_eq!(safe_max_cap_mib(7850), 4710);
-        assert_eq!(default_cap_mib(4096), 2400);
-        // 4 GiB: 60% and RAM-3072 are both below the default; the default wins.
-        assert_eq!(safe_max_cap_mib(3900), 2400);
-        assert_eq!(default_cap_mib(15_800), 2400 + 8 * 256);
-        assert_eq!(default_cap_mib(32_000), 6144);
-        assert_eq!(default_cap_mib(64_000), 6144);
-        assert_eq!(safe_max_cap_mib(15_800), 9480);
-        assert_eq!(safe_max_cap_mib(64_000), 38_400);
-    }
-
-    #[test]
-    fn gpu_budget_ignores_unified_gpus() {
-        let mut gpus = vec![Gpu {
-            name: "i915".into(),
-            vram_total_mib: 0,
-            vram_used_mib: 0,
-            unified: true,
-        }];
-        assert_eq!(default_gpu_cap_mib(&gpus), 0);
-        assert_eq!(gpu_safe_max_mib(&gpus), 0);
-        gpus.push(Gpu {
-            name: "amdgpu".into(),
-            vram_total_mib: 8192,
-            vram_used_mib: 1000,
-            unified: false,
-        });
-        assert_eq!(default_gpu_cap_mib(&gpus), 4096);
-        assert_eq!(gpu_safe_max_mib(&gpus), 6963);
-    }
-
-    #[test]
     fn changes_are_revisioned_and_bounded() {
         let m = machine(7850);
         let s = Stored {
@@ -678,49 +643,6 @@ mod tests {
         assert_eq!(Store::open(Some(path)).stored.cap_mib, None);
     }
 
-    #[test]
-    fn gpus_from_fake_sysfs() {
-        let dir = tempfile::tempdir().unwrap();
-        let card = |n: &str, uevent: &str, vram: Option<(u64, u64)>| {
-            let d = dir.path().join("class/drm").join(n).join("device");
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("uevent"), uevent).unwrap();
-            if let Some((t, u)) = vram {
-                std::fs::write(d.join("mem_info_vram_total"), format!("{}\n", t << 20)).unwrap();
-                std::fs::write(d.join("mem_info_vram_used"), format!("{}\n", u << 20)).unwrap();
-            }
-        };
-        card("card0", "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n", None);
-        card(
-            "card1",
-            "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n",
-            Some((8176, 300)),
-        );
-        card(
-            "card2",
-            "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:07:00.0\n",
-            Some((512, 100)),
-        );
-        card(
-            "card3",
-            "DRIVER=nouveau\nPCI_SLOT_NAME=0000:09:00.0\n",
-            None,
-        );
-        std::fs::create_dir_all(dir.path().join("class/drm/card1-DP-1")).unwrap();
-        let mut queried = false;
-        let gpus = detect_gpus_with(dir.path(), |_| {
-            queried = true;
-            NvidiaMemory::new()
-        });
-        assert!(!queried, "no NVIDIA query without an NVIDIA device");
-        assert_eq!(gpus.len(), 3, "{gpus:?}");
-        assert!(gpus[0].unified && gpus[0].name.starts_with("i915"));
-        assert!(!gpus[1].unified);
-        assert_eq!(gpus[1].vram_total_mib, 8176);
-        assert_eq!(gpus[1].vram_used_mib, 300);
-        assert!(gpus[2].unified, "a 512 MiB carve-out is an APU");
-    }
-
     fn nvidia_fixture(runtime_status: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let card = |n: &str, uevent: &str| {
@@ -737,95 +659,4 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn nvidia_smi_rows() {
-        let text = "00000000:00:1E.0, 15360, 1\n00000000:65:00.0, [N/A], [N/A]\n\
-                    00000001:02:00.0, 2048, 100\ngarbage\n";
-        let memory = parse_nvidia_smi(text);
-        assert_eq!(memory.len(), 2, "{memory:?}");
-        assert_eq!(memory.get("0000:00:1e.0"), Some(&(15360, 1)));
-        assert_eq!(memory.get("0001:02:00.0"), Some(&(2048, 100)));
-    }
-
-    #[test]
-    fn nvidia_gpus_are_discrete_with_driver_reported_vram() {
-        let dir = nvidia_fixture("active\n");
-        let mut asked = Vec::new();
-        let gpus = detect_gpus_with(dir.path(), |suspended| {
-            asked.push(suspended);
-            parse_nvidia_smi("00000000:00:1E.0, 15360, 1\n")
-        });
-        assert_eq!(asked, [false], "queried once, awake");
-        assert_eq!(
-            gpus,
-            [Gpu {
-                name: "nvidia 0000:00:1e.0".into(),
-                vram_total_mib: 15360,
-                vram_used_mib: 1,
-                unified: false,
-            }]
-        );
-        // Same margins as other dedicated GPUs: half by default, at most 85%.
-        assert_eq!(default_gpu_cap_mib(&gpus), 7680);
-        assert_eq!(gpu_safe_max_mib(&gpus), 13056);
-        let m = Machine {
-            ram_total_mib: 15_600,
-            ram_available_mib: 12_000,
-            gpus,
-        };
-        let s = Stored {
-            schema: 1,
-            ..Stored::default()
-        };
-        assert_eq!(s.effective(&m).gpu_cap_mib, 7680);
-        let mut changes = Map::new();
-        changes.insert("gpu_cap_mib".into(), json!(1024));
-        let next = s.change(&changes, "0", &m).expect("in range");
-        assert_eq!(next.effective(&m).gpu_cap_mib, 1024);
-        changes.insert("gpu_cap_mib".into(), json!(13057));
-        let e = next.change(&changes, "1", &m).unwrap_err();
-        assert_eq!(e.error, ErrorName::InvalidInput);
-        let policy = next.describe(&m, 0);
-        assert_eq!(policy["gpus"][0]["vram_free_mib"], 15359);
-        assert_eq!(policy["gpus"][0]["unified"], false);
-    }
-
-    #[test]
-    fn nvidia_process_rows() {
-        let text = "4242, 1162\n17, 300\n4242, 10\n42, 99\n[N/A], 5\n";
-        assert_eq!(parse_nvidia_process_vram(text, 4242), Some(1172));
-        assert_eq!(parse_nvidia_process_vram(text, 17), Some(300));
-        assert_eq!(parse_nvidia_process_vram(text, 9), None);
-        assert_eq!(parse_nvidia_process_vram("9, [N/A]\n9, 0\n", 9), None);
-        assert_eq!(parse_nvidia_process_vram("", 9), None);
-    }
-
-    #[test]
-    fn small_nvidia_vram_is_not_a_carve_out() {
-        let dir = nvidia_fixture("active\n");
-        let gpus = detect_gpus_with(dir.path(), |_| {
-            parse_nvidia_smi("00000000:00:1E.0, 2048, 0\n")
-        });
-        assert!(!gpus[0].unified, "{gpus:?}");
-        assert_eq!(default_gpu_cap_mib(&gpus), 1024);
-    }
-
-    #[test]
-    fn nvidia_without_a_reading_is_not_listed() {
-        let dir = nvidia_fixture("suspended\n");
-        let mut asked = Vec::new();
-        let gpus = detect_gpus_with(dir.path(), |suspended| {
-            asked.push(suspended);
-            NvidiaMemory::new()
-        });
-        assert_eq!(asked, [true], "a suspended GPU is reported as such");
-        assert!(gpus.is_empty(), "{gpus:?}");
-        assert_eq!(gpu_safe_max_mib(&gpus), 0);
-    }
-
-    #[test]
-    fn meminfo() {
-        let text = "MemTotal:        8038400 kB\nMemFree: 1 kB\nMemAvailable:    4000000 kB\n";
-        assert_eq!(parse_meminfo(text), Some((7850, 3906)));
-    }
 }

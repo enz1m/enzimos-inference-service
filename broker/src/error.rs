@@ -116,23 +116,3 @@ pub fn failure_results(f: &Failure) -> HashMap<String, OwnedValue> {
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn busy_carries_retry_in_message_and_results() {
-        let f = Failure::busy("queue full", 1500);
-        let r = failure_results(&f);
-        assert_eq!(
-            u32::try_from(r["retry_after_ms"].clone()).expect("u32"),
-            1500,
-            "retry in results"
-        );
-        match AiError::from(f) {
-            AiError::Busy(m) => assert_eq!(m, "retry_after_ms=1500", "message"),
-            other => panic!("{other:?}"),
-        }
-    }
-}

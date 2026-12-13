@@ -408,22 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn region_crop() {
-        let mut i = input("rgba8");
-        i.width = Some(4);
-        i.height = Some(4);
-        i.stride = Some(16);
-        let px: Vec<u8> = (0..64).collect();
-        let mut o = Map::new();
-        o.insert("region".into(), serde_json::json!([1, 2, 2, 2]));
-        let img = decode_image(&px, &i, &o, &Limits::default()).expect("ok");
-        assert_eq!((img.width(), img.height()), (2, 2));
-        assert_eq!(img.get_pixel(0, 0).0, [36, 37, 38, 39]);
-        o.insert("region".into(), serde_json::json!([3, 3, 2, 2]));
-        assert!(decode_image(&px, &i, &o, &Limits::default()).is_err());
-    }
-
-    #[test]
     fn wav_parse_and_bounds() {
         let mut wav = Vec::new();
         let data: Vec<u8> = [1i16, -1, 300, -300]

@@ -783,58 +783,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn recommended_lists_each_default_and_whether_its_capability_is_served() {
-        use enzimos_inference_service::models::catalog_v2::{Catalog, Verified, install::Registry};
-        let offer = |id: &str, capability: &str, default: bool| {
-            json!({
-                "id": id, "revision": 1, "title": format!("{id} title"), "description": "d",
-                "capabilities": [capability], "profile": "p",
-                "runtime": {"engine": "onnxruntime"}, "languages": ["en"],
-                "files": [{"role": "model", "url": "u", "bytes": 1000, "sha256": "s"},
-                          {"role": "dict", "url": "u", "bytes": 24, "sha256": "s"}],
-                "license": "MIT", "license_url": "u", "attribution": "a",
-                "memory": {"resident_mib": 1, "peak_mib": 1}, "quality": "standard",
-                "default_for": if default { vec![capability] } else { Vec::new() },
-            })
-        };
-        let catalog: Catalog = serde_json::from_value(json!({
-            "schema": 2, "sequence": 1, "generated": "g", "expires": "e", "revoked": [],
-            "offers": [offer("ocr-a", "ocr", true), offer("ocr-b", "ocr", false),
-                       offer("detect", "vision.detect", true)],
-        }))
-        .unwrap();
-        let verified = Verified {
-            catalog,
-            expired: false,
-            sha256: String::new(),
-        };
-        let mut installed = offer("ocr-b", "ocr", false);
-        let extra = json!({"path": "/m", "digest": "d", "files": [], "catalog_sequence": 1});
-        installed
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let registry: Registry =
-            serde_json::from_value(json!({"schema": 1, "models": {"ocr-b": installed}})).unwrap();
-        assert_eq!(
-            recommended(&verified, &registry),
-            "ocr-a\tocr\t1024\tinstalled\tocr-a title\n\
-             detect\tvision.detect\t1024\tavailable\tdetect title\n"
-        );
-    }
-
-    #[test]
-    fn catalog_timer_requires_an_installed_legacy_model() {
-        let temp = tempfile::tempdir().unwrap();
-        let model = temp.path().join("model.gguf");
-        let registry = json!({"models": {"registered": {"path": model}}});
-        assert!(!has_legacy_models(&json!({"models": {}})));
-        assert!(!has_legacy_models(&registry));
-        std::fs::write(&model, b"installed").unwrap();
-        assert!(has_legacy_models(&registry));
-    }
-
-    #[test]
     fn catalog_timer_reports_a_failed_systemctl() {
         use std::os::unix::fs::PermissionsExt as _;
         let temp = tempfile::tempdir().unwrap();

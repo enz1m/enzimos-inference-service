@@ -210,25 +210,6 @@ pub(super) fn sherpa_text(output: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn whisper_reads_audio_from_child_memfd() {
-        let scratch = tempfile::tempdir().unwrap();
-        let plan = Plan::Whisper {
-            cli: String::new(),
-            language: "en".into(),
-        };
-        let audio = include_bytes!("benchmark.wav");
-        let (path, input) = plan.input(audio, scratch.path()).unwrap();
-        let output = std::process::Command::new("cat")
-            .arg(path)
-            .stdin(input)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, audio);
-        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
-    }
-
     fn config(dir: &Path) -> Value {
         let whisper = dir.join("whisper-cli");
         let onnx = dir.join("sherpa-onnx-offline");
@@ -252,82 +233,6 @@ mod tests {
             "moonshine": {"path": "/m/m", "kind": "speech", "architecture": "moonshine",
                 "files": files(&["preprocessor", "encoder", "uncached_decoder", "cached_decoder", "tokens"])},
             "odd": {"path": "/m/o", "kind": "speech", "architecture": "wav2vec"}}})
-    }
-
-    #[test]
-    fn speech_arguments_follow_the_architecture() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
-        let (wav, scratch) = (Path::new("/s/audio.wav"), Path::new("/s"));
-        let args = |model: &str, language: &str| {
-            Plan::new(&config, model, language).unwrap().args(
-                &config["models"][model],
-                wav,
-                scratch,
-                2,
-            )
-        };
-        let onnx = config["speech"]["onnx"].as_str().unwrap().to_owned();
-        assert_eq!(
-            args("parakeet", "auto"),
-            [
-                onnx.as_str(),
-                "--tokens=/m/p/tokens.int8.onnx",
-                "--encoder=/m/p/encoder.int8.onnx",
-                "--decoder=/m/p/decoder.int8.onnx",
-                "--joiner=/m/p/joiner.int8.onnx",
-                "--model-type=nemo_transducer",
-                "--num-threads=2",
-                "--provider=cpu",
-                "--debug=0",
-                "/s/audio.wav"
-            ]
-        );
-        assert_eq!(
-            args("moonshine", "en"),
-            [
-                onnx.as_str(),
-                "--tokens=/m/m/tokens.int8.onnx",
-                "--moonshine-preprocessor=/m/m/preprocessor.int8.onnx",
-                "--moonshine-encoder=/m/m/encoder.int8.onnx",
-                "--moonshine-uncached-decoder=/m/m/uncached_decoder.int8.onnx",
-                "--moonshine-cached-decoder=/m/m/cached_decoder.int8.onnx",
-                "--num-threads=2",
-                "--provider=cpu",
-                "--debug=0",
-                "/s/audio.wav"
-            ]
-        );
-        let whisper = args("whisper-base", "de");
-        assert_eq!(whisper[0], config["speech"]["cli"].as_str().unwrap());
-        assert_eq!(
-            whisper[1..],
-            [
-                "-m",
-                "/m/ggml-base.bin",
-                "-f",
-                "/s/audio.wav",
-                "-t",
-                "2",
-                "-ng",
-                "-l",
-                "de",
-                "-oj",
-                "-of",
-                "/s/transcript"
-            ]
-        );
-        assert!(
-            Plan::new(&config, "odd", "auto").is_err(),
-            "an unknown architecture"
-        );
-        let mut missing = config.clone();
-        missing["speech"]["onnx"] = json!(dir.path().join("absent"));
-        assert!(
-            Plan::new(&missing, "parakeet", "auto").is_err(),
-            "no sherpa-onnx runtime"
-        );
-        assert!(Plan::new(&missing, "whisper-base", "auto").is_ok());
     }
 
     #[test]

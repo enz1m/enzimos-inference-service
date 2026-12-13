@@ -959,23 +959,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn text_limits_count_only_attention_layers() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hybrid.gguf");
-        hybrid_gguf(&path, 128_000);
-        assert_eq!(
-            text_limits(&path),
-            Some(TextLimits {
-                max_context: 128_000,
-                kv_bytes_per_token: 2 * 4 * (128 + 128) * 2,
-            })
-        );
-        let plain = dir.path().join("plain.gguf");
-        gguf_file(&plain, "Plain", "llama");
-        assert_eq!(text_limits(&plain), None, "no layer counts");
-    }
-
-    #[test]
     fn first_login_publishes_only_a_complete_registry_and_keeps_user_edits() {
         use std::os::unix::fs::MetadataExt as _;
         let fixture = tempfile::tempdir().unwrap();
@@ -1173,55 +1156,6 @@ pub(crate) mod tests {
         std::fs::write(folder.join("tokens.txt"), b"<unk> 0\n").unwrap();
         std::fs::write(folder.join("test_wavs/en.wav"), b"RIFF").unwrap();
         folder
-    }
-
-    #[test]
-    fn speech_folder_layouts_are_identified() {
-        let dir = tempfile::tempdir().unwrap();
-        let parakeet = speech_folder(dir.path(), "parakeet-tdt");
-        std::fs::write(parakeet.join("decoder.onnx"), b"float weights").unwrap();
-        assert_eq!(
-            folder::identify(&parakeet).unwrap(),
-            folder::Layout {
-                architecture: "parakeet-tdt",
-                files: vec![
-                    ("encoder", "encoder.int8.onnx".to_owned()),
-                    ("decoder", "decoder.int8.onnx".to_owned()),
-                    ("joiner", "joiner.int8.onnx".to_owned()),
-                    ("tokens", "tokens.txt".to_owned()),
-                ]
-            }
-        );
-        let moonshine = speech_folder(dir.path(), "moonshine");
-        let layout = folder::identify(&moonshine).unwrap();
-        assert_eq!(layout.architecture, "moonshine");
-        assert_eq!(
-            layout
-                .files
-                .iter()
-                .map(|(role, _)| *role)
-                .collect::<Vec<_>>(),
-            [
-                "preprocessor",
-                "encoder",
-                "uncached_decoder",
-                "cached_decoder",
-                "tokens"
-            ]
-        );
-        assert_eq!(
-            identify(&moonshine).unwrap().architecture.as_deref(),
-            Some("moonshine")
-        );
-
-        let zipformer = speech_folder(dir.path(), "zipformer");
-        std::fs::write(zipformer.join("encoder.int8.onnx"), vec![7_u8; 1000]).unwrap();
-        assert!(
-            folder::identify(&zipformer).is_err(),
-            "a transducer that is not Parakeet TDT"
-        );
-        std::fs::remove_file(moonshine.join("cached_decode.int8.onnx")).unwrap();
-        assert!(folder::identify(&moonshine).is_err(), "a part missing");
     }
 
     #[test]

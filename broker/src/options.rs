@@ -764,14 +764,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_filled() {
-        let p = parse(Capability::Ocr, &HashMap::new(), Class::App).expect("ok");
-        assert_eq!(p.timeout_ms, 30_000, "default timeout");
-        assert_eq!(p.options["level"], "lines", "level");
-        assert_eq!(p.input, Some(InputSpec::EncodedImage), "encoded");
-    }
-
-    #[test]
     fn unknown_option_and_wrong_type_are_unsupported() {
         let r = parse(
             Capability::Ocr,

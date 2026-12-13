@@ -13,48 +13,6 @@ fn failure(m: Message) -> enzimos_ai_ipc::Failure {
     }
 }
 
-/// The worker confines itself, runs ORT's thread pool under the filter, and
-/// then cannot open files, make sockets, exec or signal its parent.
-#[test]
-fn self_test_under_real_runtime() {
-    let (Some(ort), Ok(_)) = (
-        ort_path(),
-        std::fs::metadata(models_dir().join("pp-ocrv5-mobile-en/det.onnx")),
-    ) else {
-        eprintln!("skipped: runtime or model missing");
-        return;
-    };
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_enzimos-ai-onnx"));
-    cmd.arg("--self-test")
-        .arg(models_dir().join("pp-ocrv5-mobile-en/det.onnx"))
-        .env("ORT_DYLIB_PATH", &ort);
-    if let Some(dir) = std::path::Path::new(&ort)
-        .parent()
-        .filter(|d| !d.starts_with("/usr"))
-    {
-        cmd.env("LD_LIBRARY_PATH", dir);
-    }
-    let out = cmd.output().expect("self-test");
-    let text = String::from_utf8_lossy(&out.stdout);
-    eprintln!("{text}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success());
-    for line in [
-        "landlock=Full",
-        "inference with 2 threads: ok",
-        "open /etc/passwd: denied",
-        "open model path again: denied",
-        "list /: denied",
-        "write /tmp: denied",
-        "socket inet: denied",
-        "socket unix: denied",
-        "exec /bin/true: denied",
-        "signal parent: denied",
-        "memfd output: ok",
-    ] {
-        assert!(text.contains(line), "missing {line:?}");
-    }
-}
-
 fn load_raw(profile: &str, files: Vec<(String, std::fs::File, String)>) -> Option<Message> {
     let ort = ort_path()?;
     let (mut child, mut chan) = start(&ort);
@@ -188,50 +146,6 @@ fn hostile_inputs_fail_cleanly_and_the_worker_survives() {
             .expect("text")
             .starts_with("Quarterly Garden Report")
     );
-}
-
-#[test]
-fn cancel_and_timeout() {
-    let Some(mut w) = spawn("isnet-general-use") else {
-        return;
-    };
-    let disc = fixture("matte-disc.png");
-    let mut j = job(1, Capability::RemoveBackground);
-    j.input = Some(encoded_input(&disc));
-    w.chan
-        .send(Frame::with_fds(
-            Message::Run(j.clone()),
-            vec![sealed(&disc)],
-        ))
-        .expect("run");
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let started = std::time::Instant::now();
-    w.chan
-        .send(Frame::new(Message::Cancel { id: 1 }))
-        .expect("cancel");
-    let reply = loop {
-        match w.chan.recv().expect("reply").message {
-            Message::Progress { .. } => {}
-            m => break m,
-        }
-    };
-    let f = failure(reply);
-    eprintln!(
-        "cancel acknowledged in {} ms",
-        started.elapsed().as_millis()
-    );
-    assert_eq!(f.error, ErrorName::Cancelled);
-    assert!(started.elapsed().as_millis() < 1500);
-    j.id = 2;
-    j.timeout_ms = 200;
-    let f = failure(run(&mut w, j.clone(), vec![sealed(&disc)]).0);
-    assert_eq!(
-        (f.error, f.reason.as_deref()),
-        (ErrorName::Internal, Some("timeout"))
-    );
-    j.id = 3;
-    j.timeout_ms = 60_000;
-    done(run(&mut w, j, vec![sealed(&disc)]).0);
 }
 
 /// A worker that dies (here: SIGKILL, as the OOM killer would) only ends

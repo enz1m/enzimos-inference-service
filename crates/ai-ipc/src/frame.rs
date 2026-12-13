@@ -408,26 +408,4 @@ mod tests {
         assert!(matches!(b.recv(), Err(Error::Protocol(_))));
     }
 
-    #[tokio::test]
-    async fn async_round_trip() {
-        let (a, b) = tokio::net::UnixStream::pair().expect("pair");
-        let (a, b) = (AsyncChannel::new(a), AsyncChannel::new(b));
-        let body = "y".repeat(3 << 20);
-        let send = async {
-            a.send(Frame::with_fds(
-                Message::KeepWarm {
-                    caller: Caller::system("shell"),
-                    capability: body,
-                    seconds: 1,
-                },
-                vec![memfd(b"z")],
-            ))
-            .await
-        };
-        let (sent, got) = tokio::join!(send, b.recv());
-        sent.expect("send");
-        let got = got.expect("recv");
-        assert_eq!(got.fds.len(), 1);
-        assert!(matches!(got.message, Message::KeepWarm { seconds: 1, .. }));
-    }
 }

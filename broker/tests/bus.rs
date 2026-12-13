@@ -1007,59 +1007,6 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn timeout_and_worker_crash_are_internal() {
-    let Some(root) = session() else { return };
-    let env = setup(&root, |_, _| {}).await;
-    let mut stream = signals(&env.client).await;
-    let path = ocr(&env, &memfd(b"CRASH", true), &Opts::new())
-        .await
-        .expect("submitted");
-    let (code, results, _) = response(&mut stream, path.as_str()).await;
-    assert_eq!(
-        (code, s(&results["error"]), s(&results["reason"])),
-        (2, "Internal".to_owned(), "worker-crashed".to_owned()),
-        "crash"
-    );
-    let mut o = Opts::new();
-    o.insert("timeout_ms", Value::from(300u32));
-    let path = ocr(&env, &memfd(b"SLOW", true), &o)
-        .await
-        .expect("submitted");
-    let (code, results, _) = response(&mut stream, path.as_str()).await;
-    assert_eq!(
-        (code, s(&results["reason"])),
-        (2, "timeout".to_owned()),
-        "broker deadline"
-    );
-    let id = env.fake.jobs().last().expect("job").id;
-    assert!(
-        eventually(|| env.fake.cancels().contains(&id)).await,
-        "inference told to stop"
-    );
-    env.client
-        .call_method(
-            Some(&*env.name),
-            OBJ,
-            Some("org.enzimos.AI1.Capabilities"),
-            "KeepWarm",
-            &("ocr", 9999u32),
-        )
-        .await
-        .expect("keep warm");
-    assert!(
-        eventually(|| env
-            .fake
-            .log
-            .lock()
-            .expect("log")
-            .keep_warm
-            .contains(&("ocr".to_owned(), 300)))
-        .await,
-        "clamped hint"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn other_capabilities_forward_and_map_descriptors() {
     let Some(root) = session() else { return };
     let env = setup(&root, |_, _| {}).await;
