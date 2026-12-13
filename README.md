@@ -114,7 +114,7 @@ An explicit `conversation_id` enables in-memory reuse between consecutive
 requests in one conversation. When two chats have the same system prompt and
 tool definitions, the runtime can reuse their shared prefix after replacing the
 previous chat's private tokens with an empty user message. The service keeps
-one runtime slot and writes no session transcript or disk prompt cache.
+one runtime slot and never writes a session transcript.
 
 The default inference memory budget is 1,900 MiB. The shared AI slice applies
 the configured memory cap. The user unit sets `MemorySwapMax=0`, `CPUQuota=400%`,
@@ -192,6 +192,15 @@ and discards the output. The response includes `prefix_cached` when a seed
 was attempted. A chat may extend the tool list beyond the warm-up frame.
 The worker reuses only matching tokens. Between different conversations the
 supervisor still replaces the private tail before allowing cache reuse.
+
+On the packaged CPU and Vulkan runtimes, a new worker may save one empty
+desktop seed for the default LFM3 weights under the private state directory
+in `assistant-prefix/`. The digest allowlist covers the complete stock prompt
+and tools with a variable local date. Custom prompts and conversation tails
+are ineligible. A later worker verifies the runtime identity, arguments and
+snapshot checksum before restoring it. The runtime compares tokens against
+the live request, including the current date. Deleting the directory while
+the service is stopped simply causes another prefill on the next warm-up.
 
 A preload expires after at most 30 idle seconds. After a real
 request, the configured idle limit applies. Either idle worker can be released

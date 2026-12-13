@@ -85,6 +85,7 @@ impl State {
 #[derive(Default)]
 pub struct Engine {
     child: Option<Child>,
+    snapshot: Option<prefix::Snapshot>,
     cache_key: Option<CacheKey>,
     preloaded: bool,
     auto_vulkan_key: Option<String>,
@@ -178,6 +179,7 @@ const PREFERENCE_KEYS: [&str; 8] = [
 
 mod power_boost;
 use power_boost::Boost;
+mod prefix;
 mod process;
 use process::{driver_ram_mib, spawn};
 pub(crate) use process::{harden, rss_mib};
@@ -376,6 +378,7 @@ impl Supervisor {
     #[allow(unsafe_code, reason = "Linux syscall ABI (kill).")]
     pub async fn stop(&self, engine: &mut Engine) {
         let child = engine.child.take();
+        engine.snapshot = None;
         engine.cache_key = None;
         engine.preloaded = false;
         engine.auto_vulkan_key = None;
@@ -570,7 +573,7 @@ impl Supervisor {
             s.profile = profile.clone();
         }
         let cpus = self.worker_cpus();
-        let args = server_command(
+        let mut args = server_command(
             config,
             model,
             backend,
@@ -579,6 +582,7 @@ impl Supervisor {
             cpus.len(),
         )
         .map_err(bad)?;
+        engine.snapshot = prefix::Snapshot::configure(config, model, &mut args, self.uid);
         let mut env = [
             "PATH",
             "LANG",
@@ -758,16 +762,10 @@ impl Supervisor {
         let mut prefetched = false;
         if let Some(prefix) = prefix {
             engine.cache_key = None;
-            prefetched = tokio::time::timeout(
-                Duration::from_secs(40),
-                crate::calibrate::native_request(
-                    &self.engine_socket(),
-                    "/v1/chat/completions",
-                    &prefix,
-                ),
-            )
-            .await
-            .is_ok_and(|result| result.is_ok());
+            if same_model {
+                engine.snapshot = None;
+            }
+            prefetched = engine.seed(&self.engine_socket(), &prefix).await;
             if prefetched {
                 engine.cache_key = Some(CacheKey {
                     session: None,
@@ -829,6 +827,12 @@ impl Supervisor {
         let _boost = (path != "/tokenize").then(Boost::while_processing);
         if path != "/tokenize" {
             let mut reuse = false;
+            if let Some(snapshot) = engine.snapshot.take()
+                && let Some(prefix) = key.as_ref().and_then(|k| k.prefix.as_ref())
+                && prefix::stock(prefix)
+            {
+                reuse = snapshot.restore(&self.engine_socket()).await.is_some();
+            }
             if let (Some(current), Some(previous)) = (&key, engine.cache_key.take()) {
                 // An idle seed has never seen a user turn. The worker compares
                 // tokens, so a catalog truncated for warmup can still help.
