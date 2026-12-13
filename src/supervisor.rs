@@ -130,7 +130,7 @@ fn static_prefix(path: &str, body: &Map<String, Value>) -> Option<Value> {
             prefix[key] = value.clone();
         }
     }
-    (prefix.to_string().len() <= 8192).then_some(prefix)
+    (prefix.to_string().len() <= 16 * 1024).then_some(prefix)
 }
 
 pub struct Supervisor {
@@ -454,7 +454,9 @@ impl Supervisor {
             && engine.openvino_leaf.is_none()
             && !(qualify
                 && (engine.context_fallback
-                    || (engine.preloaded && self.auto_vulkan_candidate(model))))
+                    || (engine.preloaded
+                        && engine.cache_key.is_none()
+                        && self.auto_vulkan_candidate(model))))
             && self.state.lock().unwrap().loaded.as_deref() == Some(model)
         {
             return Ok(());
@@ -744,14 +746,20 @@ impl Supervisor {
             supervisor: self,
             armed: true,
         };
-        self.start_on(&mut engine, &model, None).await?;
-        abort.armed = false;
         let prefix_requested = prefix.is_some();
+        if prefix_requested {
+            // Select the real chat backend before filling its cache. A model-only
+            // preload still defers device qualification until the first turn.
+            self.start(&mut engine, &model).await?;
+        } else {
+            self.start_on(&mut engine, &model, None).await?;
+        }
+        abort.armed = false;
         let mut prefetched = false;
         if let Some(prefix) = prefix {
             engine.cache_key = None;
             prefetched = tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(40),
                 crate::calibrate::native_request(
                     &self.engine_socket(),
                     "/v1/chat/completions",
@@ -822,19 +830,22 @@ impl Supervisor {
         if path != "/tokenize" {
             let mut reuse = false;
             if let (Some(current), Some(previous)) = (&key, engine.cache_key.take()) {
-                if previous.session == current.session {
+                // An idle seed has never seen a user turn. The worker compares
+                // tokens, so a catalog truncated for warmup can still help.
+                if previous.session == current.session
+                    || previous.session.is_none() && current.prefix.is_some()
+                {
                     reuse = true;
                 } else if let Some(prefix) = &current.prefix
                     && previous.prefix.as_ref() == Some(prefix)
                 {
                     // Replace the old slot's private tail before comparing it to a different chat.
-                    reuse = previous.session.is_none()
-                        || tokio::time::timeout(
-                            Duration::from_secs(2),
-                            crate::calibrate::native_request(&self.engine_socket(), path, prefix),
-                        )
-                        .await
-                        .is_ok_and(|result| result.is_ok());
+                    reuse = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        crate::calibrate::native_request(&self.engine_socket(), path, prefix),
+                    )
+                    .await
+                    .is_ok_and(|result| result.is_ok());
                 }
             }
             body["cache_prompt"] = json!(reuse);

@@ -205,8 +205,17 @@ pub fn cpu_budget_with(
     requested: Option<u64>,
     core_of: &dyn Fn(u32) -> String,
 ) -> Vec<u32> {
+    ranked_cpus(available, requested, core_of, &|_| 0)
+}
+
+fn ranked_cpus(
+    available: &[u32],
+    requested: Option<u64>,
+    core_of: &dyn Fn(u32) -> String,
+    capacity: &dyn Fn(u32) -> u32,
+) -> Vec<u32> {
     let mut available = available.to_vec();
-    available.sort();
+    available.sort_by_cached_key(|&cpu| (capacity(cpu), cpu));
     // Automatic inference leaves one physical core for the desktop.
     let cores = available
         .iter()
@@ -231,7 +240,17 @@ pub fn cpu_budget_with(
 }
 
 pub fn cpu_budget(requested: Option<u64>) -> Vec<u32> {
-    cpu_budget_with(&allowed_cpus(), requested, &siblings)
+    let allowed = allowed_cpus();
+    if requested.is_some() {
+        return cpu_budget_with(&allowed, requested, &siblings);
+    }
+    // CPU numbering alone can put every worker on efficiency cores.
+    ranked_cpus(&allowed, requested, &siblings, &|cpu| {
+        fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_default()
+    })
 }
 
 #[allow(unsafe_code, reason = "Linux syscall ABI (uname).")]
@@ -873,6 +892,14 @@ pub(crate) mod tests {
             validate(&big, false).unwrap_err(),
             "memory budget above 2 GiB"
         );
+    }
+
+    #[test]
+    fn automatic_threads_prefer_capacity_without_duplicating_cores() {
+        let cpus = [0, 1, 2, 3, 4, 5, 6, 7];
+        let cores = |c: u32| (if c == 1 { 0 } else { c }).to_string();
+        let capacity = |c| if c < 5 { 1024 } else { 696 };
+        assert_eq!(ranked_cpus(&cpus, None, &cores, &capacity), [1, 2, 3, 4]);
     }
 
     #[test]

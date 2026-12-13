@@ -185,8 +185,15 @@ flag is a native response/full-context smoke gate, not semantic model quality.
 `POST /v1/models/warmup` accepts a registered text model ID in `model`.
 The supervisor can skip a warm-up when a model is resident, a job is active,
 or available RAM is below the configured model budget plus 768 MiB.
-Successful warm-up returns `{"warmed":true,"model":"…"}` and performs no
-generation. A preload expires after at most 30 idle seconds. After a real
+A model-only request loads the worker without generating a reply. The optional
+`prefix` contains a system message, an empty user message, tool definitions
+and template options. The worker processes this input with a one-token limit
+and discards the output. The response includes `prefix_cached` when a seed
+was attempted. A chat may extend the tool list beyond the warm-up frame.
+The worker reuses only matching tokens. Between different conversations the
+supervisor still replaces the private tail before allowing cache reuse.
+
+A preload expires after at most 30 idle seconds. After a real
 request, the configured idle limit applies. Either idle worker can be released
 sooner when available RAM falls below 768 MiB.
 

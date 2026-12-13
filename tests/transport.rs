@@ -169,6 +169,44 @@ async fn prompt_cache_shares_only_the_static_prefix_between_conversations() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn partial_idle_catalog_is_reusable_only_before_private_input() {
+    let run = start(|_, _| {}).await;
+    let system = json!({"role":"system","content":"Shared guidance"});
+    let tool = json!({"type":"function","function":{"name":"lookup"}});
+    let warm = send(
+        &run.socket,
+        post(
+            "/v1/models/warmup",
+            &json!({"model":"m","prefix":{
+                "messages":[system,{"role":"user","content":""}], "tools":[tool],
+                "chat_template_kwargs":{"enable_thinking":false}
+            }}),
+        ),
+    )
+    .await;
+    assert!(warm.contains("\"prefix_cached\":true"), "{warm}");
+    for (id, extra) in [("one", "more"), ("two", "different")] {
+        let reply = send(
+            &run.socket,
+            post(
+                "/v1/chat/completions",
+                &json!({
+                    "conversation_id":id,"messages":[system,{"role":"user","content":"private"}],
+                    "tools":[tool,{"type":"function","function":{"name":extra}}]
+                }),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    let requests = logged(run._dir.path());
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["messages"][1]["content"], "");
+    assert_eq!(requests[1]["cache_prompt"], true);
+    assert_eq!(requests[2]["cache_prompt"], false);
+}
+
 fn wav(seconds: u32, rate: u32, channels: u16) -> Vec<u8> {
     let data = vec![0u8; (seconds * rate * u32::from(channels) * 2) as usize];
     let mut out = b"RIFF".to_vec();
