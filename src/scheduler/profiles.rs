@@ -285,3 +285,72 @@ pub fn load(sources: &[(PathBuf, String)]) -> BTreeMap<String, Model> {
     }
     table
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_drops_invalid_entries() {
+        let sha = "a".repeat(64);
+        let body = serde_json::json!({"schema": 1, "models": {
+            "ok": {"capability": "ocr", "host": "onnx", "profile": "ocr-ppocr-v5",
+                   "memory_mib": 120, "files": [{"role": "det", "path": "/x/det.onnx", "sha256": sha}],
+                   "future_field": true},
+            "relative": {"capability": "ocr", "host": "onnx", "profile": "p",
+                   "files": [{"role": "det", "path": "x", "sha256": sha}]},
+            "Bad Id": {"capability": "ocr", "host": "onnx", "profile": "p",
+                   "files": [{"role": "det", "path": "/x", "sha256": sha}]},
+            "upper": {"capability": "ocr", "host": "onnx", "profile": "p",
+                   "files": [{"role": "det", "path": "/x", "sha256": "A".repeat(64)}]},
+        }});
+        let models = parse(body.to_string().as_bytes(), "system").unwrap();
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert_eq!(m.id, "ok");
+        assert_eq!(m.capability, Capability::Ocr);
+        assert_eq!(m.memory_hint_mib, 120);
+        assert_eq!(m.fallback_peak_mib(), 150);
+        assert_eq!(m.threads, 2);
+        assert!(!m.installed());
+        assert!(parse(br#"{"schema": 2, "models": {}}"#, "system").is_err());
+    }
+
+    #[test]
+    fn catalog_installs_become_worker_models() {
+        let sha = "b".repeat(64);
+        let entry = |id: &str, caps: serde_json::Value, engine: &str, revoked: bool| {
+            let mut v = serde_json::json!({
+                "id": id, "revision": 1, "title": "T", "capabilities": caps,
+                "profile": "ocr-ppocr-v5", "runtime": {"engine": engine},
+                "languages": ["en"], "license": "Apache-2.0", "license_url": "u",
+                "attribution": "a", "memory": {"resident_mib": 80, "peak_mib": 120, "threads": 1},
+                "quality": "standard", "path": "/store/d", "digest": "d",
+                "files": [{"role": "det", "name": "det.onnx", "bytes": 3, "sha256": sha}],
+                "catalog_sequence": 4
+            });
+            if revoked {
+                v["revoked"] = "bad".into();
+            }
+            v
+        };
+        let registry: crate::models::catalog_v2::Registry = serde_json::from_value(serde_json::json!({
+            "schema": 1, "models": {
+                "ocr": entry("ocr", serde_json::json!(["ocr"]), "onnxruntime", false),
+                "both": entry("both", serde_json::json!(["vision.detect", "vision.labels"]), "onnxruntime", false),
+                "gone": entry("gone", serde_json::json!(["ocr"]), "onnxruntime", true),
+                "llm": entry("llm", serde_json::json!(["ocr"]), "llama.cpp", false),
+            }
+        }))
+        .unwrap();
+        let models = from_catalog(&registry);
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["both.vision.detect", "both.vision.labels", "ocr"]);
+        let ocr = &models[2];
+        assert_eq!(ocr.host, "onnx");
+        assert_eq!(ocr.threads, 1);
+        assert_eq!(ocr.memory_hint_mib, 120);
+        assert_eq!(ocr.files[0].path, PathBuf::from("/store/d/det.onnx"));
+        assert_eq!(ocr.source, "catalog");
+    }
+}
