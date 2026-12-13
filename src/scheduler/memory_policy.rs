@@ -642,21 +642,4 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(Store::open(Some(path)).stored.cap_mib, None);
     }
-
-    fn nvidia_fixture(runtime_status: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let card = |n: &str, uevent: &str| {
-            let d = dir.path().join("class/drm").join(n).join("device");
-            std::fs::create_dir_all(d.join("power")).unwrap();
-            std::fs::write(d.join("uevent"), uevent).unwrap();
-            std::fs::write(d.join("power/runtime_status"), runtime_status).unwrap();
-        };
-        card("card0", "DRIVER=simple-framebuffer\n");
-        card(
-            "card1",
-            "DRIVER=nvidia\nPCI_ID=10DE:1EB8\nPCI_SLOT_NAME=0000:00:1e.0\n",
-        );
-        dir
-    }
-
 }

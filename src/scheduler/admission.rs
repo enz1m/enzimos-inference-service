@@ -196,16 +196,6 @@ mod tests {
         }
     }
 
-    fn lane(name: &str, now: Instant, idle_s: u64, loaded_s: u64, warm: bool) -> Candidate {
-        Candidate {
-            lane: name.into(),
-            resident_mib: 100,
-            last_used: now - Duration::from_secs(idle_s),
-            loaded_at: now - Duration::from_secs(loaded_s),
-            keep_warm_until: warm.then(|| now + Duration::from_secs(30)),
-        }
-    }
-
     #[test]
     fn admits_within_headroom_and_counts_reservations() {
         let now = Instant::now();
@@ -244,5 +234,4 @@ mod tests {
             Decision::Admit
         );
     }
-
 }

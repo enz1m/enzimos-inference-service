@@ -924,40 +924,6 @@ pub(crate) mod tests {
         std::fs::write(path, b).unwrap();
     }
 
-    /// A hybrid model header: attention on every other layer, as a list.
-    pub(crate) fn hybrid_gguf(path: &Path, trained: u32) {
-        let mut b = b"GGUF".to_vec();
-        b.extend(3_u32.to_le_bytes());
-        b.extend(0_u64.to_le_bytes());
-        b.extend(7_u64.to_le_bytes());
-        let string = |b: &mut Vec<u8>, s: &str| {
-            b.extend((s.len() as u64).to_le_bytes());
-            b.extend(s.as_bytes());
-        };
-        string(&mut b, "general.architecture");
-        b.extend(8_u32.to_le_bytes());
-        string(&mut b, "lfm3");
-        for (key, value) in [
-            ("lfm3.context_length", trained),
-            ("lfm3.block_count", 4),
-            ("lfm3.attention.head_count", 16),
-            ("lfm3.attention.key_length", 128),
-            ("lfm3.attention.value_length", 128),
-        ] {
-            string(&mut b, key);
-            b.extend(4_u32.to_le_bytes());
-            b.extend(value.to_le_bytes());
-        }
-        string(&mut b, "lfm3.attention.head_count_kv");
-        b.extend(9_u32.to_le_bytes());
-        b.extend(5_u32.to_le_bytes());
-        b.extend(4_u64.to_le_bytes());
-        for heads in [0_i32, 4, 0, 4] {
-            b.extend(heads.to_le_bytes());
-        }
-        std::fs::write(path, b).unwrap();
-    }
-
     #[test]
     fn first_login_publishes_only_a_complete_registry_and_keeps_user_edits() {
         use std::os::unix::fs::MetadataExt as _;

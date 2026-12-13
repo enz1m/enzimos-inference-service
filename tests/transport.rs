@@ -5,8 +5,6 @@ use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,7 +31,6 @@ fn config(dir: &Path) -> Value {
 
 struct Running {
     socket: PathBuf,
-    supervisor: Arc<Supervisor>,
     _dir: tempfile::TempDir,
 }
 
@@ -46,12 +43,8 @@ async fn start(edit: impl FnOnce(&mut Value, &Path)) -> Running {
     let listener = bind(&socket).unwrap();
     let supervisor = Supervisor::new(config, socket.parent().unwrap(), None).unwrap();
     tokio::spawn(supervisor.clone().serve(listener));
-    tokio::spawn(supervisor.clone().monitor());
-    Running {
-        socket,
-        supervisor,
-        _dir: dir,
-    }
+    tokio::spawn(supervisor.monitor());
+    Running { socket, _dir: dir }
 }
 
 async fn send(socket: &Path, raw: String) -> String {
@@ -174,14 +167,6 @@ async fn prompt_cache_shares_only_the_static_prefix_between_conversations() {
             .iter()
             .all(|body| body.get("conversation_id").is_none())
     );
-}
-
-async fn send_owned(socket: PathBuf) -> String {
-    send(
-        &socket,
-        post("/v1/chat/completions", &json!({"messages": []})),
-    )
-    .await
 }
 
 fn wav(seconds: u32, rate: u32, channels: u16) -> Vec<u8> {

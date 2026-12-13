@@ -4,7 +4,6 @@
 mod common;
 use common::*;
 use enzimos_ai_ipc::{Capability, ErrorName, Message};
-use enzimos_ai_onnx::profiles::translate::Unigram;
 
 #[test]
 fn oversized_sentence_returns_an_error_instead_of_a_partial_translation() {

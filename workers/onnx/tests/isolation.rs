@@ -4,7 +4,6 @@
 mod common;
 use common::*;
 use enzimos_ai_ipc::{Capability, ErrorName, Frame, Message, ModelFile};
-use std::process::Command;
 
 fn failure(m: Message) -> enzimos_ai_ipc::Failure {
     match m {

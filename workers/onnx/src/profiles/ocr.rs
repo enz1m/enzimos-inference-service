@@ -925,15 +925,4 @@ mod tests {
         );
         assert!(parse_dict(b"nothing").is_err());
     }
-
-    fn line(text: &str, x0: i64, y0: i64, x1: i64, y1: i64) -> Line {
-        Line {
-            text: text.into(),
-            bbox: BBox { x0, y0, x1, y1 },
-            confidence: 0.9,
-            words: Vec::new(),
-            height: (y1 - y0) as f32,
-        }
-    }
-
 }

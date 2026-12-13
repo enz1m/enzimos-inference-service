@@ -315,17 +315,6 @@ fn failure(o: &Outcome) -> &Failure {
     o.result.as_ref().expect_err("failed")
 }
 
-async fn wait_until(mut check: impl FnMut() -> bool, limit: Duration) -> bool {
-    let end = tokio::time::Instant::now() + limit;
-    while tokio::time::Instant::now() < end {
-        if check() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    check()
-}
-
 #[tokio::test]
 async fn cancel_crash_and_out_of_memory_are_per_job() {
     let f = start(None);

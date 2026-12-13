@@ -780,7 +780,6 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn catalog_timer_reports_a_failed_systemctl() {
