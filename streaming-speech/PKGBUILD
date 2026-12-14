@@ -36,6 +36,9 @@ build() {
     local lib="$srcdir/sherpa-build/lib" include="$srcdir/$_sherpa_release/sherpa-onnx/c-api"
     cmake --build "$srcdir/sherpa-build" --target sherpa-onnx-c-api --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
     patchelf --remove-rpath "$lib/libsherpa-onnx-c-api.so"
+    "${CC:-cc}" $CFLAGS $CPPFLAGS -std=c11 -pthread -I "$include" "$startdir/test.c" \
+        -L "$lib" -Wl,-rpath-link,"$lib" -lsherpa-onnx-c-api -lsystemd -o "$srcdir/worker-test"
+    LD_LIBRARY_PATH="$lib" "$srcdir/worker-test"
     "${CC:-cc}" $CFLAGS $CPPFLAGS -std=c11 -pthread -I "$include" "$startdir/worker.c" \
         -L "$lib" -Wl,-rpath-link,"$lib" -Wl,-rpath,'$ORIGIN' $LDFLAGS \
         -lsherpa-onnx-c-api -lsystemd -o "$srcdir/enzimos-streaming-speech"

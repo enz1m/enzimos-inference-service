@@ -40,7 +40,7 @@ static int send_event(int fd, const char *kind, const char *text) {
     }
     message[n++] = '\n';
     for (size_t sent = 0; sent < n;) {
-        ssize_t count = send(fd, message + sent, n - sent, MSG_NOSIGNAL);
+        ssize_t count = send(fd, message + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) return -1;
         sent += (size_t)count;
@@ -81,13 +81,136 @@ static void decode(const SherpaOnnxOnlineStream *stream) {
         SherpaOnnxDecodeOnlineStream(recognizer, stream);
 }
 
+#ifdef WORKER_TEST
+static size_t test_samples;
+static size_t test_offsets[64];
+#endif
+
 static void feed(const SherpaOnnxOnlineStream *stream, const float *frame) {
+#ifdef WORKER_TEST
+    (void)stream;
+    for (size_t i = 0; i < FRAME; ++i) {
+        ++test_samples;
+        (void)frame;
+    }
+#else
     SherpaOnnxOnlineStreamAcceptWaveform(stream, RATE, frame, FRAME);
     decode(stream);
+#endif
+}
+
+
+static int report_partial(const SherpaOnnxOnlineStream *stream, int fd, char *previous) {
+    const SherpaOnnxOnlineRecognizerResult *text;
+    pthread_mutex_lock(&decoder_lock);
+    text = SherpaOnnxGetOnlineStreamResult(recognizer, stream);
+    pthread_mutex_unlock(&decoder_lock);
+    if (text) {
+        char next[MAX_TEXT + 1];
+        snprintf(next, sizeof(next), "%s", text->text);
+        SherpaOnnxDestroyOnlineRecognizerResult(text);
+        if (strcmp(previous, next)) {
+            memcpy(previous, next, strlen(next) + 1);
+            return send_event(fd, "partial", previous);
+        }
+    }
+    return 0;
+}
+
+static int feed_pcm(const unsigned char *pcm, size_t length, const SherpaOnnxOnlineStream *stream,
+                    int report, int fd, char *previous) {
+    for (size_t offset = 0; offset < length; offset += sizeof(int16_t[FRAME])) {
+        size_t samples = (length - offset) / sizeof(int16_t);
+        if (samples > FRAME) samples = FRAME;
+        float frame[FRAME] = {0};
+        for (size_t i = 0; i < samples; ++i) {
+            int sample = (int16_t)(pcm[offset + 2 * i] | pcm[offset + 2 * i + 1] << 8);
+            frame[i] = sample / 32768.0f;
+        }
+#ifdef WORKER_TEST
+        test_samples -= FRAME - samples;
+        test_offsets[offset / sizeof(int16_t[FRAME])] = offset;
+#endif
+        pthread_mutex_lock(&decoder_lock);
+        feed(stream, frame);
+        pthread_mutex_unlock(&decoder_lock);
+        if (report && report_partial(stream, fd, previous) != 0) return -1;
+    }
+    return 0;
+}
+
+static void finish_stream(int fd, const SherpaOnnxOnlineStream *stream) {
+    const float zeros[FRAME] = {0};
+    const SherpaOnnxOnlineRecognizerResult *text;
+    char result[MAX_TEXT + 1] = {0};
+    pthread_mutex_lock(&decoder_lock);
+    for (int i = 0; i < 25; ++i) feed(stream, zeros);
+    SherpaOnnxOnlineStreamInputFinished(stream);
+    decode(stream);
+    text = SherpaOnnxGetOnlineStreamResult(recognizer, stream);
+    pthread_mutex_unlock(&decoder_lock);
+    if (text) {
+        snprintf(result, sizeof(result), "%s", text->text);
+        SherpaOnnxDestroyOnlineRecognizerResult(text);
+    }
+    send_event(fd, "final", result);
+}
+
+static int batch(int fd) {
+    unsigned char header[6];
+    if (recv(fd, header, 2, MSG_WAITALL) != 2 ||
+        recv(fd, header + 2, sizeof(header) - 2, MSG_WAITALL) != sizeof(header) - 2 ||
+        header[0] != 'b' || header[1] == 0 || header[1] > 60) {
+        send_event(fd, "error", "Invalid audio request");
+        return 0;
+    }
+    size_t length = (size_t)header[2] | (size_t)header[3] << 8 |
+                    (size_t)header[4] << 16 | (size_t)header[5] << 24;
+    if (length == 0 || length % 2 || length > (size_t)header[1] * RATE * 2) {
+        send_event(fd, "error", "Invalid audio length");
+        return 0;
+    }
+    unsigned char *pcm = malloc(length);
+    if (!pcm) {
+        send_event(fd, "error", "Audio could not be buffered");
+        return 0;
+    }
+    for (size_t received = 0; received < length;) {
+        ssize_t count = recv(fd, pcm + received, length - received, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            free(pcm);
+            send_event(fd, "error", "Audio input ended unexpectedly");
+            return 0;
+        }
+        received += (size_t)count;
+    }
+    pthread_mutex_lock(&decoder_lock);
+    const SherpaOnnxOnlineStream *stream = SherpaOnnxCreateOnlineStream(recognizer);
+    pthread_mutex_unlock(&decoder_lock);
+    if (!stream) {
+        free(pcm);
+        send_event(fd, "error", "Speech recognition is unavailable");
+        return 0;
+    }
+    send_event(fd, "transcribing", "");
+    char previous[MAX_TEXT + 1] = {0};
+    int result = feed_pcm(pcm, length, stream, 1, fd, previous);
+    free(pcm);
+    if (result == 0) finish_stream(fd, stream);
+    pthread_mutex_lock(&decoder_lock);
+    SherpaOnnxDestroyOnlineStream(stream);
+    pthread_mutex_unlock(&decoder_lock);
+    return result;
 }
 
 static void take(int fd) {
     unsigned char header[2];
+    if (recv(fd, header, sizeof(header), MSG_PEEK | MSG_WAITALL) != sizeof(header)) return;
+    if (header[0] == 'b') {
+        (void)batch(fd);
+        return;
+    }
     if (recv(fd, header, sizeof(header), MSG_WAITALL) != sizeof(header)) return;
     if ((header[0] != 'a' && header[0] != 'm') || header[1] == 0 || header[1] > 60) {
         send_event(fd, "error", "Invalid capture request");
@@ -202,18 +325,8 @@ done:
         while (waitpid(recorder, NULL, 0) < 0 && errno == EINTR) {}
     }
     if (error) send_event(fd, "error", error);
-    else if (result && started) {
-        pthread_mutex_lock(&decoder_lock);
-        const float zeros[FRAME] = {0};
-        for (int i = 0; i < 25; ++i) feed(stream, zeros);
-        SherpaOnnxOnlineStreamInputFinished(stream);
-        decode(stream);
-        const SherpaOnnxOnlineRecognizerResult *text =
-            SherpaOnnxGetOnlineStreamResult(recognizer, stream);
-        pthread_mutex_unlock(&decoder_lock);
-        send_event(fd, "final", text ? text->text : "");
-        if (text) SherpaOnnxDestroyOnlineRecognizerResult(text);
-    } else if (result) send_event(fd, "final", "");
+    else if (result && started) finish_stream(fd, stream);
+    else if (result) send_event(fd, "final", "");
     if (stream) {
         pthread_mutex_lock(&decoder_lock);
         SherpaOnnxDestroyOnlineStream(stream);

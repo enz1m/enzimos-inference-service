@@ -27,7 +27,10 @@ artifact. Silero VAD is MIT and sherpa-onnx is Apache-2.0.
 The private user socket accepts a two-byte header. Send ASCII `m` for manual
 or `a` for automatic, followed by one unsigned byte with the maximum speech
 duration from 1 to 60 seconds. Send `a` to enable automatic endpointing in an
-open take or `f` to finish. Closing the socket cancels capture.
+open take or `f` to finish. Closing the socket cancels capture. Saved audio
+uses ASCII `b`, the maximum duration byte, and a little-endian unsigned 32-bit
+PCM length, followed by 16 kHz mono signed 16-bit PCM. Batch requests do not
+open the microphone; they are bounded by the declared duration and length.
 
 Replies are UTF-8 lines containing an event name, a tab and an optional
 payload. After `ready`, `level` reports the PCM peak (0–32768) over the last
