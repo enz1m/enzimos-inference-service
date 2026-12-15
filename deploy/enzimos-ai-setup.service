@@ -5,11 +5,11 @@ ConditionPathExists=%E/enzimos/local-ai-enabled
 ConditionPathExists=!%E/enzimos/local-ai-disabled
 ConditionPathExists=|!%E/enzimos/inference.json
 ConditionPathExists=|!%E/enzimos/ai-providers.json
-PartOf=enzui-session.target
+PartOf=enzimos-session.target
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/enzimos-inference-models setup
 Environment=XDG_CONFIG_HOME=%E
 [Install]
-WantedBy=enzui-session.target
+WantedBy=enzimos-session.target

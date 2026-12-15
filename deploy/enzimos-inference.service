@@ -4,7 +4,7 @@ After=enzimos-ai-setup.service
 # Runs without a model registry too: the catalog workers (OCR, speech,
 # image models) need the service before any chat model is added.
 ConditionPathExists=!%E/enzimos/local-ai-disabled
-PartOf=enzui-session.target
+PartOf=enzimos-session.target
 
 [Service]
 Type=simple
@@ -41,4 +41,4 @@ Restart=on-failure
 RestartForceExitStatus=SIGTERM
 RestartSec=2
 [Install]
-WantedBy=enzui-session.target
+WantedBy=enzimos-session.target

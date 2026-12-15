@@ -1,6 +1,6 @@
 [Unit]
 Description=Refresh the enzimOS model catalog on unmetered networks
-PartOf=enzui-session.target
+PartOf=enzimos-session.target
 
 [Timer]
 OnActiveSec=1min

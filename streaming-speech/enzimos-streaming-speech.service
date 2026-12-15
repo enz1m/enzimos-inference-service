@@ -2,7 +2,7 @@
 [Unit]
 Description=enzimOS local streaming speech recognition
 After=pipewire.service wireplumber.service
-PartOf=enzui-session-ready.target
+PartOf=enzimos-session-ready.target
 ConditionPathExists=!%E/enzimos/local-ai-disabled
 
 [Service]
@@ -32,4 +32,4 @@ Restart=on-failure
 RestartForceExitStatus=SIGTERM
 
 [Install]
-WantedBy=enzui-session-ready.target
+WantedBy=enzimos-session-ready.target

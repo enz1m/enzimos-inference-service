@@ -1,6 +1,6 @@
 [Unit]
 Description=Refresh the verified enzimOS model catalog
-PartOf=enzui-session.target
+PartOf=enzimos-session.target
 
 [Service]
 Type=oneshot

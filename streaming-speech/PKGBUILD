@@ -58,8 +58,8 @@ package() {
     install -Dm755 "$startdir/launch" "$dest/launch"
     install -Dm755 "$srcdir/sherpa-build/lib/libsherpa-onnx-c-api.so" "$dest/libsherpa-onnx-c-api.so"
     install -Dm644 "$startdir/enzimos-streaming-speech.service" "$units/enzimos-streaming-speech.service"
-    install -d "$units/enzui-session-ready.target.wants"
-    ln -s ../enzimos-streaming-speech.service "$units/enzui-session-ready.target.wants/enzimos-streaming-speech.service"
+    install -d "$units/enzimos-session-ready.target.wants"
+    ln -s ../enzimos-streaming-speech.service "$units/enzimos-session-ready.target.wants/enzimos-streaming-speech.service"
     install -Dm644 "$srcdir/$_sherpa_release/LICENSE" "$notices/sherpa-LICENSE"
     install -Dm644 "$startdir/../LICENSE" "$notices/enzimos-inference-service-LICENSE"
 }
