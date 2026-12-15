@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 publish = false
-description = "The app-facing front of the enzimOS local AI services: org.enzimos.AI1 on the session bus."
+description = "The app-facing front of the enzimOS local AI services: dev.enzim.AI1 on the session bus."
 
 [features]
 # Lets the binary read a role table, /proc root and inference socket from

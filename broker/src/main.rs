@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! enzimos-ai-broker: owns org.enzimos.AI1 on the session bus.
+//! enzimos-ai-broker: owns dev.enzim.AI1 on the session bus.
 use enzimos_ai_broker::{Config, log};
 
 // The largest supported inline request holds 512 KiB plus its wire headers and options.

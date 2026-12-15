@@ -25,8 +25,8 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{Connection, fdo};
 
-const REQUEST_PREFIX: &str = "/org/enzimos/AI1/request";
-const JOB_PREFIX: &str = "/org/enzimos/AI1/job";
+const REQUEST_PREFIX: &str = "/dev/enzim/AI1/request";
+const JOB_PREFIX: &str = "/dev/enzim/AI1/job";
 /// Grace on top of a request's own timeout before the broker gives up.
 const TIMEOUT_GRACE: Duration = Duration::from_secs(2);
 const MAX_ID: usize = 256;
@@ -91,10 +91,10 @@ impl RequestShared {
     }
 }
 
-/// `org.enzimos.AI1.Request` objects.
+/// `dev.enzim.AI1.Request` objects.
 pub struct RequestObject(Arc<RequestShared>);
 
-#[zbus::interface(name = "org.enzimos.AI1.Request")]
+#[zbus::interface(name = "dev.enzim.AI1.Request")]
 impl RequestObject {
     async fn cancel(&self, #[zbus(header)] header: Header<'_>) -> Result<(), AiError> {
         self.0.check(&header)?;
@@ -684,7 +684,7 @@ async fn drive(d: Drive) {
     }
 }
 
-/// `org.enzimos.AI1.Capabilities`.
+/// `dev.enzim.AI1.Capabilities`.
 pub struct Capabilities(Ctx);
 
 fn capability_entry(
@@ -710,7 +710,7 @@ fn capability_entry(
     values::dict(&m, values::CAPABILITY, &mut FdPool::default())
 }
 
-#[zbus::interface(name = "org.enzimos.AI1.Capabilities")]
+#[zbus::interface(name = "dev.enzim.AI1.Capabilities")]
 impl Capabilities {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -832,24 +832,24 @@ macro_rules! image_iface {
     };
 }
 
-image_iface!(Ocr, "org.enzimos.AI1.OCR", recognize => Capability::Ocr);
+image_iface!(Ocr, "dev.enzim.AI1.OCR", recognize => Capability::Ocr);
 image_iface!(
     Vision,
-    "org.enzimos.AI1.Vision",
+    "dev.enzim.AI1.Vision",
     detect => Capability::VisionDetect,
     labels => Capability::VisionLabels
 );
 image_iface!(
     Image,
-    "org.enzimos.AI1.Image",
+    "dev.enzim.AI1.Image",
     remove_background => Capability::RemoveBackground,
     segment => Capability::Segment
 );
 
-/// `org.enzimos.AI1.Transcription`.
+/// `dev.enzim.AI1.Transcription`.
 pub struct Transcription(Ctx);
 
-#[zbus::interface(name = "org.enzimos.AI1.Transcription")]
+#[zbus::interface(name = "dev.enzim.AI1.Transcription")]
 impl Transcription {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -874,10 +874,10 @@ impl Transcription {
     }
 }
 
-/// `org.enzimos.AI1.Embeddings`.
+/// `dev.enzim.AI1.Embeddings`.
 pub struct Embeddings(Ctx);
 
-#[zbus::interface(name = "org.enzimos.AI1.Embeddings")]
+#[zbus::interface(name = "dev.enzim.AI1.Embeddings")]
 impl Embeddings {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -926,10 +926,10 @@ async fn listing(
     Ok(values::dicts(&v, fields))
 }
 
-/// `org.enzimos.AI1.Text`.
+/// `dev.enzim.AI1.Text`.
 pub struct Text(Ctx);
 
-#[zbus::interface(name = "org.enzimos.AI1.Text")]
+#[zbus::interface(name = "dev.enzim.AI1.Text")]
 impl Text {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -958,10 +958,10 @@ impl Text {
     }
 }
 
-/// `org.enzimos.AI1.Chat`.
+/// `dev.enzim.AI1.Chat`.
 pub struct Chat(Ctx);
 
-#[zbus::interface(name = "org.enzimos.AI1.Chat")]
+#[zbus::interface(name = "dev.enzim.AI1.Chat")]
 impl Chat {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -988,10 +988,10 @@ impl Chat {
     }
 }
 
-/// `org.enzimos.AI1.Speech`.
+/// `dev.enzim.AI1.Speech`.
 pub struct Speech(Ctx);
 
-#[zbus::interface(name = "org.enzimos.AI1.Speech")]
+#[zbus::interface(name = "dev.enzim.AI1.Speech")]
 impl Speech {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -1036,10 +1036,10 @@ impl Speech {
     }
 }
 
-/// `org.enzimos.AI1.Translation`.
+/// `dev.enzim.AI1.Translation`.
 pub struct Translation(Ctx);
 
-#[zbus::interface(name = "org.enzimos.AI1.Translation")]
+#[zbus::interface(name = "dev.enzim.AI1.Translation")]
 impl Translation {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -1083,7 +1083,7 @@ impl Translation {
     }
 }
 
-/// `org.enzimos.AI1.Control`: refused on the bus; per role on channels.
+/// `dev.enzim.AI1.Control`: refused on the bus; per role on channels.
 pub struct Control(Ctx);
 
 fn short(name: &str, s: &str) -> Result<(), AiError> {
@@ -1163,7 +1163,7 @@ fn args(pairs: &[(&str, J)]) -> Map<String, J> {
         .collect()
 }
 
-#[zbus::interface(name = "org.enzimos.AI1.Control")]
+#[zbus::interface(name = "dev.enzim.AI1.Control")]
 impl Control {
     #[zbus(property)]
     fn version(&self) -> u32 {
@@ -1447,10 +1447,10 @@ struct JobShared {
     core: Arc<Core>,
 }
 
-/// `org.enzimos.AI1.Control.Job` objects (channel-scoped).
+/// `dev.enzim.AI1.Control.Job` objects (channel-scoped).
 pub struct JobObject(Arc<JobShared>);
 
-#[zbus::interface(name = "org.enzimos.AI1.Control.Job")]
+#[zbus::interface(name = "dev.enzim.AI1.Control.Job")]
 impl JobObject {
     async fn cancel(&self) {
         if lock(&self.0.state).is_none() {
@@ -1526,7 +1526,7 @@ async fn drive_job(
     let _ = conn.object_server().remove::<JobObject, _>(&path).await;
 }
 
-/// Serves every interface at `/org/enzimos/AI1` on `conn`.
+/// Serves every interface at `/dev/enzim/AI1` on `conn`.
 ///
 /// # Errors
 /// Object server failure.

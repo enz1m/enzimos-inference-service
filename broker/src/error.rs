@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! `org.enzimos.AI1.Error.*` on the bus, and failure dictionaries in
+//! `dev.enzim.AI1.Error.*` on the bus, and failure dictionaries in
 //! `Response`.
 use enzimos_ai_ipc::{ErrorName, Failure};
 use std::collections::HashMap;
@@ -7,7 +7,7 @@ use zbus::zvariant::{OwnedValue, Value};
 
 /// Errors returned by methods before a request exists.
 #[derive(Debug, zbus::DBusError)]
-#[zbus(prefix = "org.enzimos.AI1.Error")]
+#[zbus(prefix = "dev.enzim.AI1.Error")]
 pub enum AiError {
     /// Transport failure inside zbus.
     #[zbus(error)]

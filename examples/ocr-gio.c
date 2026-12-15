@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Recognize text in an image with org.enzimos.AI1 using GIO.
+// Recognize text in an image with dev.enzim.AI1 using GIO.
 //
 //   cc -o ocr-gio ocr-gio.c $(pkg-config --cflags --libs gio-unix-2.0)
 //   ./ocr-gio scan.png
@@ -17,8 +17,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define BUS_NAME "org.enzimos.AI1"
-#define OBJECT "/org/enzimos/AI1"
+#define BUS_NAME "dev.enzim.AI1"
+#define OBJECT "/dev/enzim/AI1"
 #define TOKEN "ocr_gio"
 
 static GMainLoop *loop;
@@ -67,7 +67,7 @@ static void print_result(guint32 code, GVariant *results) {
     const gchar *name = "Internal", *message = "";
     g_variant_lookup(results, "error", "&s", &name);
     g_variant_lookup(results, "message", "&s", &message);
-    fprintf(stderr, "org.enzimos.AI1.Error.%s: %s\n", name, message);
+    fprintf(stderr, "dev.enzim.AI1.Error.%s: %s\n", name, message);
   }
 }
 
@@ -110,7 +110,7 @@ int main(int argc, char **argv) {
   gchar *sender = g_strdup(g_dbus_connection_get_unique_name(bus) + 1);
   g_strdelimit(sender, ".", '_');
   gchar *predicted = g_strdup_printf("%s/request/%s/%s", OBJECT, sender, TOKEN);
-  g_dbus_connection_signal_subscribe(bus, BUS_NAME, "org.enzimos.AI1.Request", NULL,
+  g_dbus_connection_signal_subscribe(bus, BUS_NAME, "dev.enzim.AI1.Request", NULL,
                                      predicted, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_signal,
                                      NULL, NULL);
 
@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
   g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
   g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(TOKEN));
   GVariant *reply = g_dbus_connection_call_with_unix_fd_list_sync(
-      bus, BUS_NAME, OBJECT, "org.enzimos.AI1.OCR", "Recognize",
+      bus, BUS_NAME, OBJECT, "dev.enzim.AI1.OCR", "Recognize",
       g_variant_new("(ha{sv})", 0, &options), G_VARIANT_TYPE("(o)"),
       G_DBUS_CALL_FLAGS_NONE, -1, fds, NULL, NULL, &error);
   g_object_unref(fds);

@@ -4,15 +4,15 @@
 <!--
   SPDX-License-Identifier: MIT
 
-  org.enzimos.AI1.Control: the Settings control interface for local AI.
+  dev.enzim.AI1.Control: the Settings control interface for local AI.
   Interface version 1. See API.md "Settings control interface".
 
   It is served only on a trusted channel whose role is "settings" (all
   methods) or "shell" (the read-only methods). The public bus name refuses
-  every Control call with org.enzimos.AI1.Error.Denied. A trusted channel is
+  every Control call with dev.enzim.AI1.Error.Denied. A trusted channel is
   a peer-to-peer D-Bus connection to enzimos-ai-broker; the client obtains it
   from ENZIMOS_AI_CHANNEL_FD or from $XDG_RUNTIME_DIR/enzimos-ai/trusted.sock
-  (API.md "Trusted channels"). Object: /org/enzimos/AI1.
+  (API.md "Trusted channels"). Object: /dev/enzim/AI1.
 
   Service ids: "chat", "dictation", "transcription", "ocr", "embeddings",
   "speech", "translation", "vision.detect", "vision.labels",
@@ -23,11 +23,11 @@
   Runtime ids: "cpu", "vulkan", "cuda", "sycl", "openvino". Only runtimes that
   are installed for the service are listed.
 
-  Errors are the org.enzimos.AI1.Error.* names. A stale revision fails with
+  Errors are the dev.enzim.AI1.Error.* names. A stale revision fails with
   Busy and the message "stale-revision"; re-read and retry.
 -->
-<node name="/org/enzimos/AI1">
-  <interface name="org.enzimos.AI1.Control">
+<node name="/dev/enzim/AI1">
+  <interface name="dev.enzim.AI1.Control">
     <property name="Version" type="u" access="read"/>
 
     <!--
@@ -82,7 +82,7 @@
 
     <!--
       InstallModel: download a catalog model, verify every file and register
-      it. Returns a Job object path at /org/enzimos/AI1/job/N.
+      it. Returns a Job object path at /dev/enzim/AI1/job/N.
       options: select (b) selects it for its services when done.
       Refused on metered networks unless options["allow_metered"] = true.
     -->
@@ -208,9 +208,9 @@
     </signal>
   </interface>
 
-  <!-- Install and benchmark jobs: /org/enzimos/AI1/job/N, caller-owned. -->
+  <!-- Install and benchmark jobs: /dev/enzim/AI1/job/N, caller-owned. -->
   <node name="job">
-    <interface name="org.enzimos.AI1.Control.Job">
+    <interface name="dev.enzim.AI1.Control.Job">
       <method name="Cancel"/>
       <!-- Fails with Busy while running. -->
       <method name="GetResult">

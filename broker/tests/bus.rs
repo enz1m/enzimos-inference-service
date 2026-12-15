@@ -18,7 +18,7 @@ use std::time::Duration;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream, message::Type};
 
-const OBJ: &str = "/org/enzimos/AI1";
+const OBJ: &str = "/dev/enzim/AI1";
 
 fn session() -> Option<PathBuf> {
     match std::env::var_os("TS_ROOT") {
@@ -90,9 +90,9 @@ type Opts<'a> = HashMap<&'a str, Value<'a>>;
 async fn signals(conn: &Connection) -> MessageStream {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
-        .interface("org.enzimos.AI1.Request")
+        .interface("dev.enzim.AI1.Request")
         .expect("iface")
-        .path_namespace("/org/enzimos/AI1/request")
+        .path_namespace("/dev/enzim/AI1/request")
         .expect("ns")
         .build();
     MessageStream::for_match_rule(rule, conn, Some(64))
@@ -124,7 +124,7 @@ async fn ocr(env: &Env, fd: &OwnedFd, opts: &Opts<'_>) -> zbus::Result<OwnedObje
     call_work(
         &env.client,
         Some(&env.name),
-        "org.enzimos.AI1.OCR",
+        "dev.enzim.AI1.OCR",
         "Recognize",
         fd,
         opts,
@@ -204,7 +204,7 @@ async fn ocr_happy_path_with_sealed_memfd_and_regular_file() {
         .replace('.', "_");
     assert_eq!(
         path.as_str(),
-        format!("/org/enzimos/AI1/request/{me}/t1"),
+        format!("/dev/enzim/AI1/request/{me}/t1"),
         "predicted path"
     );
     let (code, results, phases) = response(&mut stream, path.as_str()).await;
@@ -232,7 +232,7 @@ async fn ocr_happy_path_with_sealed_memfd_and_regular_file() {
         .call_method(
             Some(&*env.name),
             path.as_str(),
-            Some("org.enzimos.AI1.Request"),
+            Some("dev.enzim.AI1.Request"),
             "GetResult",
             &(),
         )
@@ -257,7 +257,7 @@ async fn ocr_happy_path_with_sealed_memfd_and_regular_file() {
         .call_method(
             Some(&*env.name),
             path.as_str(),
-            Some("org.enzimos.AI1.Request"),
+            Some("dev.enzim.AI1.Request"),
             "GetResult",
             &(),
         )
@@ -275,7 +275,7 @@ async fn refusals_before_a_request_exists() {
     let e = ocr(&env, &fd, &o).await.expect_err("unknown option");
     assert_eq!(
         error_name(&e),
-        "org.enzimos.AI1.Error.Unsupported",
+        "dev.enzim.AI1.Error.Unsupported",
         "unknown option"
     );
     let unsealed = memfd(b"img", false);
@@ -284,19 +284,19 @@ async fn refusals_before_a_request_exists() {
         .expect_err("unsealed");
     assert_eq!(
         error_name(&e),
-        "org.enzimos.AI1.Error.InvalidInput",
+        "dev.enzim.AI1.Error.InvalidInput",
         "unsealed memfd"
     );
     let (r, _w) = rustix::pipe::pipe().expect("pipe");
     let e = ocr(&env, &r, &Opts::new()).await.expect_err("pipe");
-    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.InvalidInput", "pipe");
+    assert_eq!(error_name(&e), "dev.enzim.AI1.Error.InvalidInput", "pipe");
     // Control is refused on the public bus.
     let e = env
         .client
         .call_method(
             Some(&*env.name),
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "ListServices",
             &(),
         )
@@ -304,19 +304,19 @@ async fn refusals_before_a_request_exists() {
         .expect_err("control");
     assert_eq!(
         error_name(&e),
-        "org.enzimos.AI1.Error.Denied",
+        "dev.enzim.AI1.Error.Denied",
         "control on bus"
     );
     std::fs::write(env.dir.join("disabled"), b"").expect("flag");
     let e = ocr(&env, &fd, &Opts::new()).await.expect_err("disabled");
-    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.Disabled", "disabled");
+    assert_eq!(error_name(&e), "dev.enzim.AI1.Error.Disabled", "disabled");
     std::fs::remove_file(env.dir.join("disabled")).expect("rm");
     let reply = env
         .client
         .call_method(
             Some(&*env.name),
             OBJ,
-            Some("org.enzimos.AI1.Capabilities"),
+            Some("dev.enzim.AI1.Capabilities"),
             "GetCapabilities",
             &(Opts::new(),),
         )
@@ -345,7 +345,7 @@ async fn cancel_is_idempotent_and_reaches_inference() {
         .call_method(
             Some(&*env.name),
             path.as_str(),
-            Some("org.enzimos.AI1.Request"),
+            Some("dev.enzim.AI1.Request"),
             "GetResult",
             &(),
         )
@@ -353,7 +353,7 @@ async fn cancel_is_idempotent_and_reaches_inference() {
         .expect_err("running");
     assert_eq!(
         error_name(&busy),
-        "org.enzimos.AI1.Error.Busy",
+        "dev.enzim.AI1.Error.Busy",
         "GetResult while running"
     );
     // Another connection may not touch it.
@@ -362,19 +362,19 @@ async fn cancel_is_idempotent_and_reaches_inference() {
         .call_method(
             Some(&*env.name),
             path.as_str(),
-            Some("org.enzimos.AI1.Request"),
+            Some("dev.enzim.AI1.Request"),
             "Cancel",
             &(),
         )
         .await
         .expect_err("foreign cancel");
-    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.Denied", "owner only");
+    assert_eq!(error_name(&e), "dev.enzim.AI1.Error.Denied", "owner only");
     for _ in 0..2 {
         env.client
             .call_method(
                 Some(&*env.name),
                 path.as_str(),
-                Some("org.enzimos.AI1.Request"),
+                Some("dev.enzim.AI1.Request"),
                 "Cancel",
                 &(),
             )
@@ -400,7 +400,7 @@ async fn quota_is_busy_and_inference_down_is_busy() {
     let e = ocr(&env, &fd, &Opts::new()).await.expect_err("third");
     assert_eq!(
         error_name(&e),
-        "org.enzimos.AI1.Error.Busy",
+        "dev.enzim.AI1.Error.Busy",
         "per-app quota"
     );
     if let zbus::Error::MethodError(_, Some(m), _) = &e {
@@ -411,7 +411,7 @@ async fn quota_is_busy_and_inference_down_is_busy() {
             .call_method(
                 Some(&*env.name),
                 p.as_str(),
-                Some("org.enzimos.AI1.Request"),
+                Some("dev.enzim.AI1.Request"),
                 "Cancel",
                 &(),
             )
@@ -442,7 +442,7 @@ async fn leaving_the_bus_cancels() {
     let path = call_work(
         &leaver,
         Some(&env.name),
-        "org.enzimos.AI1.OCR",
+        "dev.enzim.AI1.OCR",
         "Recognize",
         &fd,
         &Opts::new(),
@@ -464,7 +464,7 @@ async fn leaving_the_bus_cancels() {
         .call_method(
             Some(&*env.name),
             path.as_str(),
-            Some("org.enzimos.AI1.Request"),
+            Some("dev.enzim.AI1.Request"),
             "GetResult",
             &(),
         )
@@ -489,7 +489,7 @@ fn child_helper() {
         call_work(
             &conn,
             Some(&dest),
-            "org.enzimos.AI1.OCR",
+            "dev.enzim.AI1.OCR",
             "Recognize",
             &fd,
             &Opts::new(),
@@ -553,7 +553,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "ListServices",
             &(),
         )
@@ -565,7 +565,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "SetRuntime",
             &("ocr", "cpu"),
         )
@@ -573,7 +573,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
         .expect("settings may write");
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
-        .interface("org.enzimos.AI1.Control.Job")
+        .interface("dev.enzim.AI1.Control.Job")
         .expect("i")
         .build();
     let mut jobs = MessageStream::for_match_rule(rule, &settings, Some(16))
@@ -583,7 +583,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "Benchmark",
             &("ocr", "cpu", Opts::new()),
         )
@@ -591,7 +591,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
         .expect("Benchmark");
     let job: OwnedObjectPath = reply.body().deserialize().expect("job");
     assert!(
-        job.as_str().starts_with("/org/enzimos/AI1/job/"),
+        job.as_str().starts_with("/dev/enzim/AI1/job/"),
         "job path"
     );
     let finished = tokio::time::timeout(Duration::from_secs(10), async {
@@ -612,7 +612,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
     let path = call_work(
         &settings,
         None,
-        "org.enzimos.AI1.OCR",
+        "dev.enzim.AI1.OCR",
         "Recognize",
         &memfd(b"img", true),
         &Opts::new(),
@@ -620,7 +620,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
     .await
     .expect("ocr on channel");
     assert!(
-        path.as_str().starts_with("/org/enzimos/AI1/request/p2p/"),
+        path.as_str().starts_with("/dev/enzim/AI1/request/p2p/"),
         "p2p path"
     );
     let (code, _, _) = response(&mut stream, path.as_str()).await;
@@ -638,7 +638,7 @@ async fn trusted_channels_verified_connect_and_issuer() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "GetMemoryPolicy",
             &(),
         )
@@ -648,13 +648,13 @@ async fn trusted_channels_verified_connect_and_issuer() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "SetRuntime",
             &("ocr", "cpu"),
         )
         .await
         .expect_err("shell may not write");
-    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.Denied", "read-only");
+    assert_eq!(error_name(&e), "dev.enzim.AI1.Error.Denied", "read-only");
     assert!(
         issue(&env.dir, "settings").is_none(),
         "not issuable by this launcher"
@@ -772,7 +772,7 @@ async fn complete(env: &Env) -> zbus::Result<(OwnedObjectPath, zbus::zvariant::O
     let reply = env.client.call_method(
         Some(env.name.as_str()),
         OBJ,
-        Some("org.enzimos.AI1.Chat"),
+        Some("dev.enzim.AI1.Chat"),
         "Complete",
         &(r#"{"messages":[{"role":"user","content":"Hello"}]}"#, Opts::new()),
     ).await?;
@@ -875,11 +875,11 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
     let error = other.call_method(
         Some(env.name.as_str()),
         path.as_str(),
-        Some("org.enzimos.AI1.Request"),
+        Some("dev.enzim.AI1.Request"),
         "GetResult",
         &(),
     ).await.expect_err("result is caller-owned");
-    assert_eq!(error_name(&error), "org.enzimos.AI1.Error.Denied");
+    assert_eq!(error_name(&error), "dev.enzim.AI1.Error.Denied");
 
     *answer.lock().expect("answer") = 1;
     let jobs_before = env.fake.jobs().len();
@@ -906,7 +906,7 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
     let flag = env.dir.join("disabled");
     std::fs::write(&flag, b"").expect("disable local AI");
     let error = complete(&env).await.expect_err("system switch gates chat");
-    assert_eq!(error_name(&error), "org.enzimos.AI1.Error.Disabled");
+    assert_eq!(error_name(&error), "dev.enzim.AI1.Error.Disabled");
     std::fs::remove_file(flag).expect("re-enable fixture");
 
     // Settings revokes the app: its running request is cancelled.
@@ -925,7 +925,7 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "RevokeGrant",
             &("org.example.Fixture", ""),
         )
@@ -937,7 +937,7 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "ListGrants",
             &(),
         )
@@ -970,7 +970,7 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "ListGrants",
             &(),
         )
@@ -986,7 +986,7 @@ async fn flatpak_caller_is_asked_and_denial_fails() {
         .call_method(
             None::<&str>,
             OBJ,
-            Some("org.enzimos.AI1.Control"),
+            Some("dev.enzim.AI1.Control"),
             "RevokeGrant",
             &("org.example.Fixture", "ocr"),
         )
@@ -1015,7 +1015,7 @@ async fn other_capabilities_forward_and_map_descriptors() {
     let path = call_work(
         &env.client,
         Some(&env.name),
-        "org.enzimos.AI1.Image",
+        "dev.enzim.AI1.Image",
         "RemoveBackground",
         &memfd(b"img", true),
         &Opts::new(),
@@ -1038,7 +1038,7 @@ async fn other_capabilities_forward_and_map_descriptors() {
             call_work(
                 &env.client,
                 Some(&env.name),
-                "org.enzimos.AI1.Image",
+                "dev.enzim.AI1.Image",
                 "Segment",
                 &memfd(b"img", true),
                 &opts,
@@ -1047,16 +1047,16 @@ async fn other_capabilities_forward_and_map_descriptors() {
         }
     };
     let e = segment(Opts::new()).await.expect_err("no prompt");
-    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.InvalidInput");
+    assert_eq!(error_name(&e), "dev.enzim.AI1.Error.InvalidInput");
     let mut o = Opts::new();
     o.insert("boxes", Value::from(vec![(1i32, 2i32, 0i32, 4i32)]));
     let e = segment(o).await.expect_err("empty box");
-    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.InvalidInput");
+    assert_eq!(error_name(&e), "dev.enzim.AI1.Error.InvalidInput");
     let mut o = Opts::new();
     o.insert("region", Value::from((0i32, 0i32, 2i32, 2i32)));
     o.insert("points", Value::from(vec![(1i32, 1i32)]));
     let e = segment(o).await.expect_err("no region");
-    assert_eq!(error_name(&e), "org.enzimos.AI1.Error.Unsupported");
+    assert_eq!(error_name(&e), "dev.enzim.AI1.Error.Unsupported");
     let mut o = Opts::new();
     o.insert("boxes", Value::from(vec![(1i32, 2i32, 3i32, 4i32)]));
     let path = segment(o).await.expect("submitted");
@@ -1072,7 +1072,7 @@ async fn other_capabilities_forward_and_map_descriptors() {
         .call_method(
             Some(&*env.name),
             OBJ,
-            Some("org.enzimos.AI1.Embeddings"),
+            Some("dev.enzim.AI1.Embeddings"),
             "EmbedText",
             &(vec!["a", "b"], Opts::new()),
         )
@@ -1092,7 +1092,7 @@ async fn other_capabilities_forward_and_map_descriptors() {
         .call_method(
             Some(&*env.name),
             OBJ,
-            Some("org.enzimos.AI1.Speech"),
+            Some("dev.enzim.AI1.Speech"),
             "Synthesize",
             &("Hello.", Opts::new()),
         )
@@ -1115,7 +1115,7 @@ async fn other_capabilities_forward_and_map_descriptors() {
         .expect_err("short");
     assert_eq!(
         error_name(&e),
-        "org.enzimos.AI1.Error.InvalidInput",
+        "dev.enzim.AI1.Error.InvalidInput",
         "stride*height"
     );
     assert!(

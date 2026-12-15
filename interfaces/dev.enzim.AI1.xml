@@ -4,14 +4,14 @@
 <!--
   SPDX-License-Identifier: MIT
 
-  org.enzimos.AI1: on-device AI services for apps and the enzimOS Shell.
+  dev.enzim.AI1: on-device AI services for apps and the enzimOS Shell.
   Interface version 1 (preview). See API.md next to this file for the
   request lifecycle, limits, consent rules and the result dictionaries.
 
-  Bus name:  org.enzimos.AI1 on the session bus (owned by enzimos-ai-broker).
-             Flatpak apps need finish-args: talk-name=org.enzimos.AI1.
-  Object:    /org/enzimos/AI1
-  Requests:  /org/enzimos/AI1/request/SENDER/TOKEN, where SENDER is the
+  Bus name:  dev.enzim.AI1 on the session bus (owned by enzimos-ai-broker).
+             Flatpak apps need finish-args: talk-name=dev.enzim.AI1.
+  Object:    /dev/enzim/AI1
+  Requests:  /dev/enzim/AI1/request/SENDER/TOKEN, where SENDER is the
              caller's unique name with the leading ':' removed and '.'
              replaced by '_', and TOKEN is the handle_token option (or a
              service-chosen token when omitted).
@@ -22,11 +22,11 @@
 
   Response codes: 0 success, 1 cancelled, 2 failed.
   On failure results["error"] holds one of the error names below (without
-  the "org.enzimos.AI1.Error." prefix) and results["message"] a short
+  the "dev.enzim.AI1.Error." prefix) and results["message"] a short
   non-localized diagnostic. Calls refused before a request exists fail with
   the D-Bus error of the same name.
 
-  Errors (org.enzimos.AI1.Error.*):
+  Errors (dev.enzim.AI1.Error.*):
     NotInstalled   No model is installed for the capability. results carry
                    installable (b) and download_bytes (t) when a catalog
                    offer exists.
@@ -58,10 +58,10 @@
     parent_window      s  "wayland:HANDLE" from xdg-foreign, used to place a
                           consent prompt over the caller's window.
 -->
-<node name="/org/enzimos/AI1">
+<node name="/dev/enzim/AI1">
 
   <!-- Discovery. Never loads a model and never reveals other apps' activity. -->
-  <interface name="org.enzimos.AI1.Capabilities">
+  <interface name="dev.enzim.AI1.Capabilities">
     <property name="Version" type="u" access="read"/>
     <!--
       GetCapabilities: one entry per capability id:
@@ -117,7 +117,7 @@
       language  s
       model     s   model id that produced the result
   -->
-  <interface name="org.enzimos.AI1.OCR">
+  <interface name="dev.enzim.AI1.OCR">
     <property name="Version" type="u" access="read"/>
     <method name="Recognize">
       <arg name="image" type="h" direction="in"/>
@@ -143,7 +143,7 @@
                        little-endian f32, row-major, L2-normalized
       truncated  ab
   -->
-  <interface name="org.enzimos.AI1.Embeddings">
+  <interface name="dev.enzim.AI1.Embeddings">
     <property name="Version" type="u" access="read"/>
     <method name="EmbedText">
       <arg name="texts" type="as" direction="in"/>
@@ -158,7 +158,7 @@
     Request.PartialText carries coalesced snapshots of untrusted plain text.
     Results: text s, model s, prompt_version u.
   -->
-  <interface name="org.enzimos.AI1.Text">
+  <interface name="dev.enzim.AI1.Text">
     <property name="Version" type="u" access="read"/>
     <method name="Transform">
       <arg name="text" type="s" direction="in"/>
@@ -173,7 +173,7 @@
     The read end carries one JSON completion delta per line. EOF is followed
     by Request.GetResult or Response: only code 0 commits the stream.
   -->
-  <interface name="org.enzimos.AI1.Chat">
+  <interface name="dev.enzim.AI1.Chat">
     <property name="Version" type="u" access="read"/>
     <method name="Complete">
       <arg name="body" type="s" direction="in"/>
@@ -196,7 +196,7 @@
     Progress phase "running" fractions report sentences done.
     results: sample_rate u, duration_ms u, voice s, model s
   -->
-  <interface name="org.enzimos.AI1.Speech">
+  <interface name="dev.enzim.AI1.Speech">
     <property name="Version" type="u" access="read"/>
     <method name="Synthesize">
       <arg name="text" type="s" direction="in"/>
@@ -224,7 +224,7 @@
     results: text s, language s, model s,
              segments aa{sv} {start_ms u, end_ms u, text s} (timestamps=true)
   -->
-  <interface name="org.enzimos.AI1.Transcription">
+  <interface name="dev.enzim.AI1.Transcription">
     <property name="Version" type="u" access="read"/>
     <method name="Transcribe">
       <arg name="audio" type="h" direction="in"/>
@@ -242,7 +242,7 @@
     results: translations as (same order), source s, target s, model s
     When no pair is installed the request fails with NotInstalled.
   -->
-  <interface name="org.enzimos.AI1.Translation">
+  <interface name="dev.enzim.AI1.Translation">
     <property name="Version" type="u" access="read"/>
     <method name="Translate">
       <arg name="texts" type="as" direction="in"/>
@@ -270,7 +270,7 @@
              vocabulary s, model s
     label_id values are stable within a vocabulary; label is English text.
   -->
-  <interface name="org.enzimos.AI1.Vision">
+  <interface name="dev.enzim.AI1.Vision">
     <property name="Version" type="u" access="read"/>
     <method name="Detect">
       <arg name="image" type="h" direction="in"/>
@@ -317,7 +317,7 @@
       model   s
     Further prompts on the same image reuse its encoding and are fast.
   -->
-  <interface name="org.enzimos.AI1.Image">
+  <interface name="dev.enzim.AI1.Image">
     <property name="Version" type="u" access="read"/>
     <method name="RemoveBackground">
       <arg name="image" type="h" direction="in"/>
@@ -332,17 +332,17 @@
   </interface>
 
   <!--
-    Request objects live at /org/enzimos/AI1/request/SENDER/TOKEN and accept
+    Request objects live at /dev/enzim/AI1/request/SENDER/TOKEN and accept
     calls only from the unique name that created them. They disappear 60 s
     after the terminal Response or when the caller leaves the bus.
   -->
   <node name="request">
-    <interface name="org.enzimos.AI1.Request">
+    <interface name="dev.enzim.AI1.Request">
       <!-- Idempotent. A finished request ignores it. -->
       <method name="Cancel"/>
       <!--
         Returns the terminal (code, results). Fails with
-        org.enzimos.AI1.Error.Busy (retry_after_ms=…) while still running.
+        dev.enzim.AI1.Error.Busy (retry_after_ms=…) while still running.
       -->
       <method name="GetResult">
         <arg name="code" type="u" direction="out"/>

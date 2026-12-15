@@ -1,4 +1,4 @@
-# org.enzimos.AI1: local AI services API (version 1, preview)
+# dev.enzim.AI1: local AI services API (version 1, preview)
 
 enzimOS runs small AI models on the device and offers them to apps and the
 Shell over D-Bus. Nothing leaves the device and nothing is stored. The
@@ -6,8 +6,8 @@ contract is in two introspection files next to this one:
 
 | File | Who calls it |
 |---|---|
-| [org.enzimos.AI1.xml](org.enzimos.AI1.xml) | Apps (native and Flatpak) and the Shell |
-| [org.enzimos.AI1.Control.xml](org.enzimos.AI1.Control.xml) | Settings, over a trusted channel |
+| [dev.enzim.AI1.xml](dev.enzim.AI1.xml) | Apps (native and Flatpak) and the Shell |
+| [dev.enzim.AI1.Control.xml](dev.enzim.AI1.Control.xml) | Settings, over a trusted channel |
 
 Both install to `/usr/share/dbus-1/interfaces/`. Rust callers use the
 `enzui-ai` crate (`enzui/crates/enzui-ai`); other toolkits generate bindings
@@ -37,10 +37,10 @@ list installed models through `Control.ListModels`.
 
 1. Call a work method, for example `OCR.Recognize(h image, a{sv} options)`.
    It returns a `Request` object path right away, or fails with an
-   `org.enzimos.AI1.Error.*` D-Bus error when the call is refused up front
+   `dev.enzim.AI1.Error.*` D-Bus error when the call is refused up front
    (bad descriptor, unknown option, quota).
 2. To avoid missing signals, subscribe to the predicted path before calling:
-   `/org/enzimos/AI1/request/SENDER/TOKEN`, where `SENDER` is your unique
+   `/dev/enzim/AI1/request/SENDER/TOKEN`, where `SENDER` is your unique
    bus name without `:` and with `.` replaced by `_`, and `TOKEN` is the
    `handle_token` option you passed.
 3. `Progress(phase, fraction)` reports `queued`, `consent`, `loading` and
@@ -71,7 +71,7 @@ An occupied engine or insufficient headroom returns `Busy`.
 ## App chat
 
 Discover capability `chat` and call
-`org.enzimos.AI1.Chat.Complete(s body, a{sv} options) → (o request, h stream)`.
+`dev.enzim.AI1.Chat.Complete(s body, a{sv} options) → (o request, h stream)`.
 The JSON body takes `messages`, optional `tools` and optional `max_tokens`
 (1–512, default 512). Messages support the system, user, assistant and tool roles,
 text content, assistant function calls and their tool replies. Functions are
@@ -91,7 +91,7 @@ at the end. Chat shares the local AI memory budget and the chat engine slot.
 
 ## Errors
 
-`org.enzimos.AI1.Error.` + one of:
+`dev.enzim.AI1.Error.` + one of:
 
 | Name | When | Extra results |
 |---|---|---|
@@ -168,7 +168,7 @@ Flatpak apps must declare the bus name in their manifest:
 
 ```yaml
 finish-args:
-  - --talk-name=org.enzimos.AI1
+  - --talk-name=dev.enzim.AI1
 ```
 
 Without it the sandbox's bus proxy hides the service. The prompt is drawn by
@@ -223,8 +223,8 @@ their own idle settings, inside the same memory budget.
 ## Trusted channels
 
 The Shell, Settings and Dictation talk to the broker over a peer-to-peer
-D-Bus connection (no bus name; the same `/org/enzimos/AI1` object with the
-same interfaces plus `org.enzimos.AI1.Control`). A trusted channel is opened
+D-Bus connection (no bus name; the same `/dev/enzim/AI1` object with the
+same interfaces plus `dev.enzim.AI1.Control`). A trusted channel is opened
 in one of two ways:
 
 1. **Launcher-issued.** The session launcher, which the broker verifies by
@@ -251,7 +251,7 @@ A role check that fails closes the connection.
 
 ## Settings control interface
 
-`org.enzimos.AI1.Control` (see the XML for every field) gives Settings
+`dev.enzim.AI1.Control` (see the XML for every field) gives Settings
 everything for the "AI services" page:
 
 - `ListServices()`: each service with its selected model, runtime, the
@@ -323,7 +323,7 @@ fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 fds = Gio.UnixFDList.new_from_array([fd])
 reply, _ = bus.call_with_unix_fd_list_sync(
-    "org.enzimos.AI1", "/org/enzimos/AI1", "org.enzimos.AI1.OCR", "Recognize",
+    "dev.enzim.AI1", "/dev/enzim/AI1", "dev.enzim.AI1.OCR", "Recognize",
     GLib.Variant("(ha{sv})", (0, {"handle_token": GLib.Variant("s", "t1")})),
     GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, -1, fds)
 # Subscribe to Response on reply[0] (or call GetResult) for the text.
@@ -337,4 +337,4 @@ A complete C example is in `examples/ocr-gio.c`, and a Flatpak manifest in
 Interfaces carry `Version` (`u`). Additions are new optional option keys,
 result keys, capability ids and methods. Clients ignore unknown result keys,
 capability ids, states and error names. A breaking change becomes
-`org.enzimos.AI2`, served alongside version 1 for at least two releases.
+`dev.enzim.AI2`, served alongside version 1 for at least two releases.

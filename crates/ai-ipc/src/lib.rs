@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The private protocol behind `org.enzimos.AI1`.
+//! The private protocol behind `dev.enzim.AI1`.
 //!
 //! Broker, inference and workers communicate over connected Unix stream sockets.
 //!

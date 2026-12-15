@@ -1,6 +1,6 @@
 [Unit]
-Description=enzimOS local AI broker (org.enzimos.AI1)
-Documentation=file:///usr/share/dbus-1/interfaces/org.enzimos.AI1.xml
+Description=enzimOS local AI broker (dev.enzim.AI1)
+Documentation=file:///usr/share/dbus-1/interfaces/dev.enzim.AI1.xml
 After=enzimos-inference.service
 PartOf=enzui-session.target
 
@@ -8,7 +8,7 @@ PartOf=enzui-session.target
 # Activated on the bus name and started with the session so the trusted
 # channel sockets exist before the Shell and Settings connect.
 Type=dbus
-BusName=org.enzimos.AI1
+BusName=dev.enzim.AI1
 ExecStart=/usr/lib/enzimos-ai/enzimos-ai-broker
 RuntimeDirectory=enzimos-ai
 RuntimeDirectoryMode=0700

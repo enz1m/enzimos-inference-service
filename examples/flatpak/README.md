@@ -1,8 +1,8 @@
 # Flatpak example
 
 `org.example.AiOcr.yml` builds [`../ocr-gio.c`](../ocr-gio.c) into a
-Flatpak that may talk to `org.enzimos.AI1`. Without
-`--talk-name=org.enzimos.AI1` the sandbox's bus proxy hides the service and
+Flatpak that may talk to `dev.enzim.AI1`. Without
+`--talk-name=dev.enzim.AI1` the sandbox's bus proxy hides the service and
 calls fail with `org.freedesktop.DBus.Error.ServiceUnknown`.
 
 The broker identifies the app from the `.flatpak-info` that Flatpak mounts

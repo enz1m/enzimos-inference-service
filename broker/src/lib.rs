@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! enzimos-ai-broker: the app-facing front of the enzimOS local AI services.
 //!
-//! It owns `org.enzimos.AI1` on the session bus and serves the same object
+//! It owns `dev.enzim.AI1` on the session bus and serves the same object
 //! over trusted peer-to-peer channels for the Shell, Settings and
 //! Dictation. It identifies callers, validates options and descriptors,
 //! applies quotas and consent, and forwards normalized jobs to
@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Well-known bus name.
-pub const BUS_NAME: &str = "org.enzimos.AI1";
+pub const BUS_NAME: &str = "dev.enzim.AI1";
 /// Main object path.
-pub const OBJECT_PATH: &str = "/org/enzimos/AI1";
+pub const OBJECT_PATH: &str = "/dev/enzim/AI1";
 
 /// Writes one line to stderr (the journal).
 pub fn log(line: &str) {

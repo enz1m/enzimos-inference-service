@@ -150,7 +150,7 @@ pub enum Phase {
     Running,
 }
 
-/// `org.enzimos.AI1.Error.*` names.
+/// `dev.enzim.AI1.Error.*` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorName {
     /// No model installed.
@@ -174,7 +174,7 @@ pub enum ErrorName {
 }
 
 impl ErrorName {
-    /// The suffix after `org.enzimos.AI1.Error.`.
+    /// The suffix after `dev.enzim.AI1.Error.`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotInstalled => "NotInstalled",
