@@ -2,8 +2,8 @@
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-const NAME: &str = "dev.enzui.PowerBoost1";
-const PATH: &str = "/dev/enzui/PowerBoost1";
+const NAME: &str = "dev.enzim.PowerBoost1";
+const PATH: &str = "/dev/enzim/PowerBoost1";
 const DEADLINE: Duration = Duration::from_millis(500);
 const REFRESH: Duration = Duration::from_millis(650);
 
