@@ -194,6 +194,29 @@ pub async fn start_with_consent(
     own_name: bool,
     consent: Arc<dyn consent::Consent>,
 ) -> Result<Broker, String> {
+    start_inner(config, bus, own_name, consent, listenfd::ListenFd::empty()).await
+}
+
+/// Starts the session service with the trusted listeners supplied by the user manager.
+///
+/// # Errors
+/// The bus or channel listeners could not be initialized.
+pub async fn start_activated(
+    config: Config,
+    bus: zbus::Connection,
+    listeners: listenfd::ListenFd,
+) -> Result<Broker, String> {
+    let consent = Arc::new(consent::PortalConsent::new(bus.clone()));
+    start_inner(config, bus, true, consent, listeners).await
+}
+
+async fn start_inner(
+    config: Config,
+    bus: zbus::Connection,
+    own_name: bool,
+    consent: Arc<dyn consent::Consent>,
+    listeners: listenfd::ListenFd,
+) -> Result<Broker, String> {
     let core = core::Core::new(config, consent);
     core::serve(&core, &bus, core::Channel::Bus)
         .await
@@ -201,7 +224,7 @@ pub async fn start_with_consent(
     core::watch_bus(Arc::clone(&core), bus.clone())
         .await
         .map_err(|e| format!("watching the bus: {e}"))?;
-    trusted::listen(Arc::clone(&core)).map_err(|e| format!("trusted sockets: {e}"))?;
+    trusted::listen(Arc::clone(&core), listeners).map_err(|e| format!("trusted sockets: {e}"))?;
     tokio::spawn(Arc::clone(&core.inference).maintain());
     core::forward_changes(Arc::clone(&core), bus.clone());
     if own_name {
@@ -210,4 +233,35 @@ pub async fn start_with_consent(
             .map_err(|e| format!("requesting {BUS_NAME}: {e}"))?;
     }
     Ok(Broker { core, bus })
+}
+
+impl Broker {
+    /// Waits for a quiet bus with no open channels or session state to preserve.
+    pub async fn wait_idle(&self) {
+        use futures_lite::StreamExt as _;
+
+        // The bus also sends NameOwnerChanged for unrelated applications.
+        let mut messages = zbus::MessageStream::from(&self.bus);
+        loop {
+            let quiet = tokio::time::sleep(Duration::from_secs(360));
+            tokio::pin!(quiet);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.core.channel_activity.notified() => break,
+                    message = messages.next() => match message {
+                        Some(Ok(m)) if m.message_type() != zbus::message::Type::MethodCall => {}
+                        Some(Ok(_)) => break,
+                        _ => return,
+                    },
+                    _ = &mut quiet => {
+                        if self.core.idle() {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }

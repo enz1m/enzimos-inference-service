@@ -31,7 +31,7 @@ fn fixtures(_: &mut Config) -> Result<(), String> {
     Ok(())
 }
 
-async fn run() -> Result<(), String> {
+async fn run(listeners: listenfd::ListenFd) -> Result<(), String> {
     let mut config = Config::from_env()?;
     fixtures(&mut config)?;
     let bus = zbus::connection::Builder::session()
@@ -40,11 +40,13 @@ async fn run() -> Result<(), String> {
         .build()
         .await
         .map_err(|e| format!("session bus: {e}"))?;
-    let _broker = enzimos_ai_broker::start(config, bus, true).await?;
+    let activated = listeners.len() != 0;
+    let broker = enzimos_ai_broker::start_activated(config, bus, listeners).await?;
     log("ready");
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
     tokio::select! {
+        _ = broker.wait_idle(), if activated => {}
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
@@ -52,6 +54,7 @@ async fn run() -> Result<(), String> {
 }
 
 fn main() -> std::process::ExitCode {
+    let listeners = listenfd::ListenFd::from_env();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(32)
@@ -64,7 +67,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run()) {
+    match runtime.block_on(run(listeners)) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             log(&e);

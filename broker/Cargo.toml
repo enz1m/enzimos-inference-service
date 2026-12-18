@@ -13,6 +13,7 @@ description = "The app-facing front of the enzimOS local AI services: dev.enzim.
 test-fixtures = []
 
 [dependencies]
+listenfd = "1.0"
 enzimos-ai-ipc = { path = "../crates/ai-ipc" }
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio", "p2p"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }

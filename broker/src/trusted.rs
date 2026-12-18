@@ -48,7 +48,7 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
 ///
 /// # Errors
 /// The directory or sockets cannot be created.
-pub fn listen(core: Arc<Core>) -> io::Result<()> {
+pub fn listen(core: Arc<Core>, mut listeners: listenfd::ListenFd) -> io::Result<()> {
     let dir = core.config.channel_dir.clone();
     std::fs::create_dir_all(&dir)?;
     let meta = std::fs::symlink_metadata(&dir)?;
@@ -58,12 +58,32 @@ pub fn listen(core: Arc<Core>) -> io::Result<()> {
         return Err(io::Error::other("channel directory is not ours"));
     }
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let trusted = bind(&dir.join("trusted.sock"))?;
-    let issuer = bind(&dir.join("issuer.sock"))?;
+    let (trusted, issuer) = if listeners.len() == 0 {
+        (
+            bind(&dir.join("trusted.sock"))?,
+            bind(&dir.join("issuer.sock"))?,
+        )
+    } else {
+        if listeners.len() != 2 {
+            return Err(io::Error::other("expected both trusted listeners"));
+        }
+        let mut take = |index, name: &str| {
+            let listener = listeners
+                .take_unix_listener(index)?
+                .ok_or_else(|| io::Error::other("missing trusted listener"))?;
+            if listener.local_addr()?.as_pathname() != Some(dir.join(name).as_path()) {
+                return Err(io::Error::other("unexpected trusted listener path"));
+            }
+            listener.set_nonblocking(true)?;
+            UnixListener::from_std(listener)
+        };
+        (take(0, "trusted.sock")?, take(1, "issuer.sock")?)
+    };
     let c = Arc::clone(&core);
     tokio::spawn(async move {
         loop {
             if let Ok((stream, _)) = trusted.accept().await {
+                c.channel_activity.notify_one();
                 let c = Arc::clone(&c);
                 tokio::spawn(async move {
                     if let Err(e) = accept_trusted(c, stream).await {
@@ -76,6 +96,7 @@ pub fn listen(core: Arc<Core>) -> io::Result<()> {
     tokio::spawn(async move {
         loop {
             if let Ok((stream, _)) = issuer.accept().await {
+                core.channel_activity.notify_one();
                 let c = Arc::clone(&core);
                 tokio::spawn(async move {
                     if let Err(e) = accept_issuer(c, stream).await {
@@ -214,6 +235,7 @@ async fn serve_channel(
     let _ = tokio::task::spawn_blocking(move || wait_hangup(&watch)).await;
     peer.closed.send_replace(true);
     core.owner_left(&conn, &peer.owner).await;
+    core.channel_activity.notify_one();
     log(&format!("trusted channel closed: {}", role.name()));
     Ok(())
 }
