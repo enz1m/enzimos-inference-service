@@ -194,6 +194,29 @@ pub async fn start_with_consent(
     own_name: bool,
     consent: Arc<dyn consent::Consent>,
 ) -> Result<Broker, String> {
+    start_inner(config, bus, own_name, consent, listenfd::ListenFd::empty()).await
+}
+
+/// Starts the session service with the trusted listeners supplied by the user manager.
+///
+/// # Errors
+/// The bus or channel listeners could not be initialized.
+pub async fn start_activated(
+    config: Config,
+    bus: zbus::Connection,
+    listeners: listenfd::ListenFd,
+) -> Result<Broker, String> {
+    let consent = Arc::new(consent::PortalConsent::new(bus.clone()));
+    start_inner(config, bus, true, consent, listeners).await
+}
+
+async fn start_inner(
+    config: Config,
+    bus: zbus::Connection,
+    own_name: bool,
+    consent: Arc<dyn consent::Consent>,
+    listeners: listenfd::ListenFd,
+) -> Result<Broker, String> {
     let core = core::Core::new(config, consent);
     core::serve(&core, &bus, core::Channel::Bus)
         .await
@@ -201,7 +224,7 @@ pub async fn start_with_consent(
     core::watch_bus(Arc::clone(&core), bus.clone())
         .await
         .map_err(|e| format!("watching the bus: {e}"))?;
-    trusted::listen(Arc::clone(&core)).map_err(|e| format!("trusted sockets: {e}"))?;
+    trusted::listen(Arc::clone(&core), listeners).map_err(|e| format!("trusted sockets: {e}"))?;
     tokio::spawn(Arc::clone(&core.inference).maintain());
     core::forward_changes(Arc::clone(&core), bus.clone());
     if own_name {

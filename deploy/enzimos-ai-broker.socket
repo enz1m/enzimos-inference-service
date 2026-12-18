@@ -1,0 +1,14 @@
+[Unit]
+Description=enzimOS local AI trusted channels
+ConditionPathExists=!%E/enzimos/local-ai-disabled
+PartOf=enzimos-session.target
+
+[Socket]
+ListenStream=%t/enzimos-ai/trusted.sock
+ListenStream=%t/enzimos-ai/issuer.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=enzimos-session.target
