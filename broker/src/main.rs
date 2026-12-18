@@ -40,13 +40,11 @@ async fn run(listeners: listenfd::ListenFd) -> Result<(), String> {
         .build()
         .await
         .map_err(|e| format!("session bus: {e}"))?;
-    let activated = listeners.len() != 0;
-    let broker = enzimos_ai_broker::start_activated(config, bus, listeners).await?;
+    let _broker = enzimos_ai_broker::start_activated(config, bus, listeners).await?;
     log("ready");
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
     tokio::select! {
-        _ = broker.wait_idle(), if activated => {}
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }

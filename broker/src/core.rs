@@ -152,7 +152,6 @@ pub struct Core {
     requests: Mutex<HashMap<String, HashMap<String, Arc<RequestShared>>>>,
     activity: Mutex<BTreeMap<(String, String, String), Activity>>,
     trusted: Mutex<Vec<(Arc<Peer>, Connection)>>,
-    pub(crate) channel_activity: tokio::sync::Notify,
     /// Remembered consent.
     pub grants: crate::consent::Grants,
     /// Lets one consent question finish before the next is decided, so
@@ -176,18 +175,10 @@ impl Core {
             requests: Mutex::new(HashMap::new()),
             activity: Mutex::new(BTreeMap::new()),
             trusted: Mutex::new(Vec::new()),
-            channel_activity: tokio::sync::Notify::new(),
             grants,
             consent_turn: tokio::sync::Mutex::new(()),
             next: AtomicU64::new(1),
         })
-    }
-
-    pub(crate) fn idle(&self) -> bool {
-        // GetActivity promises session-wide counters held only in memory.
-        lock(&self.activity).is_empty()
-            && lock(&self.trusted).is_empty()
-            && lock(&self.requests).values().all(HashMap::is_empty)
     }
 
     fn disabled(&self) -> bool {

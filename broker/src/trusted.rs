@@ -83,7 +83,6 @@ pub fn listen(core: Arc<Core>, mut listeners: listenfd::ListenFd) -> io::Result<
     tokio::spawn(async move {
         loop {
             if let Ok((stream, _)) = trusted.accept().await {
-                c.channel_activity.notify_one();
                 let c = Arc::clone(&c);
                 tokio::spawn(async move {
                     if let Err(e) = accept_trusted(c, stream).await {
@@ -96,7 +95,6 @@ pub fn listen(core: Arc<Core>, mut listeners: listenfd::ListenFd) -> io::Result<
     tokio::spawn(async move {
         loop {
             if let Ok((stream, _)) = issuer.accept().await {
-                core.channel_activity.notify_one();
                 let c = Arc::clone(&core);
                 tokio::spawn(async move {
                     if let Err(e) = accept_issuer(c, stream).await {
@@ -235,7 +233,6 @@ async fn serve_channel(
     let _ = tokio::task::spawn_blocking(move || wait_hangup(&watch)).await;
     peer.closed.send_replace(true);
     core.owner_left(&conn, &peer.owner).await;
-    core.channel_activity.notify_one();
     log(&format!("trusted channel closed: {}", role.name()));
     Ok(())
 }

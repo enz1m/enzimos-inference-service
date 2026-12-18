@@ -234,34 +234,3 @@ async fn start_inner(
     }
     Ok(Broker { core, bus })
 }
-
-impl Broker {
-    /// Waits for a quiet bus with no open channels or session state to preserve.
-    pub async fn wait_idle(&self) {
-        use futures_lite::StreamExt as _;
-
-        // The bus also sends NameOwnerChanged for unrelated applications.
-        let mut messages = zbus::MessageStream::from(&self.bus);
-        loop {
-            let quiet = tokio::time::sleep(Duration::from_secs(360));
-            tokio::pin!(quiet);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = self.core.channel_activity.notified() => break,
-                    message = messages.next() => match message {
-                        Some(Ok(m)) if m.message_type() != zbus::message::Type::MethodCall => {}
-                        Some(Ok(_)) => break,
-                        _ => return,
-                    },
-                    _ = &mut quiet => {
-                        if self.core.idle() {
-                            return;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}

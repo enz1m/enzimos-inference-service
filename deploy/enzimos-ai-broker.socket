@@ -1,5 +1,6 @@
 [Unit]
 Description=enzimOS local AI trusted channels
+ConditionPathExists=!%E/enzimos/local-ai-disabled
 PartOf=enzimos-session.target
 
 [Socket]

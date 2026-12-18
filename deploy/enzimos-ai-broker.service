@@ -3,6 +3,7 @@ Description=enzimOS local AI broker (dev.enzim.AI1)
 Documentation=file:///usr/share/dbus-1/interfaces/dev.enzim.AI1.xml
 After=enzimos-inference.service
 Requires=enzimos-ai-broker.socket
+ConditionPathExists=!%E/enzimos/local-ai-disabled
 PartOf=enzimos-session.target
 
 [Service]
