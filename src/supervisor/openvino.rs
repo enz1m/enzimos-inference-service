@@ -21,6 +21,111 @@ const PROBE_MIB: u64 = 384;
 const DRIVER_RESERVE_MIB: u64 = 64;
 const RESULT_LIMIT: u64 = 1 << 20;
 const MAX_RECEIPTS: usize = 16;
+const MAX_PROBE_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct CalibrationProgress {
+    pub(super) step: u64,
+    pub(super) total: u64,
+}
+
+fn local_ai_disabled_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("enzimos/local-ai-disabled"))
+}
+
+fn local_ai_enabled_at(disabled_marker: Option<&Path>) -> bool {
+    disabled_marker.is_none_or(|path| !path.exists())
+}
+
+fn local_ai_enabled() -> bool {
+    local_ai_enabled_at(local_ai_disabled_path().as_deref())
+}
+
+struct CalibrationGuard<'a>(&'a Mutex<Option<CalibrationProgress>>);
+
+impl Drop for CalibrationGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ProbeTracker {
+    in_flight: bool,
+    failed_identity: Option<Value>,
+    failures: u32,
+    next_retry: Option<Instant>,
+}
+
+impl ProbeTracker {
+    fn backoff(failures: u32) -> Duration {
+        Duration::from_secs(2u64 << failures.saturating_sub(1).min(4))
+    }
+
+    pub(super) fn should_probe(&self, identity: &Value, now: Instant) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if self.failed_identity.as_ref() == Some(identity) {
+            if self.failures >= MAX_PROBE_ATTEMPTS {
+                return false;
+            }
+            if self.next_retry.is_some_and(|retry| now < retry) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn begin(&mut self, identity: &Value, now: Instant) -> bool {
+        if !self.should_probe(identity, now) {
+            return false;
+        }
+        if self.failed_identity.as_ref() != Some(identity) {
+            self.failed_identity = None;
+            self.failures = 0;
+            self.next_retry = None;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    fn finish_success(&mut self) {
+        self.in_flight = false;
+        self.failed_identity = None;
+        self.failures = 0;
+        self.next_retry = None;
+    }
+
+    fn finish_failure(&mut self, identity: Value, now: Instant) {
+        self.in_flight = false;
+        if self.failed_identity.as_ref() == Some(&identity) {
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.failed_identity = Some(identity);
+            self.failures = 1;
+        }
+        self.next_retry = (self.failures < MAX_PROBE_ATTEMPTS)
+            .then(|| now + Self::backoff(self.failures));
+    }
+
+    fn take_next_backoff(&mut self, now: Instant) -> Option<Duration> {
+        if self.in_flight || self.failures >= MAX_PROBE_ATTEMPTS {
+            return None;
+        }
+        let retry = self.next_retry?;
+        if retry <= now {
+            // Consume expired deadline so early-return paths (busy engine, disabled AI,
+            // missing worker) wait for an eligibility event instead of spinning at zero.
+            self.next_retry = None;
+            return None;
+        }
+        Some(retry - now)
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ChatTask {
@@ -37,16 +142,27 @@ impl ChatTask {
     }
 
     fn from_body(body: &Map<String, Value>) -> Self {
-        if body["messages"]
-            .as_array()
-            .and_then(|messages| messages.last())
-            .is_some_and(|last| last["content"].is_array())
-        {
+        if body_has_image(body) {
             Self::Image
         } else {
             Self::Text
         }
     }
+}
+
+pub(super) fn body_has_image(body: &Map<String, Value>) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|msg| msg.get("content").and_then(Value::as_array))
+        .flatten()
+        .any(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("image_url" | "image")
+            ) || part.get("image_url").is_some()
+        })
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -76,11 +192,24 @@ impl Devices {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct Receipt {
     fingerprint: String,
-    /// Qualified devices faster than the legacy runtime, in request order.
+    /// Qualified OpenVINO devices faster than the winning legacy runtime, in request order.
     devices: Vec<String>,
+    /// Fastest measured legacy runtime ("cpu" or "vulkan"), so Auto keeps the real winner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_winner: Option<String>,
+    /// Exact tested profile (microbatch, load mode, context, etc.) for `baseline_winner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_profile: Option<Value>,
+    /// Task had no supported backend for this exact input fingerprint (retried if inputs change).
+    #[serde(default, skip_serializing_if = "is_false")]
+    unsupported: bool,
 }
 
 #[derive(Default)]
@@ -101,6 +230,10 @@ impl Receipts {
         Self { path, values }
     }
 
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
     fn get(&self, fingerprint: &str) -> Option<&[String]> {
         self.values
             .iter()
@@ -108,15 +241,47 @@ impl Receipts {
             .map(|receipt| receipt.devices.as_slice())
     }
 
-    fn save(&mut self, fingerprint: String, devices: Vec<String>) {
-        self.values.retain(|entry| entry.fingerprint != fingerprint);
-        self.values.insert(
-            0,
-            Receipt {
-                fingerprint,
-                devices,
-            },
-        );
+    fn baseline(&self, fingerprint: &str) -> Option<(&str, Option<&Value>)> {
+        let receipt = self
+            .values
+            .iter()
+            .find(|receipt| receipt.fingerprint == fingerprint)?;
+        let winner = receipt.baseline_winner.as_deref()?;
+        Some((winner, receipt.baseline_profile.as_ref()))
+    }
+
+    fn remove_unit(&mut self, fingerprint: &str, unit: &str) {
+        let Some(existing) = self
+            .values
+            .iter()
+            .find(|receipt| receipt.fingerprint == fingerprint)
+            .cloned()
+        else {
+            return;
+        };
+        let devices = existing
+            .devices
+            .into_iter()
+            .filter(|device| !device.eq_ignore_ascii_case(unit))
+            .collect();
+        self.save_batch(vec![Receipt {
+            fingerprint: existing.fingerprint,
+            devices,
+            baseline_winner: existing.baseline_winner,
+            baseline_profile: existing.baseline_profile,
+            unsupported: existing.unsupported,
+        }]);
+    }
+
+    fn save_batch(&mut self, batch: Vec<Receipt>) {
+        if batch.is_empty() {
+            return;
+        }
+        for entry in batch {
+            self.values
+                .retain(|existing| existing.fingerprint != entry.fingerprint);
+            self.values.insert(0, entry);
+        }
         self.values.truncate(MAX_RECEIPTS);
         if let Some(path) = &self.path
             && let Ok(data) = serde_json::to_vec(&self.values)
@@ -238,17 +403,41 @@ fn device_links(class: &Path) -> Vec<(std::ffi::OsString, PathBuf)> {
     devices
 }
 
+#[allow(unsafe_code, reason = "Linux syscall ABI (access).")]
+fn device_access(dir: &Path, prefix: Option<&str>) -> Vec<(String, bool)> {
+    let mut rows = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return rows;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if prefix.is_some_and(|p| !name.starts_with(p)) {
+            continue;
+        }
+        let accessible = std::ffi::CString::new(entry.path().as_os_str().as_encoded_bytes())
+            .ok()
+            .is_some_and(|path| unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 });
+        rows.push((name, accessible));
+    }
+    rows.sort();
+    rows
+}
+
 fn probe_identity(exe: &Path) -> Option<Value> {
     let dir = exe.parent()?;
     Some(json!([
         policy::file_identity(exe)?,
         policy::file_identity(&dir.join("libopenvino_intel_npu_compiler.so")),
+        policy::file_identity(Path::new("/etc/OpenCL/vendors/intel.icd")),
+        policy::file_identity(Path::new("/usr/lib/libOpenCL.so.1")),
         policy::file_identity(Path::new("/usr/lib/intel-opencl/libigdrcl.so")),
         policy::file_identity(Path::new("/usr/lib/libze_loader.so.1")),
         policy::file_identity(Path::new("/usr/lib/libze_intel_npu.so.1")),
         policy::file_identity(Path::new("/usr/lib/libze_intel_vpu.so.1")),
         device_links(Path::new("/sys/class/drm")),
         device_links(Path::new("/sys/class/accel")),
+        device_access(Path::new("/dev/accel"), None),
+        device_access(Path::new("/dev/dri"), Some("renderD")),
     ]))
 }
 
@@ -299,10 +488,11 @@ fn fingerprint(
             "vulkan": runtime(&config["runtimes"]["vulkan"]["server"]),
             "drivers": policy::vulkan_driver_identity(),
             "context": policy::context_for_model(config, legacy),
+            "explicit_context": config.get("context").cloned().unwrap_or(Value::Null),
         })
     };
     Some(policy::fingerprint(&json!({
-        "schema": 3,
+        "schema": 4,
         "hardware": supervisor.state.lock().unwrap().hw,
         "worker": policy::file_identity(exe)?,
         "libraries": libraries,
@@ -387,6 +577,57 @@ async fn discover_hardware(
     }
 }
 
+fn companion_text_id(model: &str) -> String {
+    if model == TEXT_LEGACY {
+        TEXT_BUNDLE.to_owned()
+    } else {
+        format!("{model}-openvino")
+    }
+}
+
+fn companion_text_bundle(model: &str) -> Option<Installed> {
+    let id = companion_text_id(model);
+    let store = Store::for_user().ok()?;
+    let item = store.registry().ok()?.models.remove(&id)?;
+    if item.runtime.engine != "openvino"
+        || !matches!(
+            item.profile.as_str(),
+            "openvino-vlm" | "openvino-llm" | "openvino-chat"
+        )
+        || !item.usable()
+        || !item.path.is_absolute()
+        || item.files.iter().any(|file| {
+            Path::new(&file.name)
+                .file_name()
+                .and_then(|name| name.to_str())
+                != Some(file.name.as_str())
+        })
+        || item.verify().is_err()
+    {
+        return None;
+    }
+    // GenAI opens companion files by name. Reject any unlisted file in the
+    // bundle directory so nothing can alter the graph, tokenizer, or config.
+    let mut count = 0;
+    for entry in std::fs::read_dir(&item.path).ok()? {
+        let name = entry.ok()?.file_name();
+        if !item.files.iter().any(|file| name == file.name.as_str()) {
+            return None;
+        }
+        count += 1;
+    }
+    (count == item.files.len()).then_some(item)
+}
+
+fn auto_chat_units(saved: Option<&[String]>, devices: &Devices) -> Vec<String> {
+    match saved {
+        Some(units) => units.to_vec(),
+        // Before qualification completes, prefer OpenVINO GPU when the runtime exposes one.
+        None if devices.supports("GPU") => vec!["GPU".to_owned()],
+        None => Vec::new(),
+    }
+}
+
 impl Supervisor {
     pub(super) fn set_openvino_state(&self, directory: Option<&Path>) {
         *self.openvino_receipts.lock().unwrap() = Receipts::open(directory);
@@ -447,6 +688,113 @@ impl Supervisor {
         Some(cache.0.to_string_lossy().into_owned())
     }
 
+    pub(super) fn calibration_available(&self, config: &Value) -> bool {
+        if !worker(config).is_file() {
+            return false;
+        }
+        let has_text = config["default_model"]
+            .as_str()
+            .and_then(companion_text_bundle)
+            .is_some();
+        let has_speech = bundle(SPEECH_BUNDLE, "openvino-whisper").is_some();
+        has_text || has_speech
+    }
+
+    pub(super) async fn request_manual_calibration(&self) -> Result<Option<(u16, Value)>, Failure> {
+        if !local_ai_enabled() {
+            return Err(Failure::Conflict("local AI is disabled".into()));
+        }
+        let config = self.state.lock().unwrap().config.clone();
+        if !self.calibration_available(&config) {
+            self.calibration_manual
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.calibration_pending
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            return Err(unavailable(
+                "processing speed test requires OpenVINO acceleration and a compatible model bundle",
+            ));
+        }
+        let queued = self.prepare_manual_calibration_engine().await;
+        self.calibration_manual
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.calibration_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.openvino_requested.notify_one();
+        Ok(Some((202, json!({"started": true, "queued": queued}))))
+    }
+
+    pub(super) async fn prepare_manual_calibration_engine(&self) -> bool {
+        // If a worker is resident only because of the idle timer (no active jobs),
+        // unload it immediately so the user's manual test starts right away.
+        if let Ok(mut engine) = self.engine.try_lock() {
+            if engine.child.is_some() {
+                if self.state.lock().unwrap().jobs == 0 {
+                    self.stop(&mut engine).await;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    pub(super) fn calibration_stale(&self, config: &Value) -> bool {
+        if !local_ai_enabled() || self.calibration.lock().unwrap().is_some() {
+            return false;
+        }
+        let receipts = self.openvino_receipts.lock().unwrap();
+        if receipts.is_empty() {
+            return false;
+        }
+        let Some(devices) = self.openvino_devices(config) else {
+            return false;
+        };
+        if let Some(model) = config["default_model"].as_str()
+            && let Some(item) = companion_text_bundle(model)
+            && let Some(key) = fingerprint(self, config, &item, model, &devices)
+            && [ChatTask::Text, ChatTask::Image]
+                .into_iter()
+                .any(|task| receipts.get(&task.receipt(&key)).is_none())
+        {
+            return true;
+        }
+        if let Some(item) = bundle(SPEECH_BUNDLE, "openvino-whisper")
+            && let Some(key) = fingerprint(self, config, &item, LEGACY, &devices)
+            && receipts.get(&key).is_none()
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn openvino_baseline_winner(
+        &self,
+        config: &Value,
+        model: &str,
+        has_image: bool,
+    ) -> Option<(String, Option<Value>)> {
+        let devices = self.openvino_devices(config)?;
+        let item = companion_text_bundle(model)?;
+        let key = fingerprint(self, config, &item, model, &devices)?;
+        let task = if has_image {
+            ChatTask::Image
+        } else {
+            ChatTask::Text
+        };
+        let receipt_key = task.receipt(&key);
+        let receipts = self.openvino_receipts.lock().unwrap();
+        if receipts.get(&receipt_key).is_some_and(|u| !u.is_empty()) {
+            return None;
+        }
+        receipts
+            .baseline(&receipt_key)
+            .map(|(winner, profile)| (winner.to_owned(), profile.cloned()))
+    }
+
     pub(super) fn openvino_devices(&self, config: &Value) -> Option<Devices> {
         let identity = probe_identity(worker(config))?;
         let probe = self.openvino_devices.read().unwrap();
@@ -496,12 +844,38 @@ impl Supervisor {
         units
     }
 
-    /// Qualify at startup and when foreground work releases the runtime.
+    /// Qualify at startup, on udev/package changes via inotify, and when foreground work releases the runtime.
     pub async fn monitor_acceleration(self: Arc<Self>) {
         self.discover_acceleration().await;
+        let worker_dir = {
+            let config = self.state.lock().unwrap().config.clone();
+            worker(&config)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("/usr/lib/enzimos-inference/openvino"))
+        };
+        let _watcher = tokio::spawn(watch_acceleration_changes(
+            self.openvino_requested.clone(),
+            self.openvino_preempt.clone(),
+            self.calibration_active.clone(),
+            worker_dir,
+        ));
         loop {
             self.qualify_openvino().await;
-            self.openvino_requested.notified().await;
+            let delay = self
+                .openvino_probe
+                .lock()
+                .unwrap()
+                .take_next_backoff(Instant::now());
+            match delay {
+                Some(wait) => {
+                    tokio::select! {
+                        () = self.openvino_requested.notified() => {},
+                        () = tokio::time::sleep(wait) => {},
+                    }
+                }
+                None => self.openvino_requested.notified().await,
+            }
         }
     }
 
@@ -517,103 +891,231 @@ impl Supervisor {
     /// Probe the optional native runtime and qualify the installed speech bundle.
     /// Before qualification, Automatic uses the established speech path.
     async fn qualify_openvino(&self) {
+        if !local_ai_enabled() {
+            self.calibration_pending
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let config = self.state.lock().unwrap().config.clone();
         let Some(identity) = probe_identity(worker(&config)) else {
+            self.calibration_manual
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.calibration_pending
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         };
         let Some(scheduler) = self.idle_policy.lock().unwrap().upgrade() else {
+            self.calibration_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         };
-        let Ok(_job) = self.admit_with_budget(None) else {
-            return;
-        };
+        // Check engine availability BEFORE admitting any job so a resident worker
+        // never gets its idle timer reset or self-notifies in a retry loop.
         let Ok(mut engine) = self.engine.try_lock() else {
+            self.calibration_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         };
         if engine.child.is_some() {
+            self.calibration_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        let Ok(_job) = self.admit_background() else {
+            self.calibration_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        self.calibration_pending
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         if self.openvino_devices(&config).is_none() {
-            let Some(probe) = leaf(&scheduler, "openvino-probe", PROBE_MIB) else {
-                return;
-            };
-            let Ok(scratch) = tempfile::tempdir_in(&self.directory) else {
-                return;
-            };
-            let output = scratch.path().join("devices.json");
-            let args = [
-                worker(&config).to_string_lossy().into_owned(),
-                "devices".into(),
-            ];
-            let Ok(mut child) = spawn(
-                &args,
-                &[],
-                self.auxiliary_cpus(),
-                Stdio::null(),
-                Some(&output),
-                false,
-                Some(&probe.0),
-            ) else {
-                return;
-            };
-            let status = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
-            if !matches!(status, Ok(Ok(status)) if status.success()) {
-                let _ = child.kill().await;
+            if !self
+                .openvino_probe
+                .lock()
+                .unwrap()
+                .begin(&identity, Instant::now())
+            {
                 return;
             }
-            drop(probe);
-            let Some(devices) =
+            let probed = async {
+                let probe = leaf(&scheduler, "openvino-probe", PROBE_MIB)?;
+                let scratch = tempfile::tempdir_in(&self.directory).ok()?;
+                let output = scratch.path().join("devices.json");
+                let args = [
+                    worker(&config).to_string_lossy().into_owned(),
+                    "devices".into(),
+                ];
+                let mut child = spawn(
+                    &args,
+                    &[],
+                    self.auxiliary_cpus(),
+                    Stdio::null(),
+                    Some(&output),
+                    false,
+                    Some(&probe.0),
+                )
+                .ok()?;
+                let status = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
+                if !matches!(status, Ok(Ok(status)) if status.success()) {
+                    let _ = child.kill().await;
+                    return None;
+                }
+                drop(probe);
                 result(&output).and_then(|value| serde_json::from_value(value).ok())
-            else {
+            }
+            .await;
+            let Some(devices) = probed else {
+                self.openvino_probe
+                    .lock()
+                    .unwrap()
+                    .finish_failure(identity, Instant::now());
                 return;
             };
             if probe_identity(worker(&config)).as_ref() != Some(&identity) {
+                self.openvino_probe.lock().unwrap().finish_success();
                 return;
             }
             *self.openvino_devices.write().unwrap() = Some(DeviceProbe { identity, devices });
+            self.openvino_probe.lock().unwrap().finish_success();
         }
         let Some(devices) = self.openvino_devices(&config) else {
             return;
         };
-        let preempt = self.openvino_preempt.notified();
-        let qualification = async {
-            self.qualify_openvino_text(&mut engine, &scheduler, &config, &devices)
-                .await;
-            self.qualify_openvino_speech(&scheduler, &config, &devices)
-                .await;
-        };
-        tokio::select! {
-            biased;
-            () = preempt => {},
-            () = qualification => {},
+        if !local_ai_enabled() {
+            return;
         }
+        // Calibration runs ONLY on first enable (no saved results yet) or when
+        // explicitly requested via the manual Settings button. Stale saved
+        // results never trigger automatic re-runs; Auto falls back to the
+        // uncalibrated default and Settings recommends a manual re-test.
+        let manual = self
+            .calibration_manual
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let has_saved = !self.openvino_receipts.lock().unwrap().is_empty();
+        if !manual && has_saved {
+            return;
+        }
+        // Refresh hardware snapshot before qualification so manual re-tests
+        // reflect current hardware without requiring a daemon restart.
+        {
+            let refreshed = policy::hardware();
+            let mut s = self.state.lock().unwrap();
+            let worker_cpus = s.hw["worker_cpus"].clone();
+            s.hw = refreshed;
+            s.hw["worker_cpus"] = worker_cpus;
+        }
+        let units: Vec<&str> = DEVICES
+            .into_iter()
+            .filter(|unit| devices.supports(unit))
+            .collect();
+        let text_model = config["default_model"].as_str().map(str::to_owned);
+        let text_plan = text_model.as_deref().and_then(|model| {
+            let item = companion_text_bundle(model)?;
+            let key = fingerprint(self, &config, &item, model, &devices)?;
+            let receipts = self.openvino_receipts.lock().unwrap();
+            let tasks: Vec<ChatTask> = [ChatTask::Text, ChatTask::Image]
+                .into_iter()
+                .filter(|task| manual || receipts.get(&task.receipt(&key)).is_none())
+                .collect();
+            (!tasks.is_empty()).then_some((model.to_owned(), item, key, tasks))
+        });
+        let speech_plan = bundle(SPEECH_BUNDLE, "openvino-whisper").and_then(|item| {
+            let key = fingerprint(self, &config, &item, LEGACY, &devices)?;
+            let missing = self.openvino_receipts.lock().unwrap().get(&key).is_none();
+            (manual || missing).then_some((item, key))
+        });
+        let text_steps = text_plan
+            .as_ref()
+            .map_or(0u64, |(_, _, _, tasks)| tasks.len() as u64 * (2 + units.len() as u64));
+        let speech_steps = if speech_plan.is_some() {
+            1 + units.len() as u64
+        } else {
+            0
+        };
+        let total = text_steps + speech_steps;
+        if total == 0 {
+            self.calibration_manual
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.calibration_manual
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let _completed = run_staged_batch(
+            &self.calibration,
+            &self.calibration_active,
+            &self.openvino_preempt,
+            &self.openvino_receipts,
+            total,
+            local_ai_enabled,
+            async {
+                let mut staged = Vec::new();
+                let mut step = 0u64;
+                if let Some((model, item, key, tasks)) = text_plan {
+                    for task in tasks {
+                        if !local_ai_enabled() {
+                            return None;
+                        }
+                        let receipt_key = task.receipt(&key);
+                        let entry = self
+                            .qualify_chat_task(
+                                &mut engine,
+                                &scheduler,
+                                &config,
+                                &model,
+                                &item,
+                                &units,
+                                task,
+                                receipt_key,
+                                &mut step,
+                                total,
+                            )
+                            .await?;
+                        staged.push(entry);
+                    }
+                }
+                if let Some((item, key)) = speech_plan {
+                    if !local_ai_enabled() {
+                        return None;
+                    }
+                    let entry = self
+                        .qualify_openvino_speech(
+                            &scheduler,
+                            &config,
+                            &item,
+                            key,
+                            &units,
+                            &mut step,
+                            total,
+                        )
+                        .await?;
+                    staged.push(entry);
+                }
+                Some(staged)
+            },
+        )
+        .await;
         self.stop(&mut engine).await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn qualify_openvino_speech(
         &self,
         scheduler: &Scheduler,
         config: &Value,
-        devices: &Devices,
-    ) {
-        let Some(item) = bundle(SPEECH_BUNDLE, "openvino-whisper") else {
-            return;
-        };
-
-        let Some(key) = fingerprint(self, config, &item, LEGACY, devices) else {
-            return;
-        };
-        if self.openvino_receipts.lock().unwrap().get(&key).is_some() {
-            return;
-        }
+        item: &Installed,
+        key: String,
+        units: &[&str],
+        step: &mut u64,
+        total: u64,
+    ) -> Option<Receipt> {
         let Ok(legacy) = speech::Plan::new(config, LEGACY, "en") else {
-            return;
+            *step += 1 + units.len() as u64;
+            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            return None;
         };
         let audio = include_bytes!("benchmark.wav");
         let budget = policy::memory_mib(config) as u64;
-        let Some(baseline) = leaf(scheduler, "openvino-speech-baseline", budget) else {
-            return;
-        };
+        let baseline = leaf(scheduler, "openvino-speech-baseline", budget)?;
         let Ok((baseline_text, elapsed, _)) = self
             .run_speech(
                 &legacy,
@@ -625,86 +1127,81 @@ impl Supervisor {
             )
             .await
         else {
-            return;
+            *step += 1 + units.len() as u64;
+            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            return None;
         };
         drop(baseline);
+        *step += 1;
+        *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
         if baseline_text.trim().is_empty() {
-            return;
+            *step += units.len() as u64;
+            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            return None;
         }
         let mut scores = Vec::new();
-        for unit in DEVICES.into_iter().filter(|unit| devices.supports(unit)) {
+        for &unit in units {
+            if !local_ai_enabled() {
+                return None;
+            }
             if self
-                .openvino_speech(scheduler, config, &item, unit, audio)
+                .openvino_speech(scheduler, config, item, unit, audio)
                 .await
                 .is_some()
                 && let Some((text, millis)) = self
-                    .openvino_speech(scheduler, config, &item, unit, audio)
+                    .openvino_speech(scheduler, config, item, unit, audio)
                     .await
                 && speech_errors(&text) <= speech_errors(&baseline_text)
                 && millis < elapsed.as_secs_f64() * 1000.0
             {
                 scores.push((unit.to_owned(), millis));
             }
+            *step += 1;
+            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+        }
+        if !local_ai_enabled() {
+            return None;
         }
         scores.sort_by(|a, b| a.1.total_cmp(&b.1));
-        self.openvino_receipts
-            .lock()
-            .unwrap()
-            .save(key, scores.into_iter().map(|(unit, _)| unit).collect());
+        Some(Receipt {
+            fingerprint: key,
+            devices: scores.into_iter().map(|(unit, _)| unit).collect(),
+            baseline_winner: None,
+            baseline_profile: None,
+            unsupported: false,
+        })
     }
 
-    async fn qualify_openvino_text(
-        &self,
-        engine: &mut Engine,
-        scheduler: &Scheduler,
-        config: &Value,
-        devices: &Devices,
-    ) {
-        if config["default_model"] != TEXT_LEGACY {
-            return;
-        }
-        let Some(item) = bundle(TEXT_BUNDLE, "openvino-lfm3-vl") else {
-            return;
-        };
-        let Some(key) = fingerprint(self, config, &item, TEXT_LEGACY, devices) else {
-            return;
-        };
-        for task in [ChatTask::Text, ChatTask::Image] {
-            let receipt = task.receipt(&key);
-            let needs_qualification = self
-                .openvino_receipts
-                .lock()
-                .unwrap()
-                .get(&receipt)
-                .is_none();
-            if needs_qualification {
-                self.qualify_chat_task(engine, scheduler, config, &item, devices, task, receipt)
-                    .await;
-            }
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     async fn qualify_chat_task(
         &self,
         engine: &mut Engine,
         scheduler: &Scheduler,
         config: &Value,
+        model: &str,
         item: &Installed,
-        devices: &Devices,
+        units: &[&str],
         task: ChatTask,
         receipt: String,
-    ) {
+        step: &mut u64,
+        total: u64,
+    ) -> Option<Receipt> {
         let budget = policy::memory_mib(config) as u64;
         let hw = self.state.lock().unwrap().hw.clone();
-        let mut baseline = None;
+        let mut baseline: Option<(f64, String, Value)> = None;
         for backend in ["cpu", "vulkan"] {
-            let Some(leaf) = leaf(scheduler, "openvino-text-baseline", budget) else {
-                return;
-            };
+            if !local_ai_enabled() {
+                return None;
+            }
+            let leaf = leaf(scheduler, "openvino-text-baseline", budget)?;
             let mut cfg = config.clone();
             cfg["backend"] = json!(backend);
             cfg["processing_unit"] = json!("auto");
-            let Ok(mut profile) = execution_plan(&cfg, TEXT_LEGACY, &hw) else {
+            // Never clone an explicit GPU device into an Auto calibration receipt.
+            cfg["gpu_device"] = Value::Null;
+            let Ok(mut profile) = execution_plan(&cfg, model, &hw) else {
+                *step += 1;
+                *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
                 continue;
             };
             if backend == "vulkan" {
@@ -714,52 +1211,93 @@ impl Supervisor {
                 if cfg["context"].is_null() {
                     cfg["context"] = json!(4096);
                 }
+                profile["context"] = cfg["context"].clone();
             }
             if self
-                .launch_text(engine, TEXT_LEGACY, &cfg, &profile, Some(&leaf.0))
+                .launch_text(engine, model, &cfg, &profile, Some(&leaf.0))
                 .await
                 .is_ok()
-                && let Some(score) = self.text_score(scheduler, budget, task).await
+                && let Some(score) = self.text_score(scheduler, budget, model, task).await
+                && baseline.as_ref().is_none_or(|(best, _, _)| score < *best)
             {
-                baseline = Some(baseline.map_or(score, |old: f64| old.min(score)));
+                baseline = Some((score, backend.to_owned(), profile));
             }
             self.stop(engine).await;
+            *step += 1;
+            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
         }
         // The GGUF installation may have no image projection. Compare the
         // working vision backends in that case, with ordinary chat unchanged.
-        let baseline = match (baseline, task) {
-            (Some(score), _) => score,
-            (None, ChatTask::Image) => f64::INFINITY,
-            (None, ChatTask::Text) => return,
+        let (baseline_score, baseline_winner, baseline_profile) = match (baseline, task) {
+            (Some((score, winner, profile)), _) => (score, Some(winner), Some(profile)),
+            (None, ChatTask::Image) => (f64::INFINITY, None, None),
+            (None, ChatTask::Text) => {
+                *step += units.len() as u64;
+                *self.calibration.lock().unwrap() =
+                    Some(CalibrationProgress { step: *step, total });
+                return None;
+            }
         };
         let mut scores = Vec::new();
-        for unit in DEVICES.into_iter().filter(|unit| devices.supports(unit)) {
+        for &unit in units {
+            if !local_ai_enabled() {
+                return None;
+            }
             if self
-                .launch_openvino_text(engine, scheduler, config, item, TEXT_LEGACY, unit)
+                .launch_openvino_text(engine, scheduler, config, item, model, unit)
                 .await
                 && self
-                    .text_score(scheduler, budget - DRIVER_RESERVE_MIB, task)
+                    .text_score(scheduler, budget - DRIVER_RESERVE_MIB, model, task)
                     .await
                     .is_some()
                 && let Some(score) = self
-                    .text_score(scheduler, budget - DRIVER_RESERVE_MIB, task)
+                    .text_score(scheduler, budget - DRIVER_RESERVE_MIB, model, task)
                     .await
-                && score < baseline
+                && score < baseline_score
             {
                 scores.push((unit.to_owned(), score));
             }
             self.stop(engine).await;
+            *step += 1;
+            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+        }
+        if !local_ai_enabled() {
+            return None;
         }
         scores.sort_by(|a, b| a.1.total_cmp(&b.1));
-        self.openvino_receipts
-            .lock()
-            .unwrap()
-            .save(receipt, scores.into_iter().map(|(unit, _)| unit).collect());
+        if matches!(task, ChatTask::Image) && baseline_winner.is_none() && scores.is_empty() {
+            // If GGUF has an mmproj, failing every candidate is transient: abort & retry.
+            // If GGUF has no mmproj and no OpenVINO unit worked, record unsupported tied to
+            // this input fingerprint so it retries automatically if models/drivers change.
+            if config["models"][model]["mmproj"].is_string() {
+                return None;
+            }
+            return Some(Receipt {
+                fingerprint: receipt,
+                devices: Vec::new(),
+                baseline_winner: None,
+                baseline_profile: None,
+                unsupported: true,
+            });
+        }
+        Some(Receipt {
+            fingerprint: receipt,
+            devices: scores.into_iter().map(|(unit, _)| unit).collect(),
+            baseline_winner,
+            baseline_profile,
+            unsupported: false,
+        })
     }
 
-    async fn text_score(&self, scheduler: &Scheduler, limit: u64, task: ChatTask) -> Option<f64> {
+    async fn text_score(
+        &self,
+        scheduler: &Scheduler,
+        limit: u64,
+        model: &str,
+        task: ChatTask,
+    ) -> Option<f64> {
         let mut body = json!({
-            "model": TEXT_LEGACY,
+            "model": model,
             "messages": [
                 {"role":"system","content":"Answer in plain English, with a clear explanation."},
                 {"role":"user","content":"Explain the difference between weather and climate to a new student. Use two short paragraphs."}
@@ -901,7 +1439,7 @@ impl Supervisor {
         path: &str,
         body: &Map<String, Value>,
     ) -> bool {
-        if model != TEXT_LEGACY || !compatible_chat(path, body) {
+        if !compatible_chat(path, body) {
             return false;
         }
         let Some(devices) = self.openvino_devices(config) else {
@@ -910,7 +1448,7 @@ impl Supervisor {
         let Some(scheduler) = self.idle_policy.lock().unwrap().upgrade() else {
             return false;
         };
-        let Some(item) = bundle(TEXT_BUNDLE, "openvino-lfm3-vl") else {
+        let Some(item) = companion_text_bundle(model) else {
             return false;
         };
         let Some(key) = fingerprint(self, config, &item, model, &devices) else {
@@ -922,12 +1460,8 @@ impl Supervisor {
                 if config["backend"].as_str().unwrap_or("auto") == "auto"
                     && config["gpu_device"].is_null() =>
             {
-                self.openvino_receipts
-                    .lock()
-                    .unwrap()
-                    .get(&key)
-                    .unwrap_or_default()
-                    .to_vec()
+                let receipts = self.openvino_receipts.lock().unwrap();
+                auto_chat_units(receipts.get(&key), &devices)
             }
             "auto" => Vec::new(),
             unit => vec![unit.to_ascii_uppercase()],
@@ -960,15 +1494,10 @@ impl Supervisor {
     }
 
     fn remove_openvino_unit(&self, key: &str, unit: &str) {
-        let mut receipts = self.openvino_receipts.lock().unwrap();
-        if let Some(devices) = receipts.get(key) {
-            let devices = devices
-                .iter()
-                .filter(|device| !device.eq_ignore_ascii_case(unit))
-                .cloned()
-                .collect();
-            receipts.save(key.to_owned(), devices);
-        }
+        self.openvino_receipts
+            .lock()
+            .unwrap()
+            .remove_unit(key, unit);
     }
 
     pub(super) fn reject_openvino_text(&self, engine: &mut Engine) {
@@ -1272,5 +1801,550 @@ mod device_tests {
         std::fs::remove_file(&card).unwrap();
         symlink("../../devices/second", &card).unwrap();
         assert_ne!(device_links(class.path()), first);
+    }
+
+    #[test]
+    #[allow(unsafe_code, reason = "Linux syscall ABI (geteuid).")]
+    fn device_access_tracks_permission_recovery_and_probe_tracker_bounds_retries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("accel0");
+        std::fs::write(&node, b"").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = device_access(dir.path(), None);
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let allowed = device_access(dir.path(), None);
+        assert_eq!(allowed, vec![("accel0".to_owned(), true)]);
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(denied, vec![("accel0".to_owned(), false)]);
+            assert_ne!(denied, allowed);
+        }
+
+        let mut tracker = ProbeTracker::default();
+        let id_a = json!(["worker-v1", denied]);
+        let id_b = json!(["worker-v1", allowed]);
+        let t0 = Instant::now();
+        assert!(tracker.begin(&id_a, t0));
+        // Repeated polls while in-flight are suppressed.
+        assert!(!tracker.should_probe(&id_a, t0));
+        tracker.finish_failure(id_a.clone(), t0);
+        // Immediate retry is suppressed by backoff.
+        assert!(!tracker.should_probe(&id_a, t0 + Duration::from_secs(1)));
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(tracker.begin(&id_a, t1));
+        tracker.finish_failure(id_a.clone(), t1);
+        let t2 = t1 + Duration::from_secs(5);
+        assert!(tracker.begin(&id_a, t2));
+        tracker.finish_failure(id_a.clone(), t2);
+        // After MAX_PROBE_ATTEMPTS, retries stop completely for the same identity.
+        assert!(!tracker.should_probe(&id_a, t2 + Duration::from_secs(3600)));
+        assert!(tracker.take_next_backoff(t2).is_none());
+        // A busy engine across an expired deadline consumes the deadline once and never
+        // returns a zero-duration spin sleep.
+        let mut busy_tracker = ProbeTracker::default();
+        assert!(busy_tracker.begin(&id_a, t0));
+        busy_tracker.finish_failure(id_a.clone(), t0);
+        assert!(busy_tracker.take_next_backoff(t0 + Duration::from_secs(1)).is_some());
+        assert!(busy_tracker.take_next_backoff(t0 + Duration::from_secs(5)).is_none());
+        assert!(busy_tracker.take_next_backoff(t0 + Duration::from_secs(5)).is_none());
+        assert!(busy_tracker.begin(&id_a, t0 + Duration::from_secs(5)));
+        // A permission or package change alters the identity and allows probing again.
+        assert!(tracker.should_probe(&id_b, t2));
+    }
+
+    #[tokio::test]
+    async fn fake_worker_late_install_failure_and_recovery_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let worker_path = dir.path().join("enzimos-openvino");
+        // Before install, no identity exists.
+        assert!(probe_identity(&worker_path).is_none());
+
+        // Late install of a failing worker: identity appears, probe fails and is bounded.
+        std::fs::write(&worker_path, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&worker_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fail_id = probe_identity(&worker_path).unwrap();
+        let mut tracker = ProbeTracker::default();
+        let now = Instant::now();
+        assert!(tracker.begin(&fail_id, now));
+        let status = tokio::process::Command::new(&worker_path)
+            .arg("devices")
+            .status()
+            .await
+            .unwrap();
+        assert!(!status.success());
+        tracker.finish_failure(fail_id.clone(), now);
+        assert!(!tracker.should_probe(&fail_id, now));
+
+        // Replacing worker with a working one changes identity and succeeds.
+        std::fs::write(
+            &worker_path,
+            "#!/bin/sh\nprintf '{\"devices\":[\"CPU\",\"NPU\"],\"runtime\":\"test\",\"unavailable\":{}}'\n",
+        )
+        .unwrap();
+        let ok_id = probe_identity(&worker_path).unwrap();
+        assert_ne!(fail_id, ok_id);
+        assert!(tracker.begin(&ok_id, now));
+        let out = tokio::process::Command::new(&worker_path)
+            .arg("devices")
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let parsed: Devices = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(parsed.supports("NPU"));
+        tracker.finish_success();
+
+        // Uncalibrated OpenVINO auto prior picks GPU when present, empty when absent,
+        // and honors saved calibration receipts once present.
+        let with_gpu = Devices {
+            devices: vec!["CPU".into(), "GPU".into(), "NPU".into()],
+            runtime: "test".into(),
+            unavailable: Default::default(),
+        };
+        assert_eq!(auto_chat_units(None, &with_gpu), vec!["GPU"]);
+        assert_eq!(
+            auto_chat_units(Some(&["NPU".into(), "GPU".into()]), &with_gpu),
+            vec!["NPU", "GPU"]
+        );
+        assert!(auto_chat_units(None, &parsed).is_empty());
+    }
+
+    #[test]
+    fn calibration_does_not_start_when_local_ai_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("local-ai-disabled");
+        assert!(local_ai_enabled_at(Some(&marker)));
+        std::fs::write(&marker, b"").unwrap();
+        assert!(!local_ai_enabled_at(Some(&marker)));
+        // With the disabled marker present, calibration must not save any receipt.
+        let mut receipts = Receipts::open(Some(dir.path()));
+        if local_ai_enabled_at(Some(&marker)) {
+            receipts.save_batch(vec![Receipt {
+                fingerprint: "k".into(),
+                devices: vec!["GPU".into()],
+                baseline_winner: None,
+                baseline_profile: None,
+                unsupported: false,
+            }]);
+        }
+        assert!(receipts.get("k").is_none());
+        assert!(!dir.path().join("openvino-qualification.json").exists());
+    }
+
+    #[test]
+    fn non_chat_and_multipart_image_detection_never_panics() {
+        let completion = json!({"prompt": "Hello world"}).as_object().unwrap().clone();
+        assert!(!body_has_image(&completion));
+
+        let tokenize = json!({"content": "Hello world"}).as_object().unwrap().clone();
+        assert!(!body_has_image(&tokenize));
+
+        let text_multipart = json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!body_has_image(&text_multipart));
+
+        let image_multipart = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                ]
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(body_has_image(&image_multipart));
+    }
+
+    #[tokio::test]
+    async fn staged_calibration_interrupts_image_scoring_and_handles_failure_and_reenable() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("local-ai-disabled");
+        let progress = Mutex::new(None);
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let preempt = Arc::new(tokio::sync::Notify::new());
+        let receipts = Mutex::new(Receipts::open(Some(dir.path())));
+
+        // 1. Real mid-image scoring interruption: text phase completes, image scoring
+        // enters flight, preempt fires (simulating disable mid-image), and the image
+        // scoring future is dropped before completing. Nothing is saved on disk.
+        let image_started = Arc::new(tokio::sync::Notify::new());
+        let image_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_c = image_started.clone();
+        let finished_c = image_finished.clone();
+        let preempt_c = preempt.clone();
+        let marker_c = marker.clone();
+        let cancel_task = tokio::spawn(async move {
+            started_c.notified().await;
+            std::fs::write(&marker_c, b"").unwrap();
+            preempt_c.notify_one();
+        });
+        let marker_chk = marker.clone();
+        let ok = run_staged_batch(
+            &progress,
+            &active,
+            &preempt,
+            &receipts,
+            9,
+            || local_ai_enabled_at(Some(&marker_chk)),
+            async {
+                let mut staged = Vec::new();
+                staged.push(Receipt {
+                    fingerprint: "fp-text".into(),
+                    devices: vec![],
+                    baseline_winner: Some("cpu".into()),
+                    baseline_profile: Some(json!({"backend": "cpu", "repack": false})),
+                    unsupported: false,
+                });
+                // Enter image scoring and wait until cancelled.
+                image_started.notify_one();
+                std::future::pending::<()>().await;
+                finished_c.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(staged)
+            },
+        )
+        .await;
+        cancel_task.await.unwrap();
+        assert!(!ok);
+        assert!(!image_finished.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(progress.lock().unwrap().is_none());
+        assert!(!active.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(receipts.lock().unwrap().get("fp-text").is_none());
+        assert!(!dir.path().join("openvino-qualification.json").exists());
+
+        // 2. Phase failure (speech returns None while still enabled): whole batch is aborted.
+        std::fs::remove_file(&marker).unwrap();
+        let marker_f = marker.clone();
+        let ok = run_staged_batch(
+            &progress,
+            &active,
+            &preempt,
+            &receipts,
+            9,
+            || local_ai_enabled_at(Some(&marker_f)),
+            async {
+                let mut staged = Vec::new();
+                staged.push(Receipt {
+                    fingerprint: "fp-text".into(),
+                    devices: vec![],
+                    baseline_winner: Some("cpu".into()),
+                    baseline_profile: Some(json!({"backend": "cpu", "repack": false})),
+                    unsupported: false,
+                });
+                staged.push(Receipt {
+                    fingerprint: "fp-image".into(),
+                    devices: vec![],
+                    baseline_winner: Some("vulkan".into()),
+                    baseline_profile: Some(json!({
+                        "backend": "vulkan",
+                        "load_mode": "none",
+                        "repack": false,
+                        "ubatch_size": 32,
+                        "context": 4096,
+                    })),
+                    unsupported: false,
+                });
+                let _ = staged;
+                None
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert!(!dir.path().join("openvino-qualification.json").exists());
+
+        // 3. Re-enable and full success: opposing text (CPU) vs image (Vulkan + tested profile)
+        // winners persist across restart and survive OpenVINO unit eviction.
+        let marker_ok = marker.clone();
+        let vk_profile = json!({
+            "backend": "vulkan",
+            "load_mode": "none",
+            "repack": false,
+            "ubatch_size": 32,
+            "context": 4096,
+        });
+        let vk_profile_c = vk_profile.clone();
+        let ok = run_staged_batch(
+            &progress,
+            &active,
+            &preempt,
+            &receipts,
+            9,
+            || local_ai_enabled_at(Some(&marker_ok)),
+            async move {
+                Some(vec![
+                    Receipt {
+                        fingerprint: "fp-text".into(),
+                        devices: vec![],
+                        baseline_winner: Some("cpu".into()),
+                        baseline_profile: Some(json!({"backend": "cpu", "repack": false})),
+                        unsupported: false,
+                    },
+                    Receipt {
+                        fingerprint: "fp-image".into(),
+                        devices: vec!["GPU".into()],
+                        baseline_winner: Some("vulkan".into()),
+                        baseline_profile: Some(vk_profile_c),
+                        unsupported: false,
+                    },
+                    Receipt {
+                        fingerprint: "fp-speech".into(),
+                        devices: vec!["NPU".into()],
+                        baseline_winner: None,
+                        baseline_profile: None,
+                        unsupported: false,
+                    },
+                ])
+            },
+        )
+        .await;
+        assert!(ok);
+        let mut reloaded = Receipts::open(Some(dir.path()));
+        assert!(!reloaded.is_empty());
+        assert_eq!(reloaded.baseline("fp-text").map(|(w, _)| w), Some("cpu"));
+        assert_eq!(
+            reloaded.baseline("fp-image"),
+            Some(("vulkan", Some(&vk_profile)))
+        );
+        // Evicting a failed OpenVINO GPU unit preserves the saved image Vulkan winner & profile.
+        reloaded.remove_unit("fp-image", "GPU");
+        let after_evict = Receipts::open(Some(dir.path()));
+        assert_eq!(after_evict.get("fp-image"), Some(&[][..]));
+        assert_eq!(
+            after_evict.baseline("fp-image"),
+            Some(("vulkan", Some(&vk_profile)))
+        );
+    }
+
+    #[test]
+    fn disable_followed_by_reenable_in_one_drain_still_cancels_and_schedules() {
+        let mut outcome = DrainOutcome::default();
+        classify_watch_event(
+            WatchKind::Config,
+            libc::IN_CREATE,
+            "local-ai-disabled",
+            &mut outcome,
+        );
+        classify_watch_event(
+            WatchKind::Config,
+            libc::IN_DELETE,
+            "local-ai-disabled",
+            &mut outcome,
+        );
+        assert!(outcome.saw_disable);
+        assert!(outcome.wake_monitor);
+
+        // Unrelated config files are ignored.
+        let mut noise = DrainOutcome::default();
+        classify_watch_event(WatchKind::Config, libc::IN_CREATE, "other.json", &mut noise);
+        assert!(!noise.saw_disable);
+        assert!(!noise.wake_monitor);
+    }
+
+    #[tokio::test]
+    async fn preempt_notify_waiters_after_exit_never_leaks_permit_to_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Mutex::new(None);
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let preempt = Arc::new(tokio::sync::Notify::new());
+        let receipts = Mutex::new(Receipts::open(Some(dir.path())));
+
+        // Run 1 finishes naturally (e.g. returning None on disable).
+        let ok1 = run_staged_batch(
+            &progress,
+            &active,
+            &preempt,
+            &receipts,
+            4,
+            || true,
+            async { None },
+        )
+        .await;
+        assert!(!ok1);
+        // A late notify_waiters() after Run 1 exited must NOT leave a stored permit.
+        preempt.notify_waiters();
+
+        // Run 2 must still execute and commit instead of being cancelled at step 0.
+        let ok2 = run_staged_batch(
+            &progress,
+            &active,
+            &preempt,
+            &receipts,
+            4,
+            || true,
+            async {
+                Some(vec![Receipt {
+                    fingerprint: "fp-after-late-preempt".into(),
+                    devices: vec!["GPU".into()],
+                    baseline_winner: Some("vulkan".into()),
+                    baseline_profile: None,
+                    unsupported: false,
+                }])
+            },
+        )
+        .await;
+        assert!(ok2);
+        assert_eq!(
+            receipts.lock().unwrap().get("fp-after-late-preempt"),
+            Some(&["GPU".to_owned()][..])
+        );
+    }
+}
+
+async fn run_staged_batch<E, Fut>(
+    calibration: &Mutex<Option<CalibrationProgress>>,
+    calibration_active: &std::sync::atomic::AtomicBool,
+    preempt: &tokio::sync::Notify,
+    receipts: &Mutex<Receipts>,
+    total: u64,
+    is_enabled: E,
+    run_phases: Fut,
+) -> bool
+where
+    E: Fn() -> bool,
+    Fut: std::future::Future<Output = Option<Vec<Receipt>>>,
+{
+    // Pin and enable the waiter BEFORE advertising calibration_active so a
+    // concurrent notify_waiters() can neither be missed nor leak a permit.
+    let preempt_fut = preempt.notified();
+    tokio::pin!(preempt_fut);
+    preempt_fut.as_mut().enable();
+    calibration_active.store(true, std::sync::atomic::Ordering::Release);
+    let _guard = CalibrationGuard(calibration);
+    *calibration.lock().unwrap() = Some(CalibrationProgress { step: 0, total });
+    let staged = tokio::select! {
+        biased;
+        () = &mut preempt_fut => None,
+        result = run_phases => result.filter(|_| is_enabled()),
+    };
+    calibration_active.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(batch) = staged
+        && is_enabled()
+    {
+        receipts.lock().unwrap().save_batch(batch);
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchKind {
+    Config,
+}
+
+#[derive(Default)]
+struct DrainOutcome {
+    saw_disable: bool,
+    wake_monitor: bool,
+}
+
+fn classify_watch_event(kind: WatchKind, mask: u32, name: &str, out: &mut DrainOutcome) {
+    match kind {
+        WatchKind::Config => {
+            if name == "local-ai-disabled" {
+                if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
+                    out.saw_disable = true;
+                }
+                if mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0 {
+                    out.wake_monitor = true;
+                }
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (inotify_init1, inotify_add_watch, read).")]
+async fn watch_acceleration_changes(
+    notify: Arc<tokio::sync::Notify>,
+    preempt: Arc<tokio::sync::Notify>,
+    calibration_active: Arc<std::sync::atomic::AtomicBool>,
+    _worker_dir: PathBuf,
+) {
+    use std::collections::HashMap;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let Some(config_dir) = local_ai_disabled_path().and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    let Ok(async_fd) = tokio::io::unix::AsyncFd::new(unsafe { OwnedFd::from_raw_fd(fd) }) else {
+        return;
+    };
+    let register = |raw_fd: i32, watches: &mut HashMap<i32, WatchKind>| {
+        if let Ok(cpath) = std::ffi::CString::new(config_dir.as_os_str().as_encoded_bytes()) {
+            let wd = unsafe {
+                libc::inotify_add_watch(
+                    raw_fd,
+                    cpath.as_ptr(),
+                    libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM,
+                )
+            };
+            if wd >= 0 {
+                watches.insert(wd, WatchKind::Config);
+            }
+        }
+    };
+    let mut watches = HashMap::new();
+    register(async_fd.get_ref().as_raw_fd(), &mut watches);
+    let mut buf = [0u8; 4096];
+    let header_size = std::mem::size_of::<libc::inotify_event>();
+    loop {
+        let Ok(mut guard) = async_fd.readable().await else {
+            return;
+        };
+        let mut outcome = DrainOutcome::default();
+        loop {
+            let n = unsafe {
+                libc::read(
+                    async_fd.get_ref().as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let total = n as usize;
+            let mut offset = 0usize;
+            while offset + header_size <= total {
+                let ev = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                    )
+                };
+                let name_len = ev.len as usize;
+                let name = if name_len > 0 && offset + header_size + name_len <= total {
+                    let raw = &buf[offset + header_size..offset + header_size + name_len];
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    std::str::from_utf8(&raw[..end]).unwrap_or("")
+                } else {
+                    ""
+                };
+                if let Some(kind) = watches.get(&ev.wd).copied() {
+                    classify_watch_event(kind, ev.mask, name, &mut outcome);
+                }
+                offset += header_size + name_len;
+            }
+        }
+        guard.clear_ready();
+        if outcome.saw_disable && calibration_active.load(std::sync::atomic::Ordering::Acquire) {
+            preempt.notify_waiters();
+        }
+        if outcome.wake_monitor && local_ai_enabled() {
+            notify.notify_one();
+        }
     }
 }

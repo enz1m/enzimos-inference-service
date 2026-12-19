@@ -149,10 +149,15 @@ pub struct Supervisor {
     gpus: Arc<std::sync::OnceLock<Vec<policy::Gpu>>>,
     auto_vulkan: Mutex<auto_vulkan::Store>,
     openvino_devices: std::sync::RwLock<Option<openvino::DeviceProbe>>,
+    openvino_probe: Mutex<openvino::ProbeTracker>,
+    calibration: Mutex<Option<openvino::CalibrationProgress>>,
+    calibration_active: Arc<std::sync::atomic::AtomicBool>,
+    calibration_pending: std::sync::atomic::AtomicBool,
+    calibration_manual: std::sync::atomic::AtomicBool,
     acceleration_hardware: std::sync::OnceLock<Option<Vec<openvino::HardwareUnit>>>,
     openvino_receipts: Mutex<openvino::Receipts>,
-    openvino_preempt: tokio::sync::Notify,
-    openvino_requested: tokio::sync::Notify,
+    openvino_preempt: Arc<tokio::sync::Notify>,
+    openvino_requested: Arc<tokio::sync::Notify>,
 }
 
 const IDLE_MEMORY_RESERVE_MIB: f64 = 768.0;
@@ -195,6 +200,7 @@ struct Job<'a> {
     supervisor: &'a Supervisor,
     app_text: bool,
     qualify_after: bool,
+    background: bool,
 }
 impl Drop for Job<'_> {
     fn drop(&mut self) {
@@ -203,8 +209,21 @@ impl Drop for Job<'_> {
         if self.app_text {
             state.app_text_memory_mib = None;
         }
+        if self.background {
+            // Background calibration jobs must never reset idle accounting or re-trigger themselves.
+            return;
+        }
         state.last_used = Instant::now();
-        if self.qualify_after {
+        // Only wake the monitor immediately when no worker is resident; a resident
+        // worker unloads on its own idle timer and wakes the monitor then.
+        if state.jobs == 0
+            && state.pid.is_none()
+            && (self.qualify_after
+                || self
+                    .supervisor
+                    .calibration_pending
+                    .load(std::sync::atomic::Ordering::Relaxed))
+        {
             self.supervisor.openvino_requested.notify_one();
         }
     }
@@ -246,7 +265,7 @@ impl Supervisor {
     ) -> Result<Arc<Self>, String> {
         policy::validate(&config, true)?;
         let base = config.clone();
-        let defaults = json!({"cpu_threads": config.get("cpu_threads").cloned().unwrap_or(Value::Null), "memory_mib": config.get("memory_mib").cloned().unwrap_or(json!(1900)),
+        let defaults = json!({"cpu_threads": config.get("cpu_threads").cloned().unwrap_or(Value::Null), "memory_mib": config.get("memory_mib").cloned().unwrap_or_else(|| json!(policy::default_memory_mib())),
             "idle_seconds": config.get("idle_seconds").cloned().unwrap_or_else(|| json!(60)), "context": config["context"].clone(),
             "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"], "gpu_device": config["gpu_device"], "processing_unit": config.get("processing_unit").cloned().unwrap_or(json!("auto"))});
         let checked = config.clone();
@@ -261,7 +280,10 @@ impl Supervisor {
             {
                 return Err("CPU threads must be1 or2 or null".into());
             }
-            for (key, low, high) in [("memory_mib", 256, 2048), ("idle_seconds", 1, 3600)] {
+            for (key, low, high) in [
+                ("memory_mib", policy::MIN_MEMORY_MIB, policy::MAX_MEMORY_MIB),
+                ("idle_seconds", 1, 3600),
+            ] {
                 if !value[key]
                     .as_u64()
                     .is_some_and(|v| value[key].is_u64() && (low..=high).contains(&v))
@@ -339,10 +361,15 @@ impl Supervisor {
             gpus,
             auto_vulkan: Mutex::default(),
             openvino_devices: std::sync::RwLock::new(None),
+            openvino_probe: Mutex::default(),
+            calibration: Mutex::new(None),
+            calibration_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            calibration_pending: std::sync::atomic::AtomicBool::new(false),
+            calibration_manual: std::sync::atomic::AtomicBool::new(false),
             acceleration_hardware: std::sync::OnceLock::new(),
             openvino_receipts: Mutex::default(),
-            openvino_preempt: tokio::sync::Notify::new(),
-            openvino_requested: tokio::sync::Notify::new(),
+            openvino_preempt: Arc::new(tokio::sync::Notify::new()),
+            openvino_requested: Arc::new(tokio::sync::Notify::new()),
         }))
     }
 
@@ -429,7 +456,16 @@ impl Supervisor {
 
     /// Load `model`, falling back from a GPU backend to CPU if it cannot start.
     pub async fn start(&self, engine: &mut Engine, model: &str) -> Result<(), Failure> {
-        self.start_inner(engine, model, None, true).await
+        self.start_for_request(engine, model, false).await
+    }
+
+    pub async fn start_for_request(
+        &self,
+        engine: &mut Engine,
+        model: &str,
+        has_image: bool,
+    ) -> Result<(), Failure> {
+        self.start_inner(engine, model, None, true, has_image).await
     }
 
     async fn start_on(
@@ -438,7 +474,24 @@ impl Supervisor {
         model: &str,
         runtime: Option<&str>,
     ) -> Result<(), Failure> {
-        self.start_inner(engine, model, runtime, false).await
+        self.start_inner(engine, model, runtime, false, false).await
+    }
+
+    fn cpu_execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, Failure> {
+        let mut cpu_only = config.clone();
+        cpu_only["backend"] = json!("cpu");
+        cpu_only["processing_unit"] = json!("cpu");
+        cpu_only["gpu_device"] = Value::Null;
+        cpu_only["calibration"] = json!(
+            config["calibration"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["backend"] == "cpu")
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        execution_plan(&cpu_only, model, hw).map_err(bad)
     }
 
     async fn start_inner(
@@ -447,14 +500,38 @@ impl Supervisor {
         model: &str,
         runtime: Option<&str>,
         qualify: bool,
+        has_image: bool,
     ) -> Result<(), Failure> {
         let alive = engine
             .child
             .as_mut()
             .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        let saved_winner_mismatch = if qualify && runtime.is_none() && alive {
+            let (cfg, loaded_backend, loaded_profile) = {
+                let s = self.state.lock().unwrap();
+                (s.config.clone(), s.backend.clone(), s.profile.clone())
+            };
+            let auto_no_device = cfg["backend"].as_str().unwrap_or("auto") == "auto"
+                && matches!(cfg["processing_unit"].as_str(), None | Some("auto"))
+                && cfg["gpu_device"].is_null();
+            auto_no_device
+                && self
+                    .openvino_baseline_winner(&cfg, model, has_image)
+                    .is_some_and(|(winner, saved_profile)| {
+                        !live_profile_matches_winner(
+                            loaded_backend.as_deref(),
+                            &loaded_profile,
+                            &winner,
+                            saved_profile.as_ref(),
+                        )
+                    })
+        } else {
+            false
+        };
         if runtime.is_none()
             && alive
             && engine.openvino_leaf.is_none()
+            && !saved_winner_mismatch
             && !(qualify
                 && (engine.context_fallback
                     || (engine.preloaded
@@ -497,22 +574,34 @@ impl Supervisor {
         {
             return Err(unavailable("model file changed since it was verified"));
         }
-        if let Some(runtime) = runtime {
-            config["backend"] = json!(runtime);
-            config["processing_unit"] = json!("auto");
-        }
-        let mut plan = execution_plan(&config, model, &hw).map_err(bad)?;
+        let saved = if runtime.is_none() && qualify {
+            self.openvino_baseline_winner(&config, model, has_image)
+        } else {
+            None
+        };
+        let (mut plan, auto_uncalibrated) =
+            resolve_launch_plan(&mut config, model, &hw, runtime, qualify, saved)?;
         if memory_constrained && plan["backend"] == "cpu" && plan["repack"] != false {
             plan["repack"] = json!(false);
             plan["calibrated"] = json!(false);
         }
-        if qualify
-            && plan["backend"] == "cpu"
-            && self
-                .try_auto_vulkan(engine, model, &config, &hw, &plan)
+        if auto_uncalibrated {
+            let mut cpu_plan = Self::cpu_execution_plan(&config, model, &hw)?;
+            if memory_constrained && cpu_plan["repack"] != false {
+                cpu_plan["repack"] = json!(false);
+                cpu_plan["calibrated"] = json!(false);
+            }
+            if self
+                .try_auto_vulkan(engine, model, &config, &hw, &cpu_plan)
                 .await
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
+            // If Vulkan qualification ran and found Vulkan slower or failed, do not
+            // force uncalibrated Vulkan; fall back to a proper CPU plan.
+            if plan["backend"] == "vulkan" {
+                plan = cpu_plan;
+            }
         }
         let selected = plan["backend"].as_str().unwrap_or("cpu").to_owned();
         let mut candidates = vec![selected.clone()];
@@ -524,20 +613,7 @@ impl Supervisor {
             let mut profile = if backend == selected {
                 plan.clone()
             } else {
-                let mut cpu_only = config.clone();
-                cpu_only["backend"] = json!("cpu");
-                cpu_only["processing_unit"] = json!("cpu");
-                cpu_only["gpu_device"] = Value::Null;
-                cpu_only["calibration"] = json!(
-                    config["calibration"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|r| r["backend"] == "cpu")
-                        .cloned()
-                        .collect::<Vec<_>>()
-                );
-                execution_plan(&cpu_only, model, &hw).map_err(bad)?
+                Self::cpu_execution_plan(&config, model, &hw)?
             };
             if memory_constrained && backend == "cpu" && profile["repack"] != false {
                 // Repacking can keep an extra copy of weights resident.
@@ -673,6 +749,12 @@ impl Supervisor {
         Ok(job)
     }
 
+    fn admit_background(&self) -> Result<Job<'_>, ()> {
+        let mut job = self.admit_with_budget(None)?;
+        job.background = true;
+        Ok(job)
+    }
+
     fn admit_with_budget(&self, app_text_memory_mib: Option<u64>) -> Result<Job<'_>, ()> {
         let mut state = self.state.lock().unwrap();
         if state.jobs >= 2 || (app_text_memory_mib.is_some() && state.jobs != 0) {
@@ -686,6 +768,7 @@ impl Supervisor {
             supervisor: self,
             app_text: app_text_memory_mib.is_some(),
             qualify_after: false,
+            background: false,
         })
     }
 
@@ -751,13 +834,9 @@ impl Supervisor {
             armed: true,
         };
         let prefix_requested = prefix.is_some();
-        if prefix_requested {
-            // Select the real chat backend before filling its cache. A model-only
-            // preload still defers device qualification until the first turn.
-            self.start(&mut engine, &model).await?;
-        } else {
-            self.start_on(&mut engine, &model, None).await?;
-        }
+        // Both prefix and model-only preloads go through qualification so an
+        // unqualified GPU prior never bypasses device qualification.
+        self.start(&mut engine, &model).await?;
         abort.armed = false;
         let mut prefetched = false;
         if let Some(prefix) = prefix {
@@ -805,11 +884,13 @@ impl Supervisor {
             supervisor: self,
             armed: true,
         };
+        let has_image = openvino::body_has_image(&body);
         let mut native_openvino = self
             .try_openvino_text(&mut engine, &config, &model, path, &body)
             .await;
         if !native_openvino {
-            self.start(&mut engine, &model).await?;
+            self.start_for_request(&mut engine, &model, has_image)
+                .await?;
         }
         let mut abort = abort;
         let mut body = Value::Object(body);
@@ -946,7 +1027,8 @@ impl Supervisor {
                     allow_retry = false;
                     native_openvino = false;
                     abort.armed = true;
-                    self.start(&mut engine, &model).await?;
+                    self.start_for_request(&mut engine, &model, has_image)
+                        .await?;
                     self.ensure_request_context(&mut engine, &model, path, &body)
                         .await?;
                     abort.armed = false;
@@ -1289,10 +1371,17 @@ impl Supervisor {
         let devices = self.openvino_devices(&config);
         let units = self.processing_units(&config);
         let hardware = self.acceleration_status(devices.as_ref());
+        let calibration = self.calibration.lock().unwrap().clone();
+        let calibration_available = self.calibration_available(&config);
+        let calibration_queued = self
+            .calibration_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && calibration.is_none();
+        let calibration_stale = self.calibration_stale(&config);
         let s = self.state.lock().unwrap();
         json!({"ready": true, "loaded_model": s.loaded, "backend": s.backend, "installed_runtimes": s.config["runtimes"].as_object().map(|r| r.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
                "gpus": self.gpus.get().map(|gpus| gpus.iter().map(|gpu| json!({"runtime": gpu.runtime, "id": gpu.id, "name": gpu.name, "memory_mib": gpu.memory_mib})).collect::<Vec<_>>()).unwrap_or_default(),
-               "profile": s.profile, "processing_units": units, "acceleration_hardware": hardware, "acceleration_discovery": self.acceleration_discovery(), "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
+               "profile": s.profile, "processing_units": units, "acceleration_hardware": hardware, "acceleration_discovery": self.acceleration_discovery(), "calibration": calibration, "calibration_available": calibration_available, "calibration_queued": calibration_queued, "calibration_stale": calibration_stale, "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
@@ -1408,7 +1497,10 @@ impl Supervisor {
         if request.method != "POST" {
             return Err(bad("unsupported request"));
         }
-        let limit = if matches!(path, "/v1/preferences" | "/v1/models/benchmark") {
+        let limit = if matches!(
+            path,
+            "/v1/preferences" | "/v1/models/benchmark" | "/v1/calibration/run"
+        ) {
             4096
         } else if path == "/v1/models/warmup" {
             8192
@@ -1427,6 +1519,9 @@ impl Supervisor {
         let body = body.as_object().cloned().unwrap_or_default();
         if path == "/v1/preferences" {
             return self.configure(&body).await;
+        }
+        if path == "/v1/calibration/run" {
+            return self.request_manual_calibration().await;
         }
         let operation = async {
             match path {
@@ -1561,4 +1656,359 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
         .map_err(|_| "socket unavailable")?;
     Ok(listener)
+}
+
+fn live_profile_matches_winner(
+    loaded_backend: Option<&str>,
+    loaded_profile: &Value,
+    winner: &str,
+    saved_profile: Option<&Value>,
+) -> bool {
+    if loaded_backend != Some(winner) {
+        return false;
+    }
+    let Some(saved) = saved_profile else {
+        return true;
+    };
+    for key in ["ubatch_size", "load_mode", "repack", "context"] {
+        if let Some(expected) = saved.get(key)
+            && !expected.is_null()
+            && loaded_profile.get(key) != Some(expected)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_launch_plan(
+    config: &mut Value,
+    model: &str,
+    hw: &Value,
+    runtime: Option<&str>,
+    qualify: bool,
+    saved: Option<(String, Option<Value>)>,
+) -> Result<(Value, bool), Failure> {
+    let auto_no_device = config["backend"].as_str().unwrap_or("auto") == "auto"
+        && matches!(config["processing_unit"].as_str(), None | Some("auto"))
+        && config["gpu_device"].is_null();
+    let mut saved_profile: Option<Value> = None;
+    if let Some(runtime) = runtime {
+        config["backend"] = json!(runtime);
+        config["processing_unit"] = json!("auto");
+    } else if qualify
+        && auto_no_device
+        && let Some((winner, profile)) = saved
+    {
+        config["backend"] = json!(winner);
+        saved_profile = profile;
+    }
+    let plan = if let Some(mut profile) = saved_profile {
+        let winner = config["backend"].as_str().unwrap_or("cpu").to_owned();
+        profile["backend"] = json!(winner);
+        profile["calibrated"] = json!(true);
+        if config["context"].is_null() && profile["context"].as_u64().is_some() {
+            config["context"] = profile["context"].clone();
+        }
+        profile
+    } else {
+        execution_plan(config, model, hw).map_err(bad)?
+    };
+    let auto_uncalibrated = qualify
+        && runtime.is_none()
+        && auto_no_device
+        && config["backend"].as_str().unwrap_or("auto") == "auto"
+        && !plan["calibrated"].as_bool().unwrap_or(false);
+    Ok((plan, auto_uncalibrated))
+}
+
+#[cfg(test)]
+mod launch_plan_tests {
+    use super::*;
+
+    fn sample_config() -> (Value, Value) {
+        let config = json!({
+            "backend": "auto",
+            "processing_unit": "auto",
+            "gpu_device": null,
+            "context": null,
+            "memory_mib": 3072,
+            "default_model": "lfm3-vl-2b",
+            "models": {
+                "lfm3-vl-2b": {
+                    "path": "/tmp/lfm3.gguf",
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "context": 8192,
+                }
+            },
+            "runtimes": {
+                "cpu": {"server": "/usr/bin/llama-cpu"},
+                "vulkan": {"server": "/usr/bin/llama-vulkan"},
+            },
+            "calibration": [],
+        });
+        let hw = json!({
+            "cpu": {"model": "Test CPU", "cores": 8, "threads": 8},
+            "gpus": [{"node": "renderD128", "driver": "xe"}],
+        });
+        (config, hw)
+    }
+
+    #[test]
+    fn explicit_vulkan_device_is_never_overridden_or_downgraded_to_cpu() {
+        let (mut config, hw) = sample_config();
+        config["gpu_device"] = json!("Vulkan1");
+        let saved_cpu = Some(("cpu".to_owned(), Some(json!({"backend": "cpu", "repack": false}))));
+        let (plan, auto_uncalibrated) =
+            resolve_launch_plan(&mut config, "lfm3-vl-2b", &hw, None, true, saved_cpu).unwrap();
+        assert_eq!(plan["backend"], "vulkan");
+        assert!(!auto_uncalibrated);
+    }
+
+    #[test]
+    fn auto_replays_exact_saved_winner_and_tested_profile_for_text_and_image() {
+        let (mut text_cfg, hw) = sample_config();
+        let cpu_profile = json!({"backend": "cpu", "repack": false, "ubatch_size": 128});
+        let (text_plan, text_uncal) = resolve_launch_plan(
+            &mut text_cfg,
+            "lfm3-vl-2b",
+            &hw,
+            None,
+            true,
+            Some(("cpu".to_owned(), Some(cpu_profile))),
+        )
+        .unwrap();
+        assert_eq!(text_plan["backend"], "cpu");
+        assert_eq!(text_plan["calibrated"], true);
+        assert!(!text_uncal);
+
+        let (mut img_cfg, hw) = sample_config();
+        let vk_profile = json!({
+            "backend": "vulkan",
+            "load_mode": "none",
+            "repack": false,
+            "ubatch_size": 32,
+            "context": 4096,
+        });
+        let (img_plan, img_uncal) = resolve_launch_plan(
+            &mut img_cfg,
+            "lfm3-vl-2b",
+            &hw,
+            None,
+            true,
+            Some(("vulkan".to_owned(), Some(vk_profile))),
+        )
+        .unwrap();
+        assert_eq!(img_plan["backend"], "vulkan");
+        assert_eq!(img_plan["load_mode"], "none");
+        assert_eq!(img_plan["repack"], false);
+        assert_eq!(img_plan["ubatch_size"], 32);
+        assert_eq!(img_plan["context"], 4096);
+        assert_eq!(img_cfg["context"], 4096);
+        assert_eq!(img_plan["calibrated"], true);
+        assert!(!img_uncal);
+    }
+
+    #[test]
+    fn live_worker_reuse_checks_tested_profile_fields() {
+        let vk_tested = json!({
+            "backend": "vulkan",
+            "load_mode": "none",
+            "repack": false,
+            "ubatch_size": 32,
+            "context": 4096,
+        });
+        let vk_default = json!({
+            "backend": "vulkan",
+            "load_mode": "mmap",
+            "repack": false,
+            "ubatch_size": 128,
+            "context": 8192,
+        });
+        assert!(live_profile_matches_winner(
+            Some("vulkan"),
+            &vk_tested,
+            "vulkan",
+            Some(&vk_tested)
+        ));
+        assert!(!live_profile_matches_winner(
+            Some("vulkan"),
+            &vk_default,
+            "vulkan",
+            Some(&vk_tested)
+        ));
+        assert!(!live_profile_matches_winner(
+            Some("cpu"),
+            &vk_tested,
+            "vulkan",
+            Some(&vk_tested)
+        ));
+    }
+
+    #[tokio::test]
+    async fn deferred_busy_run_preserves_idle_timer_and_runs_once_after_unload() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_file = dir.path().join("m.gguf");
+        std::fs::write(&model_file, b"gguf").unwrap();
+        let digest = policy::file_sha256(&model_file).unwrap();
+        let server_file = dir.path().join("llama-cpu");
+        std::fs::write(&server_file, b"bin").unwrap();
+        let config = json!({
+            "schema": 1,
+            "backend": "auto",
+            "processing_unit": "auto",
+            "gpu_device": null,
+            "context": null,
+            "memory_mib": 1900,
+            "idle_seconds": 300,
+            "default_model": "lfm3-vl-2b",
+            "models": {
+                "lfm3-vl-2b": {
+                    "path": model_file.to_string_lossy(),
+                    "sha256": digest,
+                }
+            },
+            "runtimes": {
+                "cpu": {"server": server_file.to_string_lossy()},
+            },
+            "calibration": [],
+        });
+        let sup = Supervisor::new(config, dir.path(), None).unwrap();
+        // Simulate a resident worker whose last_used is already past idle_limit.
+        let old = Instant::now() - Duration::from_secs(600);
+        {
+            let mut s = sup.state.lock().unwrap();
+            s.pid = Some(99999);
+            s.last_used = old;
+        }
+        // Pending flag set while engine is busy.
+        sup.calibration_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Dropping a background job must NOT reset last_used or wake openvino_requested.
+        {
+            let _bg = sup.admit_background().unwrap();
+        }
+        assert_eq!(sup.state.lock().unwrap().last_used, old);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                sup.openvino_requested.notified(),
+            )
+            .await
+            .is_err(),
+            "background job drop must not self-notify openvino_requested"
+        );
+        // Worker stays past idle timeout so idle_loop can unload it.
+        assert!(sup.state.lock().unwrap().last_used.elapsed() >= Duration::from_secs(600));
+        // Once unloaded (pid = None) and idle_loop notifies, calibration consumes pending once.
+        sup.state.lock().unwrap().pid = None;
+        sup.openvino_requested.notify_one();
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            sup.openvino_requested.notified(),
+        )
+        .await
+        .expect("idle unload wakes monitor");
+        assert!(sup
+            .calibration_pending
+            .swap(false, std::sync::atomic::Ordering::Relaxed));
+        assert!(!sup
+            .calibration_pending
+            .load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn manual_calibration_refuses_without_openvino_and_never_latches_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_file = dir.path().join("m.gguf");
+        std::fs::write(&model_file, b"gguf").unwrap();
+        let digest = policy::file_sha256(&model_file).unwrap();
+        let server_file = dir.path().join("llama-cpu");
+        std::fs::write(&server_file, b"bin").unwrap();
+        let config = json!({
+            "schema": 1,
+            "backend": "auto",
+            "processing_unit": "auto",
+            "gpu_device": null,
+            "context": null,
+            "memory_mib": 1900,
+            "idle_seconds": 300,
+            "default_model": "lfm3-vl-2b",
+            "openvino_worker": dir.path().join("missing-worker").to_string_lossy(),
+            "models": {
+                "lfm3-vl-2b": {
+                    "path": model_file.to_string_lossy(),
+                    "sha256": digest,
+                }
+            },
+            "runtimes": {
+                "cpu": {"server": server_file.to_string_lossy()},
+            },
+            "calibration": [],
+        });
+        let sup = Supervisor::new(config, dir.path(), None).unwrap();
+        let status = sup.status();
+        assert_eq!(status["calibration_available"], false);
+        assert_eq!(status["calibration_queued"], false);
+        let result = sup.request_manual_calibration().await;
+        assert!(matches!(result, Err(Failure::Unavailable(_))));
+        assert!(!sup
+            .calibration_manual
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!sup
+            .calibration_pending
+            .load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn manual_calibration_unloads_idle_worker_and_queues_when_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_file = dir.path().join("m.gguf");
+        std::fs::write(&model_file, b"gguf").unwrap();
+        let digest = policy::file_sha256(&model_file).unwrap();
+        let server_file = dir.path().join("llama-cpu");
+        std::fs::write(&server_file, b"bin").unwrap();
+        let config = json!({
+            "schema": 1,
+            "backend": "auto",
+            "processing_unit": "auto",
+            "gpu_device": null,
+            "context": null,
+            "memory_mib": 1900,
+            "idle_seconds": 300,
+            "default_model": "lfm3-vl-2b",
+            "models": {
+                "lfm3-vl-2b": {
+                    "path": model_file.to_string_lossy(),
+                    "sha256": digest,
+                }
+            },
+            "runtimes": {
+                "cpu": {"server": server_file.to_string_lossy()},
+            },
+            "calibration": [],
+        });
+        let sup = Supervisor::new(config, dir.path(), None).unwrap();
+
+        // 1. Busy worker (active foreground job): must NOT unload; reports queued = true.
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        {
+            let mut engine = sup.engine.lock().await;
+            sup.state.lock().unwrap().pid = child.id();
+            engine.child = Some(child);
+        }
+        {
+            let _fg = sup.admit().unwrap();
+            assert!(sup.prepare_manual_calibration_engine().await);
+            assert!(sup.engine.lock().await.child.is_some());
+        }
+
+        // 2. Idle-resident worker (jobs == 0): unloads immediately; reports queued = false.
+        assert!(!sup.prepare_manual_calibration_engine().await);
+        assert!(sup.engine.lock().await.child.is_none());
+        assert!(sup.state.lock().unwrap().pid.is_none());
+    }
 }

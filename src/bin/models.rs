@@ -449,7 +449,11 @@ fn main() -> ExitCode {
                     })
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                     .and_then(|prefs| prefs["memory_mib"].as_f64())
-                    .filter(|mib| (256.0..=2048.0).contains(mib))
+                    .filter(|mib| {
+                        (enzimos_inference_service::policy::MIN_MEMORY_MIB as f64
+                            ..=enzimos_inference_service::policy::MAX_MEMORY_MIB as f64)
+                            .contains(mib)
+                    })
                     .unwrap_or_else(|| enzimos_inference_service::policy::memory_mib(&config));
                 if let Err(error) = models::check_import(&config, source, budget) {
                     eprintln!("enzimos-inference-models: {error}");

@@ -62,11 +62,35 @@ pub fn valid_context(value: &Value) -> bool {
             .as_u64()
             .is_some_and(|context| (MIN_CONTEXT..=MAX_CONTEXT).contains(&context))
 }
+pub const MIN_MEMORY_MIB: u64 = 256;
+pub const MAX_MEMORY_MIB: u64 = 4096;
+
+fn total_memory_mib() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib: u64 = kib.split_whitespace().next()?.parse().ok()?;
+    Some(kib / 1024)
+}
+
+pub fn default_memory_mib_for(total_mib: Option<u64>) -> u64 {
+    if total_mib.is_some_and(|total| total >= 12 * 1024) {
+        3072
+    } else {
+        1900
+    }
+}
+
+pub fn default_memory_mib() -> u64 {
+    default_memory_mib_for(total_memory_mib())
+}
+
 pub fn memory_mib(config: &Value) -> f64 {
     config
         .get("memory_mib")
         .and_then(Value::as_f64)
-        .unwrap_or(1900.0)
+        .unwrap_or_else(|| default_memory_mib() as f64)
 }
 
 /// Python's `json.dumps(value, sort_keys=True)`: ", " and ": " separators and
@@ -362,8 +386,8 @@ pub fn validate(config: &Value, verify: bool) -> Result<(), String> {
     if !(1..=3600).contains(&get_u64(config, "idle_seconds", 60)) {
         return Err("invalid idle interval".into());
     }
-    if !(256.0..=2048.0).contains(&memory_mib(config)) {
-        return Err("memory budget above 2 GiB".into());
+    if !(MIN_MEMORY_MIB as f64..=MAX_MEMORY_MIB as f64).contains(&memory_mib(config)) {
+        return Err("memory budget outside supported policy".into());
     }
     if !matches!(config.get("cpu_threads"), None | Some(Value::Null))
         && !matches!(config["cpu_threads"].as_u64(), Some(1 | 2))
@@ -536,6 +560,25 @@ fn best(mut scores: Vec<(f64, String, Value)>) -> Option<(f64, String, Value)> {
     scores.into_iter().next()
 }
 
+fn has_gpu_device(hw: &Value) -> bool {
+    hw["devices"]
+        .as_array()
+        .is_some_and(|devices| {
+            devices.iter().any(|dev| {
+                dev["render_node"].as_str().is_some_and(|n| !n.is_empty())
+                    && dev["driver"].as_str().is_some_and(|d| !d.is_empty())
+            })
+        })
+}
+
+fn uncalibrated_default(config: &Value, hw: &Value) -> String {
+    // Only Vulkan is eligible as an uncalibrated GPU prior; never SYCL or CUDA.
+    if has_gpu_device(hw) && config["runtimes"].get("vulkan").is_some() {
+        return "vulkan".into();
+    }
+    "cpu".into()
+}
+
 pub fn execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, String> {
     let mut backend = config
         .get("backend")
@@ -574,14 +617,15 @@ pub fn execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, 
                 json!({"backend": backend, "cache_type": profile["cache_type"], "repack": profile["repack"], "calibrated": true}),
             );
         }
-        backend = "cpu".into();
+        backend = uncalibrated_default(config, hw);
     }
     if config["runtimes"].get(&backend).is_none() {
         return Err("requested runtime not installed".into());
     }
     let options = &config["models"][model]["backend_options"][&backend];
+    let default_repack = backend == "cpu";
     Ok(
-        json!({"backend": backend, "cache_type": options.get("cache_type").cloned().unwrap_or(json!("q8_0")), "repack": options.get("repack").cloned().unwrap_or(json!(true)), "calibrated": false}),
+        json!({"backend": backend, "cache_type": options.get("cache_type").cloned().unwrap_or(json!("q8_0")), "repack": options.get("repack").cloned().unwrap_or(json!(default_repack)), "calibrated": false}),
     )
 }
 
@@ -887,10 +931,10 @@ pub(crate) mod tests {
             "CPU fallback required"
         );
         let mut big = config;
-        big["memory_mib"] = json!(4096);
+        big["memory_mib"] = json!(MAX_MEMORY_MIB + 1);
         assert_eq!(
             validate(&big, false).unwrap_err(),
-            "memory budget above 2 GiB"
+            "memory budget outside supported policy"
         );
     }
 
@@ -973,6 +1017,7 @@ pub(crate) mod tests {
     fn calibration_is_bound_to_exact_inputs_and_memory() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = fixture(dir.path());
+        config["memory_mib"] = json!(1900);
         config["runtimes"]["vulkan"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "v1", "device": "Vulkan0"});
         let hw = json!({"cpu_model": "x", "worker_cpus": [2, 3]});
         let row = json!({"backend": "vulkan", "hardware_sha256": fingerprint(&hw), "model_sha256": config["models"]["m"]["sha256"], "runtime_revision": "v1",
@@ -993,4 +1038,62 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn uncalibrated_auto_prefers_gpu_when_hardware_and_runtime_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        config["memory_mib"] = json!(1900);
+        config["runtimes"]["vulkan"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "v1", "device": "Vulkan0"});
+
+        // No GPU devices probed -> CPU.
+        let cpu_only = json!({"cpu_model": "x", "worker_cpus": [0, 1], "devices": []});
+        assert_eq!(execution_plan(&config, "m", &cpu_only).unwrap()["backend"], "cpu");
+
+        // Intel iGPU probed with no calibration rows -> GPU (vulkan fallback before OpenVINO).
+        let intel_gpu = json!({"cpu_model": "x", "worker_cpus": [0, 1], "devices": [
+            {"render_node": "/dev/dri/renderD128", "vendor": "0x8086", "device": "0xb080", "driver": "xe"}
+        ]});
+        let plan = execution_plan(&config, "m", &intel_gpu).unwrap();
+        assert_eq!(plan["backend"], "vulkan");
+        assert_eq!(plan["calibrated"], false);
+
+        // Calibration rows choose the fastest measured backend.
+        let fast_cpu = json!({"backend": "cpu", "hardware_sha256": fingerprint(&intel_gpu), "model_sha256": config["models"]["m"]["sha256"],
+            "runtime_revision": config["runtimes"]["cpu"]["revision"], "runtime_artifact_sha256": config["runtimes"]["cpu"]["artifact_sha256"],
+            "context": context(&config), "threads": 2, "correctness_pass": true, "peak_total_mib": 1200, "estimated_request_seconds": 2.0});
+        let slow_vk = json!({"backend": "vulkan", "hardware_sha256": fingerprint(&intel_gpu), "model_sha256": config["models"]["m"]["sha256"], "runtime_revision": "v1",
+            "context": context(&config), "threads": 2, "correctness_pass": true, "peak_total_mib": 1400, "estimated_request_seconds": 5.0});
+        config["calibration"] = json!([slow_vk, fast_cpu]);
+        let calibrated_plan = execution_plan(&config, "m", &intel_gpu).unwrap();
+        assert_eq!(calibrated_plan["backend"], "cpu");
+        assert_eq!(calibrated_plan["calibrated"], true);
+
+        // Stale calibration (runtime bumped) falls back to the GPU prior instead of CPU.
+        config["calibration"][0]["runtime_revision"] = json!("old");
+        config["calibration"][1]["runtime_revision"] = json!("old");
+        let stale_plan = execution_plan(&config, "m", &intel_gpu).unwrap();
+        assert_eq!(stale_plan["backend"], "vulkan");
+        assert_eq!(stale_plan["calibrated"], false);
+
+        // Non-Intel GPU (AMD) with Vulkan runtime gets Vulkan prior only (never SYCL/CUDA),
+        // and without Vulkan stays CPU.
+        let amd_gpu = json!({"cpu_model": "y", "worker_cpus": [0, 1], "devices": [
+            {"render_node": "/dev/dri/renderD128", "vendor": "0x1002", "device": "0x150e", "driver": "amdgpu"}
+        ]});
+        assert_eq!(execution_plan(&config, "m", &amd_gpu).unwrap()["backend"], "vulkan");
+        config["runtimes"].as_object_mut().unwrap().remove("vulkan");
+        config["runtimes"]["cuda"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "c1"});
+        config["runtimes"]["sycl"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "s1"});
+        assert_eq!(execution_plan(&config, "m", &amd_gpu).unwrap()["backend"], "cpu");
+        assert_eq!(execution_plan(&config, "m", &intel_gpu).unwrap()["backend"], "cpu");
+
+        // Shared memory budget policy: 8 GiB hosts keep 1900 MiB, >= 12 GiB hosts get 3072 MiB,
+        // and validation accepts up to MAX_MEMORY_MIB (4096 MiB).
+        assert_eq!(default_memory_mib_for(Some(8192)), 1900);
+        assert_eq!(default_memory_mib_for(Some(16384)), 3072);
+        config["memory_mib"] = json!(3072);
+        assert!(validate(&config, false).is_ok());
+        config["memory_mib"] = json!(5120);
+        assert!(validate(&config, false).is_err());
+    }
 }
