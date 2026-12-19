@@ -23,10 +23,80 @@ const RESULT_LIMIT: u64 = 1 << 20;
 const MAX_RECEIPTS: usize = 16;
 const MAX_PROBE_ATTEMPTS: u32 = 3;
 
+// `run` identifies the run whose outcome later appears in `CalibrationResult`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct CalibrationProgress {
+    pub(super) run: u64,
     pub(super) step: u64,
     pub(super) total: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum CalibrationOutcome {
+    // Results were saved.
+    Succeeded,
+    Failed,
+    // Preempted by foreground work or stopped because local AI was turned off.
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct CalibrationResult {
+    pub(super) run: u64,
+    pub(super) outcome: CalibrationOutcome,
+}
+
+#[derive(Default)]
+struct CalibrationState {
+    progress: Option<CalibrationProgress>,
+    last: Option<CalibrationResult>,
+    runs: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Calibration(Mutex<CalibrationState>);
+
+impl Calibration {
+    fn state(&self) -> std::sync::MutexGuard<'_, CalibrationState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn snapshot(&self) -> (Option<CalibrationProgress>, Option<CalibrationResult>) {
+        let state = self.state();
+        (state.progress.clone(), state.last.clone())
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.state().progress.is_some()
+    }
+
+    fn begin(&self, total: u64) -> u64 {
+        let mut state = self.state();
+        state.runs += 1;
+        let run = state.runs;
+        state.progress = Some(CalibrationProgress {
+            run,
+            step: 0,
+            total,
+        });
+        run
+    }
+
+    fn report_step(&self, step: u64, total: u64) {
+        if let Some(progress) = self.state().progress.as_mut() {
+            progress.step = step;
+            progress.total = total;
+        }
+    }
+
+    fn finish(&self, run: u64, outcome: CalibrationOutcome) {
+        let mut state = self.state();
+        state.progress = None;
+        state.last = Some(CalibrationResult { run, outcome });
+    }
 }
 
 fn local_ai_disabled_path() -> Option<PathBuf> {
@@ -44,11 +114,15 @@ fn local_ai_enabled() -> bool {
     local_ai_enabled_at(local_ai_disabled_path().as_deref())
 }
 
-struct CalibrationGuard<'a>(&'a Mutex<Option<CalibrationProgress>>);
+struct CalibrationGuard<'a> {
+    calibration: &'a Calibration,
+    run: u64,
+    outcome: CalibrationOutcome,
+}
 
 impl Drop for CalibrationGuard<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        self.calibration.finish(self.run, self.outcome);
     }
 }
 
@@ -743,7 +817,7 @@ impl Supervisor {
     }
 
     pub(super) fn calibration_stale(&self, config: &Value) -> bool {
-        if !local_ai_enabled() || self.calibration.lock().unwrap().is_some() {
+        if !local_ai_enabled() || self.calibration.is_running() {
             return false;
         }
         let receipts = self.openvino_receipts.lock().unwrap();
@@ -854,12 +928,16 @@ impl Supervisor {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("/usr/lib/enzimos-inference/openvino"))
         };
+        let (watching, watches_ready) = tokio::sync::oneshot::channel();
         let _watcher = tokio::spawn(watch_acceleration_changes(
             self.openvino_requested.clone(),
             self.openvino_preempt.clone(),
             self.calibration_active.clone(),
             worker_dir,
+            watching,
         ));
+        // Changes before the watches exist would otherwise go unnoticed.
+        let _ = watches_ready.await;
         loop {
             self.qualify_openvino().await;
             let delay = self
@@ -909,6 +987,9 @@ impl Supervisor {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         };
+        let preempt = self.openvino_preempt.notified();
+        tokio::pin!(preempt);
+        preempt.as_mut().enable();
         // Check engine availability BEFORE admitting any job so a resident worker
         // never gets its idle timer reset or self-notifies in a retry loop.
         let Ok(mut engine) = self.engine.try_lock() else {
@@ -1038,12 +1119,15 @@ impl Supervisor {
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        if self.yield_to_foreground(preempt.as_mut()) {
+            return;
+        }
         self.calibration_manual
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let _completed = run_staged_batch(
+        run_staged_batch(
             &self.calibration,
             &self.calibration_active,
-            &self.openvino_preempt,
+            preempt,
             &self.openvino_receipts,
             total,
             local_ai_enabled,
@@ -1097,6 +1181,33 @@ impl Supervisor {
         self.stop(&mut engine).await;
     }
 
+    // Queues calibration again when foreground work was admitted while
+    // qualification held the engine, such as during the device probe.
+    fn yield_to_foreground<'a>(
+        &'a self,
+        mut preempt: std::pin::Pin<&mut tokio::sync::futures::Notified<'a>>,
+    ) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // A spent waiter is replaced so later admissions still cancel the batch.
+        if std::future::Future::poll(preempt.as_mut(), &mut cx).is_ready() {
+            preempt.set(self.openvino_preempt.notified());
+            preempt.as_mut().enable();
+        }
+        // `admit` counts its job before notifying, so this sees any request
+        // whose signal predates the re-armed waiter.
+        let jobs = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .jobs;
+        if jobs <= 1 {
+            return false;
+        }
+        self.calibration_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn qualify_openvino_speech(
         &self,
@@ -1110,7 +1221,7 @@ impl Supervisor {
     ) -> Option<Receipt> {
         let Ok(legacy) = speech::Plan::new(config, LEGACY, "en") else {
             *step += 1 + units.len() as u64;
-            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            self.calibration.report_step(*step, total);
             return None;
         };
         let audio = include_bytes!("benchmark.wav");
@@ -1128,15 +1239,15 @@ impl Supervisor {
             .await
         else {
             *step += 1 + units.len() as u64;
-            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            self.calibration.report_step(*step, total);
             return None;
         };
         drop(baseline);
         *step += 1;
-        *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+        self.calibration.report_step(*step, total);
         if baseline_text.trim().is_empty() {
             *step += units.len() as u64;
-            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            self.calibration.report_step(*step, total);
             return None;
         }
         let mut scores = Vec::new();
@@ -1157,7 +1268,7 @@ impl Supervisor {
                 scores.push((unit.to_owned(), millis));
             }
             *step += 1;
-            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            self.calibration.report_step(*step, total);
         }
         if !local_ai_enabled() {
             return None;
@@ -1201,7 +1312,7 @@ impl Supervisor {
             cfg["gpu_device"] = Value::Null;
             let Ok(mut profile) = execution_plan(&cfg, model, &hw) else {
                 *step += 1;
-                *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+                self.calibration.report_step(*step, total);
                 continue;
             };
             if backend == "vulkan" {
@@ -1224,7 +1335,7 @@ impl Supervisor {
             }
             self.stop(engine).await;
             *step += 1;
-            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            self.calibration.report_step(*step, total);
         }
         // The GGUF installation may have no image projection. Compare the
         // working vision backends in that case, with ordinary chat unchanged.
@@ -1233,8 +1344,7 @@ impl Supervisor {
             (None, ChatTask::Image) => (f64::INFINITY, None, None),
             (None, ChatTask::Text) => {
                 *step += units.len() as u64;
-                *self.calibration.lock().unwrap() =
-                    Some(CalibrationProgress { step: *step, total });
+                self.calibration.report_step(*step, total);
                 return None;
             }
         };
@@ -1259,7 +1369,7 @@ impl Supervisor {
             }
             self.stop(engine).await;
             *step += 1;
-            *self.calibration.lock().unwrap() = Some(CalibrationProgress { step: *step, total });
+            self.calibration.report_step(*step, total);
         }
         if !local_ai_enabled() {
             return None;
@@ -1969,7 +2079,7 @@ mod device_tests {
     async fn staged_calibration_interrupts_image_scoring_and_handles_failure_and_reenable() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("local-ai-disabled");
-        let progress = Mutex::new(None);
+        let progress = Calibration::default();
         let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let preempt = Arc::new(tokio::sync::Notify::new());
         let receipts = Mutex::new(Receipts::open(Some(dir.path())));
@@ -1989,10 +2099,10 @@ mod device_tests {
             preempt_c.notify_one();
         });
         let marker_chk = marker.clone();
-        let ok = run_staged_batch(
+        let outcome = run_staged_batch(
             &progress,
             &active,
-            &preempt,
+            std::pin::pin!(preempt.notified()),
             &receipts,
             9,
             || local_ai_enabled_at(Some(&marker_chk)),
@@ -2014,9 +2124,9 @@ mod device_tests {
         )
         .await;
         cancel_task.await.unwrap();
-        assert!(!ok);
+        assert_eq!(outcome, CalibrationOutcome::Cancelled);
         assert!(!image_finished.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(progress.lock().unwrap().is_none());
+        assert!(!progress.is_running());
         assert!(!active.load(std::sync::atomic::Ordering::Relaxed));
         assert!(receipts.lock().unwrap().get("fp-text").is_none());
         assert!(!dir.path().join("openvino-qualification.json").exists());
@@ -2024,10 +2134,10 @@ mod device_tests {
         // 2. Phase failure (speech returns None while still enabled): whole batch is aborted.
         std::fs::remove_file(&marker).unwrap();
         let marker_f = marker.clone();
-        let ok = run_staged_batch(
+        let outcome = run_staged_batch(
             &progress,
             &active,
-            &preempt,
+            std::pin::pin!(preempt.notified()),
             &receipts,
             9,
             || local_ai_enabled_at(Some(&marker_f)),
@@ -2058,7 +2168,7 @@ mod device_tests {
             },
         )
         .await;
-        assert!(!ok);
+        assert_eq!(outcome, CalibrationOutcome::Failed);
         assert!(!dir.path().join("openvino-qualification.json").exists());
 
         // 3. Re-enable and full success: opposing text (CPU) vs image (Vulkan + tested profile)
@@ -2072,10 +2182,10 @@ mod device_tests {
             "context": 4096,
         });
         let vk_profile_c = vk_profile.clone();
-        let ok = run_staged_batch(
+        let outcome = run_staged_batch(
             &progress,
             &active,
-            &preempt,
+            std::pin::pin!(preempt.notified()),
             &receipts,
             9,
             || local_ai_enabled_at(Some(&marker_ok)),
@@ -2106,7 +2216,7 @@ mod device_tests {
             },
         )
         .await;
-        assert!(ok);
+        assert_eq!(outcome, CalibrationOutcome::Succeeded);
         let mut reloaded = Receipts::open(Some(dir.path()));
         assert!(!reloaded.is_empty());
         assert_eq!(reloaded.baseline("fp-text").map(|(w, _)| w), Some("cpu"));
@@ -2131,12 +2241,14 @@ mod device_tests {
             WatchKind::Config,
             libc::IN_CREATE,
             "local-ai-disabled",
+            "openvino",
             &mut outcome,
         );
         classify_watch_event(
             WatchKind::Config,
             libc::IN_DELETE,
             "local-ai-disabled",
+            "openvino",
             &mut outcome,
         );
         assert!(outcome.saw_disable);
@@ -2144,39 +2256,143 @@ mod device_tests {
 
         // Unrelated config files are ignored.
         let mut noise = DrainOutcome::default();
-        classify_watch_event(WatchKind::Config, libc::IN_CREATE, "other.json", &mut noise);
+        classify_watch_event(
+            WatchKind::Config,
+            libc::IN_CREATE,
+            "other.json",
+            "openvino",
+            &mut noise,
+        );
         assert!(!noise.saw_disable);
         assert!(!noise.wake_monitor);
+    }
+
+    #[test]
+    fn an_installed_runtime_wakes_the_device_probe() {
+        let mut created = DrainOutcome::default();
+        classify_watch_event(
+            WatchKind::RuntimeParent,
+            libc::IN_CREATE | libc::IN_ISDIR,
+            "openvino",
+            "openvino",
+            &mut created,
+        );
+        assert!(created.rearm_runtime && created.wake_monitor);
+
+        let mut other = DrainOutcome::default();
+        classify_watch_event(
+            WatchKind::RuntimeParent,
+            libc::IN_CREATE,
+            "models",
+            "openvino",
+            &mut other,
+        );
+        assert!(!other.rearm_runtime && !other.wake_monitor);
+
+        let mut written = DrainOutcome::default();
+        classify_watch_event(
+            WatchKind::Runtime,
+            libc::IN_CLOSE_WRITE,
+            "enzimos-openvino-worker",
+            "openvino",
+            &mut written,
+        );
+        assert!(written.wake_monitor && !written.rearm_runtime);
+    }
+
+    #[test]
+    fn a_removed_runtime_wakes_the_monitor_and_retires_its_watch() {
+        let classify = |kind, mask, name| {
+            let mut outcome = DrainOutcome::default();
+            classify_watch_event(kind, mask, name, "openvino", &mut outcome);
+            (outcome.wake_monitor, outcome.rearm_runtime)
+        };
+        assert_eq!(
+            classify(WatchKind::Runtime, libc::IN_DELETE, "enzimos-openvino"),
+            (true, false)
+        );
+        assert_eq!(
+            classify(WatchKind::Runtime, libc::IN_MOVED_FROM, "enzimos-openvino"),
+            (true, false)
+        );
+        for gone in [libc::IN_DELETE_SELF, libc::IN_MOVE_SELF, libc::IN_IGNORED] {
+            assert_eq!(classify(WatchKind::Runtime, gone, ""), (true, true));
+        }
+        for left in [libc::IN_DELETE, libc::IN_MOVED_FROM] {
+            assert_eq!(
+                classify(WatchKind::RuntimeParent, left | libc::IN_ISDIR, "openvino"),
+                (true, true)
+            );
+            assert_eq!(
+                classify(WatchKind::RuntimeParent, left, "models"),
+                (false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn a_runtime_whose_folders_do_not_exist_yet_is_watched_from_above() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("lib/enzimos/openvino");
+        assert_eq!(
+            nearest_existing_ancestor(&runtime),
+            Some((dir.path().to_path_buf(), "lib".to_owned()))
+        );
+        std::fs::create_dir_all(dir.path().join("lib/enzimos")).unwrap();
+        assert_eq!(
+            nearest_existing_ancestor(&runtime),
+            Some((dir.path().join("lib/enzimos"), "openvino".to_owned()))
+        );
+        // The next folder down arriving moves the watch closer.
+        let mut outcome = DrainOutcome::default();
+        classify_watch_event(
+            WatchKind::RuntimeParent,
+            libc::IN_CREATE | libc::IN_ISDIR,
+            "lib",
+            "lib",
+            &mut outcome,
+        );
+        assert!(outcome.rearm_runtime && outcome.wake_monitor);
+        // So does the watched folder itself going away.
+        let mut gone = DrainOutcome::default();
+        classify_watch_event(
+            WatchKind::RuntimeParent,
+            libc::IN_DELETE_SELF,
+            "",
+            "openvino",
+            &mut gone,
+        );
+        assert!(gone.rearm_runtime);
     }
 
     #[tokio::test]
     async fn preempt_notify_waiters_after_exit_never_leaks_permit_to_next_run() {
         let dir = tempfile::tempdir().unwrap();
-        let progress = Mutex::new(None);
+        let progress = Calibration::default();
         let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let preempt = Arc::new(tokio::sync::Notify::new());
         let receipts = Mutex::new(Receipts::open(Some(dir.path())));
 
         // Run 1 finishes naturally (e.g. returning None on disable).
-        let ok1 = run_staged_batch(
+        let first = run_staged_batch(
             &progress,
             &active,
-            &preempt,
+            std::pin::pin!(preempt.notified()),
             &receipts,
             4,
             || true,
             async { None },
         )
         .await;
-        assert!(!ok1);
+        assert_eq!(first, CalibrationOutcome::Failed);
         // A late notify_waiters() after Run 1 exited must NOT leave a stored permit.
         preempt.notify_waiters();
 
         // Run 2 must still execute and commit instead of being cancelled at step 0.
-        let ok2 = run_staged_batch(
+        let second = run_staged_batch(
             &progress,
             &active,
-            &preempt,
+            std::pin::pin!(preempt.notified()),
             &receipts,
             4,
             || true,
@@ -2191,64 +2407,273 @@ mod device_tests {
             },
         )
         .await;
-        assert!(ok2);
+        assert_eq!(second, CalibrationOutcome::Succeeded);
         assert_eq!(
             receipts.lock().unwrap().get("fp-after-late-preempt"),
             Some(&["GPU".to_owned()][..])
         );
     }
+
+    #[tokio::test]
+    async fn calibration_reports_each_run_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let calibration = Calibration::default();
+        let active = std::sync::atomic::AtomicBool::new(false);
+        let preempt = tokio::sync::Notify::new();
+        let receipts = Mutex::new(Receipts::open(Some(dir.path())));
+
+        let saved = run_staged_batch(
+            &calibration,
+            &active,
+            std::pin::pin!(preempt.notified()),
+            &receipts,
+            2,
+            || true,
+            async {
+                let (progress, _) = calibration.snapshot();
+                assert_eq!(
+                    serde_json::to_value(progress).unwrap(),
+                    json!({"run": 1, "step": 0, "total": 2})
+                );
+                Some(Vec::new())
+            },
+        )
+        .await;
+        assert_eq!(saved, CalibrationOutcome::Succeeded);
+        let failed = run_staged_batch(
+            &calibration,
+            &active,
+            std::pin::pin!(preempt.notified()),
+            &receipts,
+            2,
+            || true,
+            async { None },
+        )
+        .await;
+        assert_eq!(failed, CalibrationOutcome::Failed);
+        let preempted = run_staged_batch(
+            &calibration,
+            &active,
+            std::pin::pin!(preempt.notified()),
+            &receipts,
+            2,
+            || true,
+            async {
+                preempt.notify_waiters();
+                std::future::pending().await
+            },
+        )
+        .await;
+        assert_eq!(preempted, CalibrationOutcome::Cancelled);
+        let disabled = run_staged_batch(
+            &calibration,
+            &active,
+            std::pin::pin!(preempt.notified()),
+            &receipts,
+            2,
+            || false,
+            async { Some(Vec::new()) },
+        )
+        .await;
+        assert_eq!(disabled, CalibrationOutcome::Cancelled);
+
+        let (progress, last) = calibration.snapshot();
+        assert!(progress.is_none());
+        assert_eq!(
+            serde_json::to_value(last).unwrap(),
+            json!({"run": 4, "outcome": "cancelled"})
+        );
+    }
+
+    fn idle_supervisor(dir: &Path) -> Arc<Supervisor> {
+        let model_file = dir.join("m.gguf");
+        std::fs::write(&model_file, b"gguf").unwrap();
+        let server_file = dir.join("llama-cpu");
+        std::fs::write(&server_file, b"bin").unwrap();
+        let config = json!({
+            "schema": 1,
+            "backend": "auto",
+            "processing_unit": "auto",
+            "gpu_device": null,
+            "context": null,
+            "memory_mib": 1900,
+            "idle_seconds": 300,
+            "default_model": "lfm3-vl-2b",
+            "models": {
+                "lfm3-vl-2b": {
+                    "path": model_file.to_string_lossy(),
+                    "sha256": policy::file_sha256(&model_file).unwrap(),
+                }
+            },
+            "runtimes": {"cpu": {"server": server_file.to_string_lossy()}},
+            "calibration": [],
+        });
+        Supervisor::new(config, dir, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_admitted_during_the_device_probe_defers_calibration() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = idle_supervisor(dir.path());
+        let _qualification = sup.admit_background().unwrap();
+        let preempt = sup.openvino_preempt.notified();
+        tokio::pin!(preempt);
+        preempt.as_mut().enable();
+        let delayed_probe = tokio::time::sleep(Duration::from_millis(50));
+        let request = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sup.admit().unwrap()
+        };
+        let ((), request) = tokio::join!(delayed_probe, request);
+        assert!(sup.yield_to_foreground(preempt.as_mut()));
+        assert!(
+            sup.calibration_pending
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        drop(request);
+        assert!(!sup.yield_to_foreground(preempt.as_mut()));
+        let outcome = run_staged_batch(
+            &sup.calibration,
+            &sup.calibration_active,
+            preempt,
+            &sup.openvino_receipts,
+            3,
+            || true,
+            async {
+                let _late = sup.admit().unwrap();
+                std::future::pending().await
+            },
+        )
+        .await;
+        assert_eq!(outcome, CalibrationOutcome::Cancelled);
+        assert_eq!(
+            sup.calibration.snapshot().1.map(|last| last.outcome),
+            Some(CalibrationOutcome::Cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_never_preempts_calibration() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = idle_supervisor(dir.path());
+        let _calibration = sup.admit_background().unwrap();
+        let _foreground = sup.admit().unwrap();
+        let preempt = sup.openvino_preempt.notified();
+        tokio::pin!(preempt);
+        preempt.as_mut().enable();
+        assert!(sup.admit().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), preempt)
+                .await
+                .is_err()
+        );
+    }
 }
 
 async fn run_staged_batch<E, Fut>(
-    calibration: &Mutex<Option<CalibrationProgress>>,
+    calibration: &Calibration,
     calibration_active: &std::sync::atomic::AtomicBool,
-    preempt: &tokio::sync::Notify,
+    mut preempt: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
     receipts: &Mutex<Receipts>,
     total: u64,
     is_enabled: E,
     run_phases: Fut,
-) -> bool
+) -> CalibrationOutcome
 where
     E: Fn() -> bool,
     Fut: std::future::Future<Output = Option<Vec<Receipt>>>,
 {
-    // Pin and enable the waiter BEFORE advertising calibration_active so a
+    // Enable the waiter before advertising calibration_active so a
     // concurrent notify_waiters() can neither be missed nor leak a permit.
-    let preempt_fut = preempt.notified();
-    tokio::pin!(preempt_fut);
-    preempt_fut.as_mut().enable();
+    preempt.as_mut().enable();
     calibration_active.store(true, std::sync::atomic::Ordering::Release);
-    let _guard = CalibrationGuard(calibration);
-    *calibration.lock().unwrap() = Some(CalibrationProgress { step: 0, total });
+    let mut guard = CalibrationGuard {
+        calibration,
+        run: calibration.begin(total),
+        outcome: CalibrationOutcome::Cancelled,
+    };
     let staged = tokio::select! {
         biased;
-        () = &mut preempt_fut => None,
-        result = run_phases => result.filter(|_| is_enabled()),
+        () = preempt => None,
+        result = run_phases => Some(result),
     };
     calibration_active.store(false, std::sync::atomic::Ordering::Release);
-    if let Some(batch) = staged
-        && is_enabled()
-    {
-        receipts.lock().unwrap().save_batch(batch);
-        true
-    } else {
-        false
-    }
+    guard.outcome = match staged {
+        None => CalibrationOutcome::Cancelled,
+        Some(_) if !is_enabled() => CalibrationOutcome::Cancelled,
+        Some(None) => CalibrationOutcome::Failed,
+        Some(Some(batch)) => {
+            receipts.lock().unwrap().save_batch(batch);
+            CalibrationOutcome::Succeeded
+        }
+    };
+    guard.outcome
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WatchKind {
     Config,
+    /// The folder that receives the OpenVINO runtime folder when it is installed.
+    RuntimeParent,
+    /// The OpenVINO runtime folder, whose files change when it is installed or updated.
+    Runtime,
 }
 
 #[derive(Default)]
 struct DrainOutcome {
     saw_disable: bool,
     wake_monitor: bool,
+    // The runtime folder appeared, vanished or moved, so its watch must follow the current folder.
+    rearm_runtime: bool,
 }
 
-fn classify_watch_event(kind: WatchKind, mask: u32, name: &str, out: &mut DrainOutcome) {
+/// The closest existing folder above `path` and the name below it on the way
+/// to `path`. Watching it notices `path` arriving even when its parent folders
+/// are created later.
+fn nearest_existing_ancestor(path: &Path) -> Option<(PathBuf, String)> {
+    path.ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.is_dir())
+        .and_then(|ancestor| {
+            let next = path.strip_prefix(ancestor).ok()?.components().next()?;
+            Some((
+                ancestor.to_path_buf(),
+                next.as_os_str().to_string_lossy().into_owned(),
+            ))
+        })
+}
+
+/// Sorts one inotify event; `runtime` is the name, inside the watched
+/// ancestor, of the next folder on the way to the runtime.
+fn classify_watch_event(
+    kind: WatchKind,
+    mask: u32,
+    name: &str,
+    runtime: &str,
+    out: &mut DrainOutcome,
+) {
+    const ARRIVED: u32 = libc::IN_CREATE | libc::IN_MOVED_TO;
+    const LEFT: u32 = libc::IN_DELETE | libc::IN_MOVED_FROM;
+    const RUNTIME_GONE: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED;
     match kind {
+        // A device probe needs the runtime, which can be installed after the
+        // service starts or removed while a calibration request is pending.
+        WatchKind::RuntimeParent => {
+            if (name == runtime && mask & (ARRIVED | LEFT) != 0) || mask & RUNTIME_GONE != 0 {
+                out.rearm_runtime = true;
+                out.wake_monitor = true;
+            }
+        }
+        WatchKind::Runtime => {
+            if mask & RUNTIME_GONE != 0 {
+                out.rearm_runtime = true;
+                out.wake_monitor = true;
+            }
+            if mask & (ARRIVED | LEFT | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB) != 0 {
+                out.wake_monitor = true;
+            }
+        }
         WatchKind::Config => {
             if name == "local-ai-disabled" {
                 if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
@@ -2262,12 +2687,16 @@ fn classify_watch_event(kind: WatchKind, mask: u32, name: &str, out: &mut DrainO
     }
 }
 
-#[allow(unsafe_code, reason = "Linux syscall ABI (inotify_init1, inotify_add_watch, read).")]
+#[allow(
+    unsafe_code,
+    reason = "Linux syscall ABI (inotify_init1, inotify_add_watch, inotify_rm_watch, read)."
+)]
 async fn watch_acceleration_changes(
     notify: Arc<tokio::sync::Notify>,
     preempt: Arc<tokio::sync::Notify>,
     calibration_active: Arc<std::sync::atomic::AtomicBool>,
-    _worker_dir: PathBuf,
+    worker_dir: PathBuf,
+    ready: tokio::sync::oneshot::Sender<()>,
 ) {
     use std::collections::HashMap;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -2297,8 +2726,59 @@ async fn watch_acceleration_changes(
             }
         }
     };
+    let watch = |raw_fd: i32,
+                 path: &Path,
+                 mask: u32,
+                 kind: WatchKind,
+                 watches: &mut HashMap<i32, WatchKind>| {
+        if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            let wd = unsafe { libc::inotify_add_watch(raw_fd, cpath.as_ptr(), mask) };
+            if wd >= 0 {
+                watches.insert(wd, kind);
+            }
+        }
+    };
+    let runtime_mask = libc::IN_CREATE
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_ATTRIB
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    let ancestor_mask = libc::IN_CREATE
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    // Watches the runtime folder, or the closest folder above it that exists,
+    // and returns the name of the next folder on the way down.
+    let arm = |raw_fd: i32, watches: &mut HashMap<i32, WatchKind>| -> String {
+        let mut next = String::new();
+        if let Some((ancestor, name)) = nearest_existing_ancestor(&worker_dir) {
+            watch(
+                raw_fd,
+                &ancestor,
+                ancestor_mask,
+                WatchKind::RuntimeParent,
+                watches,
+            );
+            next = name;
+        }
+        watch(
+            raw_fd,
+            &worker_dir,
+            runtime_mask,
+            WatchKind::Runtime,
+            watches,
+        );
+        next
+    };
     let mut watches = HashMap::new();
     register(async_fd.get_ref().as_raw_fd(), &mut watches);
+    let mut runtime_name = arm(async_fd.get_ref().as_raw_fd(), &mut watches);
+    let _ = ready.send(());
     let mut buf = [0u8; 4096];
     let header_size = std::mem::size_of::<libc::inotify_event>();
     loop {
@@ -2334,12 +2814,24 @@ async fn watch_acceleration_changes(
                     ""
                 };
                 if let Some(kind) = watches.get(&ev.wd).copied() {
-                    classify_watch_event(kind, ev.mask, name, &mut outcome);
+                    classify_watch_event(kind, ev.mask, name, &runtime_name, &mut outcome);
                 }
                 offset += header_size + name_len;
             }
         }
         guard.clear_ready();
+        if outcome.rearm_runtime {
+            let raw_fd = async_fd.get_ref().as_raw_fd();
+            watches.retain(|&wd, kind| {
+                if *kind == WatchKind::Config {
+                    return true;
+                }
+                // SAFETY: `wd` was returned by inotify_add_watch on `raw_fd`.
+                unsafe { libc::inotify_rm_watch(raw_fd, wd) };
+                false
+            });
+            runtime_name = arm(raw_fd, &mut watches);
+        }
         if outcome.saw_disable && calibration_active.load(std::sync::atomic::Ordering::Acquire) {
             preempt.notify_waiters();
         }

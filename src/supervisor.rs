@@ -150,7 +150,7 @@ pub struct Supervisor {
     auto_vulkan: Mutex<auto_vulkan::Store>,
     openvino_devices: std::sync::RwLock<Option<openvino::DeviceProbe>>,
     openvino_probe: Mutex<openvino::ProbeTracker>,
-    calibration: Mutex<Option<openvino::CalibrationProgress>>,
+    calibration: openvino::Calibration,
     calibration_active: Arc<std::sync::atomic::AtomicBool>,
     calibration_pending: std::sync::atomic::AtomicBool,
     calibration_manual: std::sync::atomic::AtomicBool,
@@ -362,7 +362,7 @@ impl Supervisor {
             auto_vulkan: Mutex::default(),
             openvino_devices: std::sync::RwLock::new(None),
             openvino_probe: Mutex::default(),
-            calibration: Mutex::new(None),
+            calibration: openvino::Calibration::default(),
             calibration_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             calibration_pending: std::sync::atomic::AtomicBool::new(false),
             calibration_manual: std::sync::atomic::AtomicBool::new(false),
@@ -743,8 +743,10 @@ impl Supervisor {
     }
 
     fn admit(&self) -> Result<Job<'_>, ()> {
-        self.openvino_preempt.notify_waiters();
+        // Calibration rechecks the job count after re-arming its waiter, so
+        // count the job before signalling. A refused request never preempts.
         let mut job = self.admit_with_budget(None)?;
+        self.openvino_preempt.notify_waiters();
         job.qualify_after = true;
         Ok(job)
     }
@@ -1371,7 +1373,7 @@ impl Supervisor {
         let devices = self.openvino_devices(&config);
         let units = self.processing_units(&config);
         let hardware = self.acceleration_status(devices.as_ref());
-        let calibration = self.calibration.lock().unwrap().clone();
+        let (calibration, calibration_last) = self.calibration.snapshot();
         let calibration_available = self.calibration_available(&config);
         let calibration_queued = self
             .calibration_pending
@@ -1381,7 +1383,7 @@ impl Supervisor {
         let s = self.state.lock().unwrap();
         json!({"ready": true, "loaded_model": s.loaded, "backend": s.backend, "installed_runtimes": s.config["runtimes"].as_object().map(|r| r.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
                "gpus": self.gpus.get().map(|gpus| gpus.iter().map(|gpu| json!({"runtime": gpu.runtime, "id": gpu.id, "name": gpu.name, "memory_mib": gpu.memory_mib})).collect::<Vec<_>>()).unwrap_or_default(),
-               "profile": s.profile, "processing_units": units, "acceleration_hardware": hardware, "acceleration_discovery": self.acceleration_discovery(), "calibration": calibration, "calibration_available": calibration_available, "calibration_queued": calibration_queued, "calibration_stale": calibration_stale, "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
+               "profile": s.profile, "processing_units": units, "acceleration_hardware": hardware, "acceleration_discovery": self.acceleration_discovery(), "calibration": calibration, "calibration_last": calibration_last, "calibration_available": calibration_available, "calibration_queued": calibration_queued, "calibration_stale": calibration_stale, "jobs": s.jobs, "worker_cpus": s.hw["worker_cpus"], "peak_worker_rss_mib": s.peak_rss_mib, "peak_driver_ram_mib": s.peak_driver_ram_mib, "failure": s.failure})
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
