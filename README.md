@@ -81,16 +81,22 @@ falls back to `whisper-base`).
 
 ### Optional Qwen3.5 9B
 
-Settings uses the same catalog and progress stream as
-`enzimos-inference-models fetch qwen3.5-9b`. This package-pinned text offer
-is separate from the signed network index. The download checks the byte
-count, SHA-256 and GGUF architecture before registration. Fetching it
-leaves the default unchanged. Select it explicitly in Assistant.
+Settings and `enzimos-inference-models catalog` offer the best fitting
+variant based on the capacity reported by CUDA or Vulkan.
 
-The GPU runtime must report at least 8,192 MiB on CUDA or Vulkan.
-For Vulkan the service also checks for dedicated graphics memory of at
-least 8,192 MiB or unified graphics with at least 14 GiB of visible RAM
+| GPU memory | Download | Context checkpoints |
+| --- | --- | --- |
+| 8,192 MiB or more | `enzimos-inference-models fetch qwen3.5-9b` (Q4_K_M) | Disabled |
+| 6,144–8,191 MiB | `enzimos-inference-models fetch qwen3.5-9b-iq2-m` (UD-IQ2_M) | Runtime default |
+
+For Vulkan the service also checks for the corresponding dedicated
+memory or unified graphics with at least 14 GiB of visible RAM
 (to allow for firmware reservations on a 16 GB computer).
+The package pins both text offers separately from the signed network
+index. Each download checks the byte count, SHA-256 and GGUF architecture
+before registration. Downloading leaves the default unchanged. Select
+the model explicitly in Assistant.
+
 The GPU profile uses one 65,536-token slot, all layers offloaded, a
 512-token batch, 256-token microbatch, flash attention, Q8_0 keys and
 values, and the GGUF's Jinja tool template. Smaller context preferences

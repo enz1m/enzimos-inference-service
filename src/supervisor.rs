@@ -589,7 +589,8 @@ impl Supervisor {
         {
             return Err(unavailable("model file changed since it was verified"));
         }
-        let large = policy::is_qwen(&config, model);
+        let variant = policy::qwen_profile(&config, model);
+        let large = variant.is_some();
         if large
             && (memory_constrained
                 || policy::memory_mib(&config) != policy::default_memory_mib() as f64
@@ -599,7 +600,7 @@ impl Supervisor {
                 "Qwen3.5 9B exceeds the configured worker memory limit",
             ));
         }
-        if large
+        if let Some(variant) = variant
             && runtime.is_none()
             && config["backend"].as_str().unwrap_or("auto") == "auto"
             && config["processing_unit"] != "cpu"
@@ -617,7 +618,7 @@ impl Supervisor {
             {
                 config["backend"] = json!(device.runtime);
                 config["gpu_device"] = json!(device.id);
-                if device.memory_mib < 8192 {
+                if device.memory_mib < variant.gpu_mib {
                     config["context"] = json!(policy::context_for_model(&config, model).min(8192));
                 }
             }

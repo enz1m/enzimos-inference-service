@@ -644,7 +644,7 @@ fn fetch(
         }
         return Ok(format!("added {id}"));
     }
-    let offers = if id == catalog::QWEN_ID {
+    let offers = if catalog::package_offer(id) {
         let mut offers = Vec::new();
         catalog::include_optional(&mut offers, config);
         offers

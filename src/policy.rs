@@ -21,8 +21,11 @@ pub const MAX_CONTEXT: u64 = 131_072;
 pub(crate) const LARGE_WORKER_MIB: u64 = 9216;
 
 pub(crate) fn is_qwen(config: &Value, model: &str) -> bool {
-    model == crate::models::catalog::QWEN_ID
-        && config["models"][model]["sha256"] == crate::models::catalog::QWEN_SHA
+    qwen_profile(config, model).is_some()
+}
+
+pub(crate) fn qwen_profile(config: &Value, model: &str) -> Option<crate::models::catalog::Variant> {
+    crate::models::catalog::qwen_variant(model, config["models"][model]["sha256"].as_str()?)
 }
 
 pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
@@ -734,6 +737,9 @@ pub fn server_command(
                 .to_string()
         },
     ];
+    if large_gpu && model == crate::models::catalog::QWEN_ID {
+        args.extend([s("--ctx-checkpoints"), s("0")]);
+    }
     if large_gpu || options["load_mode"] == "none" {
         args.extend([s("--load-mode"), s("none")]);
     }
@@ -957,6 +963,12 @@ pub(crate) mod tests {
             assert!(args.windows(2).any(|a| a == pair));
         }
         assert!(args.iter().any(|a| a == "--jinja"));
+        assert!(args.windows(2).any(|a| a == ["--ctx-checkpoints", "0"]));
+        use crate::models::catalog::{IQ_ID, IQ_SHA};
+        config["models"][IQ_ID] = json!({"sha256": IQ_SHA, "path":"small.gguf"});
+        let iq = server_command(&config, IQ_ID, "cuda", Path::new("engine.sock"), None, 2).unwrap();
+        assert!(iq.windows(2).any(|a| a == ["--ctx-size", "65536"]));
+        assert!(!iq.iter().any(|a| a == "--ctx-checkpoints"));
         config["models"][QWEN_ID]["sha256"] = json!("0".repeat(64));
         assert_ne!(context_for_model(&config, QWEN_ID), 65536);
     }

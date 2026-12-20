@@ -165,7 +165,7 @@ impl Offer {
             && match &self.runtime {
                 Runtime::LlamaCpu { architecture } => {
                     // Llama is supported by the baseline runtime before architecture markers.
-                    (self.id == QWEN_ID && self.sha256 == QWEN_SHA)
+                    qwen_variant(&self.id, &self.sha256).is_some()
                         || architecture == "llama"
                         || Path::new(server).parent().is_some_and(|folder| {
                             folder
@@ -376,53 +376,98 @@ pub const QWEN_ID: &str = "qwen3.5-9b";
 pub(crate) const QWEN_SHA: &str =
     "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8";
 
-fn large_model_gpu(gpu: &super::policy::Gpu, machine: &Machine) -> bool {
-    let name = gpu.name.to_ascii_lowercase();
-    matches!(gpu.runtime.as_str(), "vulkan" | "cuda")
-        && gpu.memory_mib >= 8192
-        && !["llvmpipe", "lavapipe", "swiftshader"]
-            .iter()
-            .any(|s| name.contains(s))
-        && (gpu.runtime == "cuda"
-            || machine.gpus.iter().any(|device| {
-                if device.unified {
-                    machine.ram_total_mib >= 14 * 1024
-                } else {
-                    device.vram_total_mib >= 8192
-                }
-            }))
+pub(crate) const IQ_ID: &str = "qwen3.5-9b-iq2-m";
+pub(crate) const IQ_SHA: &str = "a31b6b4c603ddd66b5496ee065c9dd13b2b6de77dce9e5d59609aef8d39868e7";
+
+#[derive(Clone, Copy)]
+pub(crate) struct Variant {
+    id: &'static str,
+    sha: &'static str,
+    quant: &'static str,
+    bytes: u64,
+    pub(crate) gpu_mib: u64,
+    description: &'static str,
 }
 
-/// Adds the package-pinned offer independently of the signed network index.
-pub fn include_optional(offers: &mut Vec<Offer>, config: &Value) {
-    offers.retain(|offer| offer.id != QWEN_ID);
-    if config["models"]
-        .get(QWEN_ID)
-        .is_some_and(|item| item["sha256"] != QWEN_SHA)
-    {
-        return;
-    }
-    if config["models"].get(QWEN_ID).is_none() {
-        let installed = super::fresh_config(Path::new(super::RUNTIMES));
-        let machine = Machine::detect();
-        if !super::policy::list_gpus(&installed).iter().any(|gpu| {
-            config["runtimes"].get(&gpu.runtime).is_some() && large_model_gpu(gpu, &machine)
-        }) {
-            return;
-        }
-    }
-    offers.push(Offer {
-        id: QWEN_ID.into(),
-        title: "Qwen3.5 9B (Q4_K_M)".into(),
-        description: "Larger Assistant model for GPUs with 8 GB or more, including shared memory on 16 GB systems".into(),
-        license: "Apache-2.0".into(),
-        kind: Kind::Text,
-        url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf".into(),
-        sha256: QWEN_SHA.into(),
+const VARIANTS: [Variant; 2] = [
+    Variant {
+        id: QWEN_ID,
+        sha: QWEN_SHA,
+        quant: "Q4_K_M",
         bytes: 5_680_522_464,
-        default: false,
-        runtime: Runtime::LlamaCpu { architecture: "qwen35".into() },
-    });
+        gpu_mib: 8192,
+        description: "Larger Assistant model for GPUs with 8 GB or more, including shared memory on 16 GB systems",
+    },
+    Variant {
+        id: IQ_ID,
+        sha: IQ_SHA,
+        quant: "UD-IQ2_M",
+        bytes: 3_649_365_216,
+        gpu_mib: 6144,
+        description: "Larger Assistant model for GPUs with 6–8 GB of memory",
+    },
+];
+
+/// Whether the package provides the offer instead of the network index.
+pub fn package_offer(id: &str) -> bool {
+    VARIANTS.iter().any(|v| v.id == id)
+}
+
+pub(crate) fn qwen_variant(id: &str, digest: &str) -> Option<Variant> {
+    VARIANTS.into_iter().find(|v| v.id == id && v.sha == digest)
+}
+
+fn gpu_variant(gpu: &super::policy::Gpu, machine: &Machine) -> Option<Variant> {
+    let name = gpu.name.to_ascii_lowercase();
+    if !matches!(gpu.runtime.as_str(), "vulkan" | "cuda")
+        || ["llvmpipe", "lavapipe", "swiftshader"]
+            .iter()
+            .any(|s| name.contains(s))
+    {
+        return None;
+    }
+    VARIANTS.into_iter().find(|v| {
+        gpu.memory_mib >= v.gpu_mib
+            && (gpu.runtime == "cuda"
+                || machine.gpus.iter().any(|device| {
+                    if device.unified {
+                        machine.ram_total_mib >= 14 * 1024
+                    } else {
+                        device.vram_total_mib >= v.gpu_mib
+                    }
+                }))
+    })
+}
+
+/// Adds the best compatible package offer and preserves installed variants.
+pub fn include_optional(offers: &mut Vec<Offer>, config: &Value) {
+    offers.retain(|offer| !package_offer(&offer.id));
+    let installed = super::fresh_config(Path::new(super::RUNTIMES));
+    let machine = Machine::detect();
+    let best = super::policy::list_gpus(&installed)
+        .iter()
+        .filter(|gpu| config["runtimes"].get(&gpu.runtime).is_some())
+        .filter_map(|gpu| gpu_variant(gpu, &machine))
+        .max_by_key(|v| v.gpu_mib);
+    for v in VARIANTS {
+        match config["models"].get(v.id) {
+            Some(item) if item["sha256"] != v.sha => continue,
+            None if best.is_none_or(|pick| pick.id != v.id) => continue,
+            _ => {}
+        }
+        offers.push(Offer {
+            id: v.id.into(),
+            title: format!("Qwen3.5 9B ({})", v.quant),
+            description: v.description.into(),
+            license: "Apache-2.0".into(),
+            kind: Kind::Text,
+            url: format!("https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-{}.gguf", v.quant),
+            sha256: v.sha.into(),
+            bytes: v.bytes,
+            default: false,
+            runtime: Runtime::LlamaCpu { architecture: "qwen35".into() },
+        });
+    }
 }
 
 #[cfg(test)]
@@ -448,18 +493,22 @@ mod tests {
             name: "Intel Graphics".into(),
             memory_mib: 8192,
         };
-        assert!(large_model_gpu(&gpu, &machine));
+        assert_eq!(gpu_variant(&gpu, &machine).unwrap().id, QWEN_ID);
         machine.ram_total_mib = 12 * 1024;
-        assert!(!large_model_gpu(&gpu, &machine));
+        assert!(gpu_variant(&gpu, &machine).is_none());
         machine.gpus[0].unified = false;
         machine.gpus[0].vram_total_mib = 8192;
-        assert!(large_model_gpu(&gpu, &machine));
+        assert_eq!(gpu_variant(&gpu, &machine).unwrap().id, QWEN_ID);
         gpu.name = "llvmpipe".into();
-        assert!(!large_model_gpu(&gpu, &machine));
+        assert!(gpu_variant(&gpu, &machine).is_none());
         gpu.name = "GPU".into();
         gpu.runtime = "cuda".into();
-        assert!(large_model_gpu(&gpu, &machine));
-        gpu.memory_mib = 8191;
-        assert!(!large_model_gpu(&gpu, &machine));
+        assert_eq!(gpu_variant(&gpu, &machine).unwrap().id, QWEN_ID);
+        for mib in [6144, 8191] {
+            gpu.memory_mib = mib;
+            assert_eq!(gpu_variant(&gpu, &machine).unwrap().id, IQ_ID);
+        }
+        gpu.memory_mib = 6143;
+        assert!(gpu_variant(&gpu, &machine).is_none());
     }
 }
