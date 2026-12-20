@@ -79,6 +79,29 @@ Installed models remain available when an offer disappears from the catalog.
 and dictation uses it. Removing the model removes the choice (dictation then
 falls back to `whisper-base`).
 
+### Optional Qwen3.5 9B
+
+Settings uses the same catalog and progress stream as
+`enzimos-inference-models fetch qwen3.5-9b`. This package-pinned text offer
+is separate from the signed network index. The download checks the byte
+count, SHA-256 and GGUF architecture before registration. Fetching it
+leaves the default unchanged. Select it explicitly in Assistant.
+
+The GPU runtime must report at least 8,192 MiB on CUDA or Vulkan.
+For Vulkan the service also checks for dedicated graphics memory of at
+least 8,192 MiB or unified graphics with at least 14 GiB of visible RAM
+(to allow for firmware reservations on a 16 GB computer).
+The GPU profile uses one 65,536-token slot, all layers offloaded, a
+512-token batch, 256-token microbatch, flash attention, Q8_0 keys and
+values, and the GGUF's Jinja tool template. Smaller context preferences
+are respected. A failed GPU load retries at 8,192 tokens before CPU
+fallback. The CPU profile uses at most 8,192 tokens.
+
+While this model runs, the automatic worker allowance is 9,216 MiB.
+The automatic AI slice cap follows it within the machine's safe maximum.
+An explicit AI slice cap remains in force. A custom lower worker budget
+can prevent the model from loading. Unloading restores the normal limits.
+
 ## Account setup
 
 Welcome and Settings start the `enzimos-ai-setup` user unit when the account

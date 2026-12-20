@@ -479,7 +479,10 @@ fn main() -> ExitCode {
                 let _ = refresh_catalog_on_browse(state);
             }
             let mut out = std::io::stdout();
-            let offers = catalog.offers(&cache).unwrap_or_default();
+            let mut offers = catalog.offers(&cache).unwrap_or_default();
+            if !fixture {
+                catalog::include_optional(&mut offers, &config);
+            }
             for offer in &offers {
                 let (bundled_or_downloaded, streaming_removable) =
                     streaming::status(&streaming_store, &offer.id);
@@ -641,7 +644,13 @@ fn fetch(
         }
         return Ok(format!("added {id}"));
     }
-    let offers = catalog.offers(cache)?;
+    let offers = if id == catalog::QWEN_ID {
+        let mut offers = Vec::new();
+        catalog::include_optional(&mut offers, config);
+        offers
+    } else {
+        catalog.offers(cache)?
+    };
     let offer = offers
         .iter()
         .find(|offer| offer.id == id)

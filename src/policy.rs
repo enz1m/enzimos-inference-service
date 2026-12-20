@@ -18,7 +18,17 @@ pub fn context(config: &Value) -> u64 {
 pub const MIN_CONTEXT: u64 = 4096;
 pub const MAX_CONTEXT: u64 = 131_072;
 
+pub(crate) const LARGE_WORKER_MIB: u64 = 9216;
+
+pub(crate) fn is_qwen(config: &Value, model: &str) -> bool {
+    model == crate::models::catalog::QWEN_ID
+        && config["models"][model]["sha256"] == crate::models::catalog::QWEN_SHA
+}
+
 pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
+    if is_qwen(config, model) {
+        return get_u64(config, "context", 65536).min(65536);
+    }
     let chosen = config["context"].as_u64().unwrap_or_else(|| {
         let budget = memory_mib(config);
         match (config["models"][model]["architecture"].as_str(), model) {
@@ -463,7 +473,9 @@ pub(crate) fn valid_text_default(config: &Value, default: &Value) -> bool {
         return false;
     };
     match default {
-        Value::Null => !models.keys().any(|id| kind(config, id) == "llm"),
+        Value::Null => !models
+            .keys()
+            .any(|id| kind(config, id) == "llm" && !is_qwen(config, id)),
         Value::String(id) => models.contains_key(id) && kind(config, id) == "llm",
         _ => false,
     }
@@ -645,10 +657,15 @@ pub fn server_command(
             .cloned()
             .unwrap_or(json!({}))
     });
-    let cache = options
-        .get("cache_type")
-        .and_then(Value::as_str)
-        .unwrap_or("q8_0");
+    let large_gpu = is_qwen(config, model) && backend != "cpu";
+    let cache = if large_gpu {
+        "q8_0"
+    } else {
+        options
+            .get("cache_type")
+            .and_then(Value::as_str)
+            .unwrap_or("q8_0")
+    };
     if !["f16", "q8_0"].contains(&cache) {
         return Err("unqualified KV cache type".into());
     }
@@ -676,9 +693,11 @@ pub fn server_command(
         s("--poll-batch"),
         s("0"),
         s("--batch-size"),
-        s("256"),
+        s(if large_gpu { "512" } else { "256" }),
         s("--ubatch-size"),
-        if options["ubatch_size"] == 32 {
+        if large_gpu {
+            s("256")
+        } else if options["ubatch_size"] == 32 {
             s("32")
         } else {
             s("128")
@@ -705,6 +724,8 @@ pub fn server_command(
         s("--n-gpu-layers"),
         if backend == "cpu" {
             s("0")
+        } else if large_gpu {
+            s("99")
         } else {
             runtime
                 .get("gpu_layers")
@@ -713,7 +734,7 @@ pub fn server_command(
                 .to_string()
         },
     ];
-    if options["load_mode"] == "none" {
+    if large_gpu || options["load_mode"] == "none" {
         args.extend([s("--load-mode"), s("none")]);
     }
     if options.get("repack") == Some(&json!(false)) {
@@ -906,6 +927,38 @@ pub(crate) mod tests {
         fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
         json!({"schema": 1, "default_model": "m", "runtimes": {"cpu": {"server": server, "revision": "r1", "artifact_sha256": "a".repeat(64)}},
                "models": {"m": {"path": model, "sha256": file_sha256(&model).unwrap()}}})
+    }
+
+    #[test]
+    fn large_profile_is_bound_to_the_catalog_digest() {
+        use crate::models::catalog::{QWEN_ID, QWEN_SHA};
+        let mut config = json!({"models": {}, "runtimes": {"vulkan": {"server": "server"}}});
+        config["models"][QWEN_ID] = json!({"sha256": QWEN_SHA, "path":"weights.gguf"});
+        assert!(valid_text_default(&config, &Value::Null));
+        let args = server_command(
+            &config,
+            QWEN_ID,
+            "vulkan",
+            Path::new("engine.sock"),
+            None,
+            2,
+        )
+        .unwrap();
+        for pair in [
+            ["--ctx-size", "65536"],
+            ["--parallel", "1"],
+            ["--batch-size", "512"],
+            ["--ubatch-size", "256"],
+            ["--flash-attn", "on"],
+            ["--n-gpu-layers", "99"],
+            ["--cache-type-k", "q8_0"],
+            ["--cache-type-v", "q8_0"],
+        ] {
+            assert!(args.windows(2).any(|a| a == pair));
+        }
+        assert!(args.iter().any(|a| a == "--jinja"));
+        config["models"][QWEN_ID]["sha256"] = json!("0".repeat(64));
+        assert_ne!(context_for_model(&config, QWEN_ID), 65536);
     }
 
     #[test]

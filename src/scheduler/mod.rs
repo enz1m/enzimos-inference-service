@@ -1131,6 +1131,14 @@ impl Scheduler {
         v
     }
 
+    fn active_policy(&self) -> memory_policy::Stored {
+        let mut policy = lock(&self.inner).policy.stored.clone();
+        if policy.cap_mib.is_none() && self.legacy().is_some_and(|s| lock(&s.state).large_worker) {
+            policy.cap_mib = Some(crate::policy::LARGE_WORKER_MIB);
+        }
+        policy
+    }
+
     /// Applies the effective cap to the AI slice (or our unit when it is not
     /// in one) as runtime properties: `MemoryHigh = cap`,
     /// `MemoryMax = cap + 12.5%`. Re-applied at every start, so the stored
@@ -1139,10 +1147,7 @@ impl Scheduler {
         if !self.cfg.apply_cap {
             return;
         }
-        let cap = {
-            let inner = lock(&self.inner);
-            inner.policy.stored.effective(&self.ram_machine()).cap_mib
-        };
+        let cap = self.active_policy().effective(&self.ram_machine()).cap_mib;
         let Some(unit) = self.service_cgroup().and_then(|p| cap_unit(&p)) else {
             eprintln!("inference: no unit to apply the AI memory cap to");
             return;
@@ -1207,5 +1212,4 @@ mod tests {
         assert_eq!(worker_limit_mib(900, model, 2400), 1350);
         assert_eq!(worker_limit_mib(900, model, 1024), 1024);
     }
-
 }

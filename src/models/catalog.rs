@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Verified offers for new downloads. The installed registry is independent of this cache.
 
+use crate::scheduler::memory_policy::Machine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -164,7 +165,8 @@ impl Offer {
             && match &self.runtime {
                 Runtime::LlamaCpu { architecture } => {
                     // Llama is supported by the baseline runtime before architecture markers.
-                    architecture == "llama"
+                    (self.id == QWEN_ID && self.sha256 == QWEN_SHA)
+                        || architecture == "llama"
                         || Path::new(server).parent().is_some_and(|folder| {
                             folder
                                 .join("supported-architectures")
@@ -367,4 +369,97 @@ pub fn curl() -> Command {
         ])
         .stdin(Stdio::null());
     command
+}
+
+/// The optional large Assistant model.
+pub const QWEN_ID: &str = "qwen3.5-9b";
+pub(crate) const QWEN_SHA: &str =
+    "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8";
+
+fn large_model_gpu(gpu: &super::policy::Gpu, machine: &Machine) -> bool {
+    let name = gpu.name.to_ascii_lowercase();
+    matches!(gpu.runtime.as_str(), "vulkan" | "cuda")
+        && gpu.memory_mib >= 8192
+        && !["llvmpipe", "lavapipe", "swiftshader"]
+            .iter()
+            .any(|s| name.contains(s))
+        && (gpu.runtime == "cuda"
+            || machine.gpus.iter().any(|device| {
+                if device.unified {
+                    machine.ram_total_mib >= 14 * 1024
+                } else {
+                    device.vram_total_mib >= 8192
+                }
+            }))
+}
+
+/// Adds the package-pinned offer independently of the signed network index.
+pub fn include_optional(offers: &mut Vec<Offer>, config: &Value) {
+    offers.retain(|offer| offer.id != QWEN_ID);
+    if config["models"]
+        .get(QWEN_ID)
+        .is_some_and(|item| item["sha256"] != QWEN_SHA)
+    {
+        return;
+    }
+    if config["models"].get(QWEN_ID).is_none() {
+        let installed = super::fresh_config(Path::new(super::RUNTIMES));
+        let machine = Machine::detect();
+        if !super::policy::list_gpus(&installed).iter().any(|gpu| {
+            config["runtimes"].get(&gpu.runtime).is_some() && large_model_gpu(gpu, &machine)
+        }) {
+            return;
+        }
+    }
+    offers.push(Offer {
+        id: QWEN_ID.into(),
+        title: "Qwen3.5 9B (Q4_K_M)".into(),
+        description: "Larger Assistant model for GPUs with 8 GB or more, including shared memory on 16 GB systems".into(),
+        license: "Apache-2.0".into(),
+        kind: Kind::Text,
+        url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf".into(),
+        sha256: QWEN_SHA.into(),
+        bytes: 5_680_522_464,
+        default: false,
+        runtime: Runtime::LlamaCpu { architecture: "qwen35".into() },
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{policy::Gpu, scheduler::memory_policy};
+
+    #[test]
+    fn large_model_needs_a_hardware_runtime_and_enough_memory() {
+        let mut machine = Machine {
+            ram_total_mib: 15 * 1024,
+            ram_available_mib: 10 * 1024,
+            gpus: vec![memory_policy::Gpu {
+                name: "xe".into(),
+                unified: true,
+                vram_total_mib: 0,
+                vram_used_mib: 0,
+            }],
+        };
+        let mut gpu = Gpu {
+            runtime: "vulkan".into(),
+            id: "Vulkan0".into(),
+            name: "Intel Graphics".into(),
+            memory_mib: 8192,
+        };
+        assert!(large_model_gpu(&gpu, &machine));
+        machine.ram_total_mib = 12 * 1024;
+        assert!(!large_model_gpu(&gpu, &machine));
+        machine.gpus[0].unified = false;
+        machine.gpus[0].vram_total_mib = 8192;
+        assert!(large_model_gpu(&gpu, &machine));
+        gpu.name = "llvmpipe".into();
+        assert!(!large_model_gpu(&gpu, &machine));
+        gpu.name = "GPU".into();
+        gpu.runtime = "cuda".into();
+        assert!(large_model_gpu(&gpu, &machine));
+        gpu.memory_mib = 8191;
+        assert!(!large_model_gpu(&gpu, &machine));
+    }
 }

@@ -453,11 +453,8 @@ impl Scheduler {
 
     fn memory_policy(&self) -> Value {
         let machine = self.machine();
-        let inner = lock(&self.inner);
-        inner
-            .policy
-            .stored
-            .describe(&machine, self.used_mib(&inner))
+        let policy = self.active_policy();
+        policy.describe(&machine, self.used_mib(&lock(&self.inner)))
     }
 
     async fn set_memory_policy(&self, args: &Map<String, Value>) -> Result<Value, Failure> {
@@ -469,9 +466,9 @@ impl Scheduler {
         let machine = self.machine();
         let cap_changed = {
             let mut inner = lock(&self.inner);
-            let before = inner.policy.stored.effective(&machine).cap_mib;
+            let before = inner.policy.stored.cap_mib;
             let next = inner.policy.stored.change(changes, revision, &machine)?;
-            let after = next.effective(&machine).cap_mib;
+            let after = next.cap_mib;
             inner
                 .policy
                 .replace(next)

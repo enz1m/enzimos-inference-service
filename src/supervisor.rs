@@ -70,12 +70,16 @@ pub struct State {
     pub loaded: Option<String>,
     pub backend: Option<String>,
     pub profile: Value,
+    pub(crate) large_worker: bool,
     app_text_memory_mib: Option<u64>,
 }
 
 impl State {
     /// RAM ceiling for the worker currently using the engine.
     pub fn worker_memory_mib(&self) -> f64 {
+        if self.large_worker && self.app_text_memory_mib.is_none() {
+            return policy::LARGE_WORKER_MIB as f64;
+        }
         self.app_text_memory_mib
             .map_or_else(|| policy::memory_mib(&self.config), |mib| mib as f64)
     }
@@ -348,6 +352,7 @@ impl Supervisor {
                 loaded: None,
                 backend: None,
                 profile: Value::Null,
+                large_worker: false,
                 app_text_memory_mib: None,
             }),
             engine: tokio::sync::Mutex::new(Engine::default()),
@@ -430,9 +435,19 @@ impl Supervisor {
                 let _ = child.kill().await;
             }
         }
+        self.set_large_worker(false).await;
         engine.openvino_leaf = None;
         engine.openvino_cache = None;
         let _ = std::fs::remove_file(self.engine_socket());
+    }
+
+    async fn set_large_worker(&self, active: bool) {
+        if std::mem::replace(&mut self.state.lock().unwrap().large_worker, active) != active {
+            let scheduler = self.idle_policy.lock().unwrap().upgrade();
+            if let Some(scheduler) = scheduler {
+                scheduler.apply_cap().await;
+            }
+        }
     }
 
     async fn healthy(&self) -> bool {
@@ -574,7 +589,40 @@ impl Supervisor {
         {
             return Err(unavailable("model file changed since it was verified"));
         }
-        let saved = if runtime.is_none() && qualify {
+        let large = policy::is_qwen(&config, model);
+        if large
+            && (memory_constrained
+                || policy::memory_mib(&config) != policy::default_memory_mib() as f64
+                || self.base["memory_mib"].is_number())
+        {
+            return Err(unavailable(
+                "Qwen3.5 9B exceeds the configured worker memory limit",
+            ));
+        }
+        if large
+            && runtime.is_none()
+            && config["backend"].as_str().unwrap_or("auto") == "auto"
+            && config["processing_unit"] != "cpu"
+        {
+            let devices = self
+                .gpus
+                .get()
+                .cloned()
+                .unwrap_or_else(|| policy::list_gpus(&config));
+            if let Some(device) = devices
+                .iter()
+                .filter(|gpu| matches!(gpu.runtime.as_str(), "vulkan" | "cuda"))
+                .filter(|gpu| config["gpu_device"].as_str().is_none_or(|id| id == gpu.id))
+                .max_by_key(|gpu| gpu.memory_mib)
+            {
+                config["backend"] = json!(device.runtime);
+                config["gpu_device"] = json!(device.id);
+                if device.memory_mib < 8192 {
+                    config["context"] = json!(policy::context_for_model(&config, model).min(8192));
+                }
+            }
+        }
+        let saved = if !large && runtime.is_none() && qualify {
             self.openvino_baseline_winner(&config, model, has_image)
         } else {
             None
@@ -585,7 +633,7 @@ impl Supervisor {
             plan["repack"] = json!(false);
             plan["calibrated"] = json!(false);
         }
-        if auto_uncalibrated {
+        if auto_uncalibrated && !large {
             let mut cpu_plan = Self::cpu_execution_plan(&config, model, &hw)?;
             if memory_constrained && cpu_plan["repack"] != false {
                 cpu_plan["repack"] = json!(false);
@@ -620,12 +668,31 @@ impl Supervisor {
                 profile["repack"] = json!(false);
                 profile["calibrated"] = json!(false);
             }
-            match self
-                .launch_text(engine, model, &config, &profile, None)
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) => load_error = Some(error),
+            let contexts = if large {
+                qwen_contexts(policy::context_for_model(&config, model), &backend)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            } else {
+                vec![None]
+            };
+            for size in contexts {
+                if let Some(size) = size {
+                    config["context"] = json!(size);
+                    profile["context"] = json!(size);
+                    profile["repack"] = json!(false);
+                    self.set_large_worker(true).await;
+                }
+                match self
+                    .launch_text(engine, model, &config, &profile, None)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        self.set_large_worker(false).await;
+                        load_error = Some(error);
+                    }
+                }
             }
         }
         Err(load_error.unwrap_or_else(|| unavailable("runtime unavailable")))
@@ -1683,6 +1750,13 @@ fn live_profile_matches_winner(
     true
 }
 
+fn qwen_contexts(context: u64, backend: &str) -> Vec<u64> {
+    match (backend, context) {
+        ("cpu", _) | (_, ..=8192) => vec![context.min(8192)],
+        _ => vec![context, 8192],
+    }
+}
+
 fn resolve_launch_plan(
     config: &mut Value,
     model: &str,
@@ -1727,6 +1801,13 @@ fn resolve_launch_plan(
 #[cfg(test)]
 mod launch_plan_tests {
     use super::*;
+
+    #[test]
+    fn large_model_retries_compactly_and_respects_smaller_requests() {
+        assert_eq!(qwen_contexts(65536, "vulkan"), [65536, 8192]);
+        assert_eq!(qwen_contexts(65536, "cpu"), [8192]);
+        assert_eq!(qwen_contexts(4096, "cuda"), [4096]);
+    }
 
     fn sample_config() -> (Value, Value) {
         let config = json!({

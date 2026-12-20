@@ -406,7 +406,7 @@ pub enum Keep<'a> {
 
 /// Adds the model at `source` to `config`, kept as `keep` says; `id` names
 /// it (else its own name does), `default` makes a text model the default
-/// (the first one always is). Returns its alias.
+/// (the first general-purpose model is selected automatically). Returns its alias.
 ///
 /// # Errors
 /// The file is no model, its digest is not `expected`, it cannot be kept,
@@ -490,7 +490,7 @@ pub fn add(
     let has_default = next["default_model"]
         .as_str()
         .is_some_and(|m| next["models"].get(m).is_some());
-    if identity.kind == "llm" && (default || !has_default) {
+    if identity.kind == "llm" && (default || (!has_default && !policy::is_qwen(&next, &alias))) {
         next["default_model"] = json!(alias);
     }
     if identity.kind == "speech" && default {
@@ -751,7 +751,7 @@ pub fn remove(config: &mut Value, id: &str) -> Result<(), String> {
             .as_object()
             .into_iter()
             .flatten()
-            .find(|(name, _)| policy::kind(&next, name) == "llm")
+            .find(|(name, _)| !policy::is_qwen(&next, name) && policy::kind(&next, name) == "llm")
             .map(|(name, _)| name.clone());
         next["default_model"] = other.map_or(Value::Null, Value::from);
     }
