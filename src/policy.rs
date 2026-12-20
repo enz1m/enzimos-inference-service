@@ -20,17 +20,41 @@ pub const MAX_CONTEXT: u64 = 131_072;
 
 pub(crate) const LARGE_WORKER_MIB: u64 = 9216;
 
-pub(crate) fn is_qwen(config: &Value, model: &str) -> bool {
-    qwen_profile(config, model).is_some()
+pub(crate) fn is_optional(config: &Value, model: &str) -> bool {
+    optional_profile(config, model).is_some()
 }
 
-pub(crate) fn qwen_profile(config: &Value, model: &str) -> Option<crate::models::catalog::Variant> {
-    crate::models::catalog::qwen_variant(model, config["models"][model]["sha256"].as_str()?)
+pub(crate) fn optional_profile(
+    config: &Value,
+    model: &str,
+) -> Option<crate::models::catalog::Variant> {
+    crate::models::catalog::optional_variant(model, config["models"][model]["sha256"].as_str()?)
 }
 
-pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
-    if is_qwen(config, model) {
-        return get_u64(config, "context", 65536).min(65536);
+fn gpu_context_ceiling(variant: crate::models::catalog::Variant, machine: &crate::scheduler::memory_policy::Machine) -> u64 {
+    let has_discrete = machine
+        .gpus
+        .iter()
+        .any(|g| !g.unified && g.vram_total_mib >= variant.gpu_mib);
+    if !has_discrete && machine.ram_total_mib > 0 && machine.ram_total_mib < 12 * 1024 {
+        let unified_cap = if variant.bytes > 2_000_000_000 {
+            16_384
+        } else {
+            32_768
+        };
+        return variant.gpu_context.min(unified_cap);
+    }
+    variant.gpu_context
+}
+
+pub(crate) fn context_for_model_on_backend(config: &Value, model: &str, backend: &str) -> u64 {
+    if let Some(variant) = optional_profile(config, model) {
+        if backend == "cpu" {
+            return get_u64(config, "context", 8192).min(8192);
+        }
+        let machine = crate::scheduler::memory_policy::Machine::detect();
+        let ceiling = gpu_context_ceiling(variant, &machine);
+        return get_u64(config, "context", ceiling).min(ceiling);
     }
     let chosen = config["context"].as_u64().unwrap_or_else(|| {
         let budget = memory_mib(config);
@@ -42,6 +66,70 @@ pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
         }
     });
     model_limits(config, model).map_or(chosen, |limits| chosen.min(limits.max_context))
+}
+
+pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
+    let backend = match config["backend"].as_str() {
+        Some("cpu") => "cpu",
+        Some(other) if other != "auto" => other,
+        _ if config["processing_unit"].as_str() == Some("cpu") => "cpu",
+        _ if BACKENDS
+            .into_iter()
+            .skip(1)
+            .any(|gpu| config["runtimes"].get(gpu).is_some()) =>
+        {
+            "vulkan"
+        }
+        _ => "cpu",
+    };
+    context_for_model_on_backend(config, model, backend)
+}
+
+/// Capabilities detected from a registered text model's GGUF header, cached per file identity.
+pub(crate) fn model_capabilities(
+    config: &Value,
+    model: &str,
+) -> Option<crate::models::GgufCapabilities> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (std::path::PathBuf, u64, i64, i64);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Option<crate::models::GgufCapabilities>>>> =
+        OnceLock::new();
+    let path = Path::new(config["models"][model]["path"].as_str()?);
+    let meta = fs::metadata(path).ok()?;
+    let key = (
+        path.to_path_buf(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(caps) = cache.lock().ok()?.get(&key) {
+        return caps.clone();
+    }
+    let caps = crate::models::gguf_capabilities(path);
+    cache.lock().ok()?.insert(key, caps.clone());
+    caps
+}
+
+/// Supported thinking-effort levels and default level for `model`, or `None`
+/// when the model does not support toggleable reasoning (e.g. LFM3).
+pub const REASONING_LEVELS: [&str; 4] = ["instant", "low", "medium", "high"];
+pub const DEFAULT_REASONING_LEVEL: &str = "instant";
+
+pub(crate) fn reasoning_levels(
+    config: &Value,
+    model: &str,
+) -> Option<(&'static [&'static str], &'static str)> {
+    let item = &config["models"][model];
+    let arch = item["architecture"].as_str();
+    if model == "lfm3-vl-2b" || arch == Some("lfm3") {
+        return None;
+    }
+    let supported = optional_profile(config, model).is_some_and(|v| v.supports_reasoning)
+        || item["supports_reasoning"] == json!(true)
+        || model_capabilities(config, model).is_some_and(|c| c.supports_reasoning);
+    supported.then_some((&REASONING_LEVELS, DEFAULT_REASONING_LEVEL))
 }
 
 /// A registered text model's trained context and cache cost, read once per file.
@@ -478,7 +566,7 @@ pub(crate) fn valid_text_default(config: &Value, default: &Value) -> bool {
     match default {
         Value::Null => !models
             .keys()
-            .any(|id| kind(config, id) == "llm" && !is_qwen(config, id)),
+            .any(|id| kind(config, id) == "llm" && !is_optional(config, id)),
         Value::String(id) => models.contains_key(id) && kind(config, id) == "llm",
         _ => false,
     }
@@ -660,8 +748,14 @@ pub fn server_command(
             .cloned()
             .unwrap_or(json!({}))
     });
-    let large_gpu = is_qwen(config, model) && backend != "cpu";
-    let cache = if large_gpu {
+    let opt = optional_profile(config, model);
+    let large_gpu = opt.is_some() && backend != "cpu";
+    let gemma4_gpu = backend != "cpu"
+        && (opt.is_some_and(|v| v.cpu_per_layer_embeddings)
+            || item["architecture"].as_str() == Some("gemma4")
+            || model_capabilities(config, model)
+                .is_some_and(|caps| caps.architecture.as_deref() == Some("gemma4")));
+    let cache = if large_gpu || opt.is_some() {
         "q8_0"
     } else {
         options
@@ -682,7 +776,7 @@ pub fn server_command(
         s("--host"),
         socket.to_string_lossy().into_owned(),
         s("--ctx-size"),
-        context_for_model(config, model).to_string(),
+        context_for_model_on_backend(config, model, backend).to_string(),
         s("--parallel"),
         s("1"),
         s("--threads"),
@@ -737,8 +831,11 @@ pub fn server_command(
                 .to_string()
         },
     ];
-    if large_gpu && model == crate::models::catalog::QWEN_ID {
+    if large_gpu && opt.is_some_and(|v| v.disable_ctx_checkpoints) {
         args.extend([s("--ctx-checkpoints"), s("0")]);
+    }
+    if gemma4_gpu {
+        args.extend([s("--override-tensor"), s(r"per_layer_token_embd\.weight=CPU")]);
     }
     if large_gpu || options["load_mode"] == "none" {
         args.extend([s("--load-mode"), s("none")]);
@@ -886,17 +983,36 @@ pub fn check_request(
         if path == "/v1/chat/completions" && body.contains_key("n_predict") {
             return Err("native output override is reserved".into());
         }
+        let effort = match body.remove("reasoning_effort") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(level))
+                if REASONING_LEVELS.contains(&level.as_str()) =>
+            {
+                Some(level)
+            }
+            Some(_) => return Err("unsupported reasoning effort".into()),
+        };
+        if effort.is_some() && reasoning_levels(config, &model).is_none() {
+            return Err(format!("model {model} does not support reasoning effort"));
+        }
+        let thinking = matches!(effort.as_deref(), Some("low" | "medium" | "high"));
+        let max_output = if thinking { 4096 } else { 512 };
+        let default_output = match effort.as_deref() {
+            Some("high") => 3072,
+            Some("low" | "medium") => 2048,
+            _ => 256,
+        };
         let key = if path == "/completion" {
             "n_predict"
         } else {
             "max_tokens"
         };
-        let count = body.get(key).cloned().unwrap_or(json!(256));
+        let count = body.get(key).cloned().unwrap_or(json!(default_output));
         if !count
             .as_u64()
-            .is_some_and(|c| count.is_u64() && (1..=512).contains(&c))
+            .is_some_and(|c| count.is_u64() && (1..=max_output).contains(&c))
         {
-            return Err("output limit is 1–512 tokens".into());
+            return Err(format!("output limit is 1–{max_output} tokens"));
         }
         body.insert(key.into(), count);
         if path == "/v1/chat/completions" && !body.get("messages").is_some_and(Value::is_array) {
@@ -913,8 +1029,40 @@ pub fn check_request(
         if RESERVED.iter().any(|k| body.contains_key(*k)) {
             return Err("request contains a reserved runtime option".into());
         }
-        body.entry("chat_template_kwargs")
-            .or_insert(json!({"enable_thinking": false}));
+        match effort.as_deref() {
+            Some("instant") => {
+                body.insert(
+                    "chat_template_kwargs".into(),
+                    json!({"enable_thinking": false}),
+                );
+                body.insert("reasoning_budget_tokens".into(), json!(0));
+            }
+            Some("low") => {
+                body.insert(
+                    "chat_template_kwargs".into(),
+                    json!({"enable_thinking": true}),
+                );
+                body.insert("reasoning_budget_tokens".into(), json!(256));
+            }
+            Some("medium") => {
+                body.insert(
+                    "chat_template_kwargs".into(),
+                    json!({"enable_thinking": true}),
+                );
+                body.insert("reasoning_budget_tokens".into(), json!(1024));
+            }
+            Some("high") => {
+                body.insert(
+                    "chat_template_kwargs".into(),
+                    json!({"enable_thinking": true}),
+                );
+                body.insert("reasoning_budget_tokens".into(), json!(2048));
+            }
+            _ => {
+                body.entry("chat_template_kwargs")
+                    .or_insert(json!({"enable_thinking": false}));
+            }
+        }
     }
     body.insert("model".into(), json!(model));
     Ok(model)
@@ -964,13 +1112,118 @@ pub(crate) mod tests {
         }
         assert!(args.iter().any(|a| a == "--jinja"));
         assert!(args.windows(2).any(|a| a == ["--ctx-checkpoints", "0"]));
-        use crate::models::catalog::{IQ_ID, IQ_SHA};
+        use crate::models::catalog::{GEMMA_4_E4B_ID, GEMMA_4_E4B_SHA, IQ_ID, IQ_SHA};
         config["models"][IQ_ID] = json!({"sha256": IQ_SHA, "path":"small.gguf"});
         let iq = server_command(&config, IQ_ID, "cuda", Path::new("engine.sock"), None, 2).unwrap();
         assert!(iq.windows(2).any(|a| a == ["--ctx-size", "65536"]));
         assert!(!iq.iter().any(|a| a == "--ctx-checkpoints"));
+        config["models"][GEMMA_4_E4B_ID] = json!({"sha256": GEMMA_4_E4B_SHA, "path":"gemma.gguf"});
+        let gemma_gpu = server_command(&config, GEMMA_4_E4B_ID, "vulkan", Path::new("engine.sock"), None, 2).unwrap();
+        assert!(gemma_gpu.windows(2).any(|a| a == ["--override-tensor", r"per_layer_token_embd\.weight=CPU"]));
+        let gemma_cpu = server_command(&config, GEMMA_4_E4B_ID, "cpu", Path::new("engine.sock"), None, 2).unwrap();
+        assert!(!gemma_cpu.iter().any(|a| a == "--override-tensor"));
         config["models"][QWEN_ID]["sha256"] = json!("0".repeat(64));
         assert_ne!(context_for_model(&config, QWEN_ID), 65536);
+    }
+
+    #[test]
+    fn reasoning_effort_maps_per_request_without_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        // Non-reasoning model must reject reasoning_effort
+        assert!(reasoning_levels(&config, "m").is_none());
+        let mut rejected = json!({"messages": [], "reasoning_effort": "low"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = check_request("/v1/chat/completions", &mut rejected, &config).unwrap_err();
+        assert!(err.contains("does not support reasoning effort"), "{err}");
+
+        // LFM3 never supports reasoning effort even if flagged
+        config["models"]["lfm3-vl-2b"] = json!({
+            "path": config["models"]["m"]["path"],
+            "sha256": config["models"]["m"]["sha256"],
+            "architecture": "lfm3",
+            "supports_reasoning": true,
+        });
+        assert!(reasoning_levels(&config, "lfm3-vl-2b").is_none());
+        let mut lfm_req = json!({"model": "lfm3-vl-2b", "messages": [], "reasoning_effort": "medium"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(check_request("/v1/chat/completions", &mut lfm_req, &config).is_err());
+
+        // Reasoning-capable model maps effort per request and enforces max_tokens bounds
+        config["models"]["m"]["supports_reasoning"] = json!(true);
+        assert_eq!(
+            reasoning_levels(&config, "m"),
+            Some((REASONING_LEVELS.as_slice(), DEFAULT_REASONING_LEVEL))
+        );
+        for (level, thinking, budget, default_max, ceiling) in [
+            ("instant", false, 0, 256, 512),
+            ("low", true, 256, 2048, 4096),
+            ("medium", true, 1024, 2048, 4096),
+            ("high", true, 2048, 3072, 4096),
+        ] {
+            let mut body = json!({"messages": [], "reasoning_effort": level})
+                .as_object()
+                .unwrap()
+                .clone();
+            check_request("/v1/chat/completions", &mut body, &config).unwrap();
+            assert!(body.get("reasoning_effort").is_none());
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], thinking);
+            assert_eq!(body["reasoning_budget_tokens"], budget);
+            assert_eq!(body["max_tokens"], default_max);
+
+            let mut at_max = json!({"messages": [], "reasoning_effort": level, "max_tokens": ceiling})
+                .as_object()
+                .unwrap()
+                .clone();
+            check_request("/v1/chat/completions", &mut at_max, &config).unwrap();
+
+            let mut over_max = json!({"messages": [], "reasoning_effort": level, "max_tokens": ceiling + 1})
+                .as_object()
+                .unwrap()
+                .clone();
+            assert!(check_request("/v1/chat/completions", &mut over_max, &config).is_err());
+        }
+        let mut bad = json!({"messages": [], "reasoning_effort": "turbo"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(check_request("/v1/chat/completions", &mut bad, &config).is_err());
+    }
+
+    #[test]
+    fn context_for_model_reflects_backend_and_unified_ram() {
+        use crate::models::catalog::{QWEN_2B_ID, QWEN_2B_SHA, QWEN_4B_ID, QWEN_4B_SHA};
+        use crate::scheduler::memory_policy::{Gpu as MemGpu, Machine};
+        let mut config = json!({
+            "models": {},
+            "runtimes": {"cpu": {"server": "cpu-srv"}}
+        });
+        config["models"][QWEN_4B_ID] = json!({"sha256": QWEN_4B_SHA, "path": "q4.gguf"});
+        config["models"][QWEN_2B_ID] = json!({"sha256": QWEN_2B_SHA, "path": "q2.gguf"});
+        // CPU-only config reports 8192, not 65536
+        assert_eq!(context_for_model(&config, QWEN_4B_ID), 8192);
+        assert_eq!(context_for_model_on_backend(&config, QWEN_4B_ID, "cpu"), 8192);
+        // Unified 8 GB machine caps GPU context to 16K for 4B and 32K for 2B
+        let m8 = Machine {
+            ram_total_mib: 8 * 1024,
+            ram_available_mib: 5 * 1024,
+            gpus: vec![MemGpu { name: "i915".into(), unified: true, vram_total_mib: 0, vram_used_mib: 0 }],
+        };
+        let v4 = optional_profile(&config, QWEN_4B_ID).unwrap();
+        let v2 = optional_profile(&config, QWEN_2B_ID).unwrap();
+        assert_eq!(gpu_context_ceiling(v4, &m8), 16_384);
+        assert_eq!(gpu_context_ceiling(v2, &m8), 32_768);
+        // 16 GB machine keeps full 65536
+        let m16 = Machine {
+            ram_total_mib: 15 * 1024,
+            ram_available_mib: 11 * 1024,
+            gpus: vec![MemGpu { name: "xe".into(), unified: true, vram_total_mib: 0, vram_used_mib: 0 }],
+        };
+        assert_eq!(gpu_context_ceiling(v4, &m16), 65_536);
     }
 
     #[test]

@@ -74,18 +74,15 @@ fn model_file_size(path: &Path) -> Result<u64, String> {
     Ok(meta.len())
 }
 
-/// Checks model weights against the memory limit before copying them.
+/// Checks model format and runtime requirements before copying files.
 ///
 /// # Errors
-/// The source has an unsupported format or its weights alone exhaust the budget.
-pub fn check_import(config: &Value, source: &Path, budget_mib: f64) -> Result<(), String> {
-    let bytes = if source.is_dir() {
-        folder::identify(source)?
-            .files
-            .iter()
-            .try_fold(0_u64, |total, (_, name)| {
-                Ok::<_, String>(total.saturating_add(model_file_size(&source.join(name))?))
-            })?
+/// The source has an unsupported format or requires a runtime that is not installed.
+pub fn check_import(config: &Value, source: &Path, _budget_mib: f64) -> Result<(), String> {
+    if source.is_dir() {
+        for (_, name) in &folder::identify(source)?.files {
+            let _ = model_file_size(&source.join(name))?;
+        }
     } else {
         let identity = identify(source)?;
         if identity.kind == "speech" && !config["speech"]["cli"].is_string() {
@@ -94,12 +91,7 @@ pub fn check_import(config: &Value, source: &Path, budget_mib: f64) -> Result<()
                     .into(),
             );
         }
-        model_file_size(source)?
-    };
-    if bytes as f64 / 1_048_576.0 >= budget_mib {
-        return Err(format!(
-            "This model's files alone exceed the {budget_mib:.0} MB local AI memory limit."
-        ));
+        let _ = model_file_size(source)?;
     }
     Ok(())
 }
@@ -116,14 +108,15 @@ fn gguf(reader: &mut impl Read) -> Result<Identity, String> {
         return Err("the GGUF header is damaged".to_owned());
     }
     let mut found = std::collections::BTreeMap::new();
+    let mut budget = GgufBudget::new();
     for _ in 0..entries {
-        let key = read_string(reader).map_err(bad)?;
+        let key = read_string(reader, &mut budget).map_err(bad)?;
         let kind = read_u32(reader).map_err(bad)?;
         let wanted = matches!(
             key.as_str(),
             "general.name" | "general.architecture" | "general.size_label"
         );
-        if let Some(value) = read_value(reader, kind, wanted).map_err(bad)? {
+        if let Some(value) = read_value(reader, kind, wanted, 0, &mut budget).map_err(bad)? {
             found.insert(key, value);
         }
         if found.len() == 3 {
@@ -142,6 +135,79 @@ fn gguf(reader: &mut impl Read) -> Result<Identity, String> {
         name: found.remove("general.name"),
         architecture,
         size: found.remove("general.size_label"),
+    })
+}
+
+/// Capabilities and defaults detected from a GGUF file's header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GgufCapabilities {
+    /// `general.architecture` (`qwen35`, `gemma4`, `lfm3`, `llama`, ...).
+    pub architecture: Option<String>,
+    /// Trained context length (`<arch>.context_length`).
+    pub context_length: Option<u64>,
+    /// Whether `tokenizer.chat_template` is present in the GGUF.
+    pub has_chat_template: bool,
+    /// Whether the chat template references tool/function calls.
+    pub supports_tools: bool,
+    /// Whether the chat template supports toggleable thinking/reasoning.
+    pub supports_reasoning: bool,
+}
+
+/// Inspects a GGUF file's header for architecture, context length, chat
+/// template, tool calling, and reasoning support.
+#[must_use]
+pub fn gguf_capabilities(path: &Path) -> Option<GgufCapabilities> {
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if &magic != b"GGUF" || !(2..=3).contains(&read_u32(&mut reader).ok()?) {
+        return None;
+    }
+    let _tensors = read_u64(&mut reader).ok()?;
+    let entries = read_u64(&mut reader).ok()?;
+    if entries > 100_000 {
+        return None;
+    }
+    let mut architecture = None;
+    let mut template = None;
+    let mut contexts = std::collections::BTreeMap::<String, u64>::new();
+    let mut budget = GgufBudget::new();
+    for _ in 0..entries {
+        let key = read_string(&mut reader, &mut budget).ok()?;
+        let kind = read_u32(&mut reader).ok()?;
+        if key == "general.architecture" {
+            architecture = read_value(&mut reader, kind, true, 0, &mut budget).ok()?;
+        } else if key == "tokenizer.chat_template" {
+            template = read_value(&mut reader, kind, true, 0, &mut budget).ok()?;
+        } else if key.ends_with(".context_length") {
+            let nums = read_numbers(&mut reader, kind, &mut budget).ok()?;
+            if let Some(&ctx) = nums.first() {
+                contexts.insert(key, ctx);
+            }
+        } else {
+            read_value(&mut reader, kind, false, 0, &mut budget).ok()?;
+        }
+    }
+    let context_length = architecture
+        .as_deref()
+        .and_then(|arch| contexts.get(&format!("{arch}.context_length")).copied());
+    let has_chat_template = template.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let supports_tools = template
+        .as_deref()
+        .is_some_and(|t| t.contains("tool_call") || t.contains("tools"));
+    let supports_reasoning = architecture.as_deref() != Some("lfm3")
+        && template.as_deref().is_some_and(|t| {
+            t.contains("enable_thinking")
+                || t.contains("<think>")
+                || t.contains("<|think|>")
+                || t.contains("<|channel>thought")
+        });
+    Some(GgufCapabilities {
+        architecture,
+        context_length,
+        has_chat_template,
+        supports_tools,
+        supports_reasoning,
     })
 }
 
@@ -170,11 +236,12 @@ pub fn text_limits(path: &Path) -> Option<TextLimits> {
     }
     let mut architecture = None;
     let mut numbers = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    let mut budget = GgufBudget::new();
     for _ in 0..entries {
-        let key = read_string(&mut reader).ok()?;
+        let key = read_string(&mut reader, &mut budget).ok()?;
         let kind = read_u32(&mut reader).ok()?;
         if key == "general.architecture" {
-            architecture = read_value(&mut reader, kind, true).ok()?;
+            architecture = read_value(&mut reader, kind, true, 0, &mut budget).ok()?;
             continue;
         }
         let wanted = [
@@ -189,9 +256,9 @@ pub fn text_limits(path: &Path) -> Option<TextLimits> {
         .iter()
         .any(|suffix| key.ends_with(suffix));
         if wanted {
-            numbers.insert(key, read_numbers(&mut reader, kind).ok()?);
+            numbers.insert(key, read_numbers(&mut reader, kind, &mut budget).ok()?);
         } else {
-            read_value(&mut reader, kind, false).ok()?;
+            read_value(&mut reader, kind, false, 0, &mut budget).ok()?;
         }
     }
     let architecture = architecture?;
@@ -223,32 +290,76 @@ pub fn text_limits(path: &Path) -> Option<TextLimits> {
     })
 }
 
+const MAX_GGUF_DEPTH: usize = 8;
+const MAX_GGUF_ELEMENTS: u64 = 1 << 20;
+const MAX_GGUF_BYTES: u64 = 16 << 20;
+
+struct GgufBudget {
+    elements: u64,
+    bytes: u64,
+}
+
+impl GgufBudget {
+    fn new() -> Self {
+        Self {
+            elements: MAX_GGUF_ELEMENTS,
+            bytes: MAX_GGUF_BYTES,
+        }
+    }
+
+    fn take_elements(&mut self, n: u64) -> std::io::Result<()> {
+        self.elements = self
+            .elements
+            .checked_sub(n)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(())
+    }
+
+    fn take_bytes(&mut self, n: u64) -> std::io::Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_sub(n)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(())
+    }
+}
+
 /// Reads one integer GGUF value or array of integers.
-fn read_numbers(reader: &mut impl Read, kind: u32) -> std::io::Result<Vec<u64>> {
+fn read_numbers(
+    reader: &mut impl Read,
+    kind: u32,
+    budget: &mut GgufBudget,
+) -> std::io::Result<Vec<u64>> {
     if kind != 9 {
-        return Ok(read_number(reader, kind)?.into_iter().collect());
+        return Ok(read_number(reader, kind, budget)?.into_iter().collect());
     }
     let inner = read_u32(reader)?;
     let count = read_u64(reader)?;
     if count > 4096 {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
+    budget.take_elements(count)?;
     let mut values = Vec::new();
     for _ in 0..count {
-        values.extend(read_number(reader, inner)?);
+        values.extend(read_number(reader, inner, budget)?);
     }
     Ok(values)
 }
 
 /// Reads one integer; other kinds are skipped and give `None`.
-fn read_number(reader: &mut impl Read, kind: u32) -> std::io::Result<Option<u64>> {
+fn read_number(
+    reader: &mut impl Read,
+    kind: u32,
+    budget: &mut GgufBudget,
+) -> std::io::Result<Option<u64>> {
     let size = match kind {
         0 | 1 => 1,
         2 | 3 => 2,
         4 | 5 => 4,
         10 | 11 => 8,
-        _ => return read_value(reader, kind, false).map(|_| None),
+        _ => return read_value(reader, kind, false, 1, budget).map(|_| None),
     };
+    budget.take_bytes(size as u64)?;
     let mut bytes = [0; 8];
     reader.read_exact(&mut bytes[..size])?;
     Ok(Some(u64::from_le_bytes(bytes)))
@@ -266,18 +377,29 @@ fn read_u64(reader: &mut impl Read) -> std::io::Result<u64> {
     Ok(u64::from_le_bytes(b))
 }
 
-fn read_string(reader: &mut impl Read) -> std::io::Result<String> {
+fn read_string(reader: &mut impl Read, budget: &mut GgufBudget) -> std::io::Result<String> {
     let length = read_u64(reader)?;
     if length > 1 << 20 {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
+    budget.take_bytes(length)?;
     let mut bytes = vec![0; usize::try_from(length).map_err(|_| std::io::ErrorKind::InvalidData)?];
     reader.read_exact(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Reads (or skips) one GGUF value; returns it when `keep` and a string.
-fn read_value(reader: &mut impl Read, kind: u32, keep: bool) -> std::io::Result<Option<String>> {
+fn read_value(
+    reader: &mut impl Read,
+    kind: u32,
+    keep: bool,
+    depth: usize,
+    budget: &mut GgufBudget,
+) -> std::io::Result<Option<String>> {
+    if depth > MAX_GGUF_DEPTH {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    budget.take_elements(1)?;
     let fixed = |kind| match kind {
         0 | 1 | 7 => Some(1_u64),
         2 | 3 => Some(2),
@@ -287,23 +409,25 @@ fn read_value(reader: &mut impl Read, kind: u32, keep: bool) -> std::io::Result<
     };
     match kind {
         8 => {
-            let text = read_string(reader)?;
+            let text = read_string(reader, budget)?;
             Ok(keep.then_some(text))
         }
         9 => {
             let inner = read_u32(reader)?;
             let count = read_u64(reader)?;
-            if count > 1 << 24 {
+            if count > MAX_GGUF_ELEMENTS {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
             for _ in 0..count {
-                read_value(reader, inner, false)?;
+                read_value(reader, inner, false, depth + 1, budget)?;
             }
             Ok(None)
         }
         other => {
             let size = fixed(other).ok_or(std::io::ErrorKind::InvalidData)?;
-            std::io::copy(&mut reader.take(size), &mut std::io::sink())?;
+            budget.take_bytes(size)?;
+            let mut buf = [0u8; 8];
+            reader.read_exact(&mut buf[..size as usize])?;
             Ok(None)
         }
     }
@@ -477,20 +601,25 @@ pub fn add(
     }
     next["models"][&alias] =
         json!({"path": kept, "sha256": sha, "kind": identity.kind, "title": title});
-    if let Some(architecture) = identity
-        .architecture
-        .as_deref()
-        .filter(|_| identity.kind == "speech")
-    {
+    if let Some(architecture) = identity.architecture.as_deref() {
         next["models"][&alias]["architecture"] = json!(architecture);
     }
     if identity.kind == "llm" {
         next["models"][&alias]["backend_options"] = json!({"cpu": cpu_options(source)});
+        if let Some(caps) = gguf_capabilities(source) {
+            next["models"][&alias]["has_chat_template"] = json!(caps.has_chat_template);
+            next["models"][&alias]["supports_tools"] = json!(caps.supports_tools);
+            next["models"][&alias]["supports_reasoning"] = json!(caps.supports_reasoning);
+            if let Some(ctx) = caps.context_length {
+                next["models"][&alias]["max_context"] = json!(ctx);
+            }
+        }
     }
     let has_default = next["default_model"]
         .as_str()
         .is_some_and(|m| next["models"].get(m).is_some());
-    if identity.kind == "llm" && (default || (!has_default && !policy::is_qwen(&next, &alias))) {
+    if identity.kind == "llm" && (default || (!has_default && !policy::is_optional(&next, &alias)))
+    {
         next["default_model"] = json!(alias);
     }
     if identity.kind == "speech" && default {
@@ -751,7 +880,9 @@ pub fn remove(config: &mut Value, id: &str) -> Result<(), String> {
             .as_object()
             .into_iter()
             .flatten()
-            .find(|(name, _)| !policy::is_qwen(&next, name) && policy::kind(&next, name) == "llm")
+            .find(|(name, _)| {
+                !policy::is_optional(&next, name) && policy::kind(&next, name) == "llm"
+            })
             .map(|(name, _)| name.clone());
         next["default_model"] = other.map_or(Value::Null, Value::from);
     }
@@ -1328,5 +1459,90 @@ pub(crate) mod tests {
         );
         assert_eq!(config, before);
         assert!(!work.exists());
+    }
+
+    fn write_gguf_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_gguf(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3_u32.to_le_bytes());
+        out.extend_from_slice(&0_u64.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (key, kind, payload) in entries {
+            write_gguf_str(&mut out, key);
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    #[test]
+    fn gguf_capabilities_parses_valid_lfm3_truncated_and_nested_bomb() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Valid reasoning + tools GGUF
+        let mut arch = Vec::new();
+        write_gguf_str(&mut arch, "qwen35");
+        let mut tpl = Vec::new();
+        write_gguf_str(&mut tpl, "{% if enable_thinking %}<think>{% endif %}{{ tools }}");
+        let ctx = 131_072_u32.to_le_bytes();
+        let valid_path = dir.path().join("valid.gguf");
+        std::fs::write(
+            &valid_path,
+            build_gguf(&[
+                ("general.architecture", 8, &arch),
+                ("qwen35.context_length", 4, &ctx),
+                ("tokenizer.chat_template", 8, &tpl),
+            ]),
+        )
+        .unwrap();
+        let caps = gguf_capabilities(&valid_path).unwrap();
+        assert_eq!(caps.architecture.as_deref(), Some("qwen35"));
+        assert_eq!(caps.context_length, Some(131_072));
+        assert!(caps.has_chat_template);
+        assert!(caps.supports_tools);
+        assert!(caps.supports_reasoning);
+
+        // 2. LFM3 never advertises toggleable reasoning even if template mentions tags
+        let mut lfm_arch = Vec::new();
+        write_gguf_str(&mut lfm_arch, "lfm3");
+        let lfm_path = dir.path().join("lfm3.gguf");
+        std::fs::write(
+            &lfm_path,
+            build_gguf(&[
+                ("general.architecture", 8, &lfm_arch),
+                ("lfm3.context_length", 4, &ctx),
+                ("tokenizer.chat_template", 8, &tpl),
+            ]),
+        )
+        .unwrap();
+        let lfm_caps = gguf_capabilities(&lfm_path).unwrap();
+        assert_eq!(lfm_caps.architecture.as_deref(), Some("lfm3"));
+        assert!(lfm_caps.has_chat_template);
+        assert!(lfm_caps.supports_tools);
+        assert!(!lfm_caps.supports_reasoning);
+
+        // 3. Truncated GGUF returns None cleanly
+        let trunc_path = dir.path().join("truncated.gguf");
+        let raw = std::fs::read(&valid_path).unwrap();
+        std::fs::write(&trunc_path, &raw[..raw.len() / 2]).unwrap();
+        assert!(gguf_capabilities(&trunc_path).is_none());
+
+        // 4. Deeply nested array bomb is rejected without stack overflow or hang
+        let mut bomb_payload = Vec::new();
+        for _ in 0..32 {
+            bomb_payload.extend_from_slice(&9_u32.to_le_bytes()); // inner = array
+            bomb_payload.extend_from_slice(&1_u64.to_le_bytes()); // count = 1
+        }
+        bomb_payload.extend_from_slice(&4_u32.to_le_bytes());
+        bomb_payload.extend_from_slice(&1_u64.to_le_bytes());
+        bomb_payload.extend_from_slice(&0_u32.to_le_bytes());
+        let bomb_path = dir.path().join("bomb.gguf");
+        std::fs::write(&bomb_path, build_gguf(&[("evil.nested", 9, &bomb_payload)])).unwrap();
+        assert!(gguf_capabilities(&bomb_path).is_none());
     }
 }

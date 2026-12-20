@@ -165,7 +165,7 @@ impl Offer {
             && match &self.runtime {
                 Runtime::LlamaCpu { architecture } => {
                     // Llama is supported by the baseline runtime before architecture markers.
-                    qwen_variant(&self.id, &self.sha256).is_some()
+                    optional_variant(&self.id, &self.sha256).is_some()
                         || architecture == "llama"
                         || Path::new(server).parent().is_some_and(|folder| {
                             folder
@@ -371,6 +371,21 @@ pub fn curl() -> Command {
     command
 }
 
+/// Optional package-pinned Qwen3.5 2B chat model.
+pub const QWEN_2B_ID: &str = "qwen3.5-2b";
+pub(crate) const QWEN_2B_SHA: &str =
+    "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223";
+
+/// Optional package-pinned Qwen3.5 4B chat model.
+pub const QWEN_4B_ID: &str = "qwen3.5-4b";
+pub(crate) const QWEN_4B_SHA: &str =
+    "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4";
+
+/// Optional package-pinned Gemma 4 E4B chat model.
+pub const GEMMA_4_E4B_ID: &str = "gemma-4-e4b";
+pub(crate) const GEMMA_4_E4B_SHA: &str =
+    "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87";
+
 /// The optional large Assistant model.
 pub const QWEN_ID: &str = "qwen3.5-9b";
 pub(crate) const QWEN_SHA: &str =
@@ -381,29 +396,113 @@ pub(crate) const IQ_SHA: &str = "a31b6b4c603ddd66b5496ee065c9dd13b2b6de77dce9e5d
 
 #[derive(Clone, Copy)]
 pub(crate) struct Variant {
-    id: &'static str,
-    sha: &'static str,
-    quant: &'static str,
-    bytes: u64,
+    pub(crate) id: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) sha: &'static str,
+    pub(crate) url: &'static str,
+    pub(crate) architecture: &'static str,
+    pub(crate) license: &'static str,
+    pub(crate) bytes: u64,
     pub(crate) gpu_mib: u64,
-    description: &'static str,
+    pub(crate) min_ram_mib: u64,
+    pub(crate) worker_mib: u64,
+    pub(crate) gpu_context: u64,
+    pub(crate) requires_gpu: bool,
+    pub(crate) disable_ctx_checkpoints: bool,
+    pub(crate) cpu_per_layer_embeddings: bool,
+    pub(crate) supports_reasoning: bool,
+    pub(crate) description: &'static str,
 }
 
-const VARIANTS: [Variant; 2] = [
+const VARIANTS: [Variant; 5] = [
+    Variant {
+        id: QWEN_2B_ID,
+        title: "Qwen3.5 2B (Q4_K_M)",
+        sha: QWEN_2B_SHA,
+        url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+        architecture: "qwen35",
+        license: "Apache-2.0",
+        bytes: 1_280_835_840,
+        gpu_mib: 2048,
+        min_ram_mib: 0,
+        worker_mib: 3072,
+        gpu_context: 65536,
+        requires_gpu: false,
+        disable_ctx_checkpoints: false,
+        cpu_per_layer_embeddings: false,
+        supports_reasoning: true,
+        description: "Compact tool-use model with thinking support (~2.5 GB RAM or 2 GB+ GPU at 8K)",
+    },
+    Variant {
+        id: QWEN_4B_ID,
+        title: "Qwen3.5 4B (Q4_K_M)",
+        sha: QWEN_4B_SHA,
+        url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+        architecture: "qwen35",
+        license: "Apache-2.0",
+        bytes: 2_740_937_888,
+        gpu_mib: 4096,
+        min_ram_mib: 7 * 1024,
+        worker_mib: 6144,
+        gpu_context: 65536,
+        requires_gpu: false,
+        disable_ctx_checkpoints: false,
+        cpu_per_layer_embeddings: false,
+        supports_reasoning: true,
+        description: "Balanced model with thinking support (4 GB+ GPU or 8 GB+ RAM; ~3.5 GB VRAM at 8K)",
+    },
+    Variant {
+        id: GEMMA_4_E4B_ID,
+        title: "Gemma 4 E4B (Q4_K_M)",
+        sha: GEMMA_4_E4B_SHA,
+        url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q4_K_M.gguf",
+        architecture: "gemma4",
+        license: "Apache-2.0",
+        bytes: 4_977_171_584,
+        gpu_mib: 4096,
+        min_ram_mib: 12 * 1024,
+        worker_mib: 9216,
+        gpu_context: 65536,
+        requires_gpu: false,
+        disable_ctx_checkpoints: false,
+        cpu_per_layer_embeddings: true,
+        supports_reasoning: true,
+        description: "Gemma 4 with CPU per-layer embeddings (4 GB+ GPU + 8 GB+ RAM, or 12 GB+ RAM)",
+    },
     Variant {
         id: QWEN_ID,
+        title: "Qwen3.5 9B (Q4_K_M)",
         sha: QWEN_SHA,
-        quant: "Q4_K_M",
+        url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf",
+        architecture: "qwen35",
+        license: "Apache-2.0",
         bytes: 5_680_522_464,
         gpu_mib: 8192,
+        min_ram_mib: 14 * 1024,
+        worker_mib: 9216,
+        gpu_context: 65536,
+        requires_gpu: true,
+        disable_ctx_checkpoints: true,
+        cpu_per_layer_embeddings: false,
+        supports_reasoning: true,
         description: "Larger Assistant model for GPUs with 8 GB or more, including shared memory on 16 GB systems",
     },
     Variant {
         id: IQ_ID,
+        title: "Qwen3.5 9B (UD-IQ2_M)",
         sha: IQ_SHA,
-        quant: "UD-IQ2_M",
+        url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-UD-IQ2_M.gguf",
+        architecture: "qwen35",
+        license: "Apache-2.0",
         bytes: 3_649_365_216,
         gpu_mib: 6144,
+        min_ram_mib: 14 * 1024,
+        worker_mib: 9216,
+        gpu_context: 65536,
+        requires_gpu: true,
+        disable_ctx_checkpoints: false,
+        cpu_per_layer_embeddings: false,
+        supports_reasoning: true,
         description: "Larger Assistant model for GPUs with 6–8 GB of memory",
     },
 ];
@@ -413,7 +512,7 @@ pub fn package_offer(id: &str) -> bool {
     VARIANTS.iter().any(|v| v.id == id)
 }
 
-pub(crate) fn qwen_variant(id: &str, digest: &str) -> Option<Variant> {
+pub(crate) fn optional_variant(id: &str, digest: &str) -> Option<Variant> {
     VARIANTS.into_iter().find(|v| v.id == id && v.sha == digest)
 }
 
@@ -426,46 +525,119 @@ fn gpu_variant(gpu: &super::policy::Gpu, machine: &Machine) -> Option<Variant> {
     {
         return None;
     }
-    VARIANTS.into_iter().find(|v| {
-        gpu.memory_mib >= v.gpu_mib
-            && (gpu.runtime == "cuda"
-                || machine.gpus.iter().any(|device| {
-                    if device.unified {
-                        machine.ram_total_mib >= 14 * 1024
-                    } else {
-                        device.vram_total_mib >= v.gpu_mib
-                    }
-                }))
-    })
+    VARIANTS
+        .into_iter()
+        .filter(|v| v.requires_gpu)
+        .find(|v| {
+            gpu.memory_mib >= v.gpu_mib
+                && (gpu.runtime == "cuda"
+                    || machine.gpus.iter().any(|device| {
+                        if device.unified {
+                            machine.ram_total_mib >= 14 * 1024
+                        } else {
+                            device.vram_total_mib >= v.gpu_mib
+                        }
+                    }))
+        })
 }
 
-/// Adds the best compatible package offer and preserves installed variants.
+fn has_discrete_gpu(gpu: &super::policy::Gpu, machine: &Machine, required_mib: u64) -> bool {
+    let name = gpu.name.to_ascii_lowercase();
+    if !matches!(gpu.runtime.as_str(), "vulkan" | "cuda")
+        || ["llvmpipe", "lavapipe", "swiftshader"]
+            .iter()
+            .any(|s| name.contains(s))
+        || gpu.memory_mib < required_mib
+    {
+        return false;
+    }
+    gpu.runtime == "cuda"
+        || machine
+            .gpus
+            .iter()
+            .any(|device| !device.unified && device.vram_total_mib >= required_mib)
+}
+
+fn variant_fits(
+    v: Variant,
+    best_9b: Option<Variant>,
+    gpus: &[super::policy::Gpu],
+    machine: &Machine,
+) -> bool {
+    if v.requires_gpu {
+        return best_9b.is_some_and(|pick| pick.id == v.id);
+    }
+    let discrete_ok = gpus
+        .iter()
+        .any(|gpu| has_discrete_gpu(gpu, machine, v.gpu_mib))
+        && (!v.cpu_per_layer_embeddings || machine.ram_total_mib >= 7 * 1024);
+    v.min_ram_mib == 0 || machine.ram_total_mib >= v.min_ram_mib || discrete_ok
+}
+
+fn estimated_memory_gib(v: Variant) -> u64 {
+    match v.id {
+        QWEN_2B_ID => 3,
+        QWEN_4B_ID => 5,
+        GEMMA_4_E4B_ID => 7,
+        IQ_ID => 6,
+        _ => 8,
+    }
+}
+
+fn offer_description(
+    v: Variant,
+    best_9b: Option<Variant>,
+    gpus: &[super::policy::Gpu],
+    machine: &Machine,
+) -> String {
+    if variant_fits(v, best_9b, gpus, machine) {
+        v.description.to_owned()
+    } else {
+        format!(
+            "{} Needs about {} GB of memory; may not load on this device.",
+            v.description,
+            estimated_memory_gib(v),
+        )
+    }
+}
+
+/// Adds compatible package-pinned optional offers and preserves installed variants.
+///
+/// All four optional models (Qwen3.5 2B, Qwen3.5 4B, Gemma 4 E4B, and Qwen3.5 9B)
+/// are always listed on every machine so the user decides; models whose estimated
+/// footprint exceeds the device's available RAM/VRAM carry a plain advisory note.
 pub fn include_optional(offers: &mut Vec<Offer>, config: &Value) {
     offers.retain(|offer| !package_offer(&offer.id));
     let installed = super::fresh_config(Path::new(super::RUNTIMES));
     let machine = Machine::detect();
-    let best = super::policy::list_gpus(&installed)
-        .iter()
+    let gpus: Vec<_> = super::policy::list_gpus(&installed)
+        .into_iter()
         .filter(|gpu| config["runtimes"].get(&gpu.runtime).is_some())
+        .collect();
+    let best_9b = gpus
+        .iter()
         .filter_map(|gpu| gpu_variant(gpu, &machine))
         .max_by_key(|v| v.gpu_mib);
+    let pick_9b = best_9b.map_or(QWEN_ID, |v| v.id);
     for v in VARIANTS {
         match config["models"].get(v.id) {
             Some(item) if item["sha256"] != v.sha => continue,
-            None if best.is_none_or(|pick| pick.id != v.id) => continue,
+            None if v.requires_gpu && v.id != pick_9b => continue,
             _ => {}
         }
         offers.push(Offer {
             id: v.id.into(),
-            title: format!("Qwen3.5 9B ({})", v.quant),
-            description: v.description.into(),
-            license: "Apache-2.0".into(),
+            title: v.title.into(),
+            description: offer_description(v, best_9b, &gpus, &machine),
+            license: v.license.into(),
             kind: Kind::Text,
-            url: format!("https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-{}.gguf", v.quant),
+            url: v.url.into(),
             sha256: v.sha.into(),
             bytes: v.bytes,
             default: false,
-            runtime: Runtime::LlamaCpu { architecture: "qwen35".into() },
+            runtime: Runtime::LlamaCpu {
+                architecture: v.architecture.into(),
+            },
         });
     }
 }
@@ -510,5 +682,102 @@ mod tests {
         }
         gpu.memory_mib = 6143;
         assert!(gpu_variant(&gpu, &machine).is_none());
+    }
+
+    #[test]
+    fn optional_offers_always_listed_with_memory_warning_when_tight() {
+        let listed_and_warned = |gpus: &[Gpu], machine: &Machine| -> (Vec<&'static str>, Vec<&'static str>) {
+            let best_9b = gpus
+                .iter()
+                .filter_map(|gpu| gpu_variant(gpu, machine))
+                .max_by_key(|v| v.gpu_mib);
+            let pick_9b = best_9b.map_or(QWEN_ID, |v| v.id);
+            let mut listed = Vec::new();
+            let mut warned = Vec::new();
+            for v in VARIANTS {
+                if v.requires_gpu && v.id != pick_9b {
+                    continue;
+                }
+                listed.push(v.id);
+                let desc = offer_description(v, best_9b, gpus, machine);
+                if desc.contains("may not load on this device") {
+                    warned.push(v.id);
+                }
+            }
+            (listed, warned)
+        };
+
+        // 8 GB CPU-only: all 4 listed; Gemma 4 E4B and Qwen3.5 9B carry a warning
+        let cpu_8g = Machine {
+            ram_total_mib: 8 * 1024,
+            ram_available_mib: 5 * 1024,
+            gpus: vec![],
+        };
+        let (listed, warned) = listed_and_warned(&[], &cpu_8g);
+        assert_eq!(listed, vec![QWEN_2B_ID, QWEN_4B_ID, GEMMA_4_E4B_ID, QWEN_ID]);
+        assert_eq!(warned, vec![GEMMA_4_E4B_ID, QWEN_ID]);
+
+        // 8 GB unified iGPU: shared memory does NOT clear the warning for Gemma/9B
+        let igpu_8g = Machine {
+            ram_total_mib: 8 * 1024,
+            ram_available_mib: 5 * 1024,
+            gpus: vec![memory_policy::Gpu {
+                name: "i915".into(),
+                unified: true,
+                vram_total_mib: 0,
+                vram_used_mib: 0,
+            }],
+        };
+        let vk_shared = [Gpu {
+            runtime: "vulkan".into(),
+            id: "Vulkan0".into(),
+            name: "Intel Graphics".into(),
+            memory_mib: 6144,
+        }];
+        let (listed, warned) = listed_and_warned(&vk_shared, &igpu_8g);
+        assert_eq!(listed, vec![QWEN_2B_ID, QWEN_4B_ID, GEMMA_4_E4B_ID, QWEN_ID]);
+        assert_eq!(warned, vec![GEMMA_4_E4B_ID, QWEN_ID]);
+
+        // 8 GB RAM + 4 GB discrete GPU: Gemma 4 E4B fits; only Qwen3.5 9B warns
+        let dgpu_4g = Machine {
+            ram_total_mib: 8 * 1024,
+            ram_available_mib: 5 * 1024,
+            gpus: vec![memory_policy::Gpu {
+                name: "amdgpu".into(),
+                unified: false,
+                vram_total_mib: 4096,
+                vram_used_mib: 0,
+            }],
+        };
+        let vk_4g = [Gpu {
+            runtime: "vulkan".into(),
+            id: "Vulkan0".into(),
+            name: "Radeon RX".into(),
+            memory_mib: 4096,
+        }];
+        let (listed, warned) = listed_and_warned(&vk_4g, &dgpu_4g);
+        assert_eq!(listed, vec![QWEN_2B_ID, QWEN_4B_ID, GEMMA_4_E4B_ID, QWEN_ID]);
+        assert_eq!(warned, vec![QWEN_ID]);
+
+        // 16 GB unified laptop (15 GiB MemTotal + 10 GB shared Vulkan): all 4 listed, no warnings
+        let unified_16g = Machine {
+            ram_total_mib: 15 * 1024,
+            ram_available_mib: 11 * 1024,
+            gpus: vec![memory_policy::Gpu {
+                name: "xe".into(),
+                unified: true,
+                vram_total_mib: 0,
+                vram_used_mib: 0,
+            }],
+        };
+        let vk_10g = [Gpu {
+            runtime: "vulkan".into(),
+            id: "Vulkan0".into(),
+            name: "Intel Graphics".into(),
+            memory_mib: 10240,
+        }];
+        let (listed, warned) = listed_and_warned(&vk_10g, &unified_16g);
+        assert_eq!(listed, vec![QWEN_2B_ID, QWEN_4B_ID, GEMMA_4_E4B_ID, QWEN_ID]);
+        assert!(warned.is_empty());
     }
 }

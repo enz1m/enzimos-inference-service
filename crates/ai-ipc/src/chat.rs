@@ -18,6 +18,8 @@ struct Chat {
     tools: Vec<Tool>,
     #[serde(default = "output_limit")]
     max_tokens: u32,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -125,9 +127,19 @@ pub fn chat_body(raw: &str) -> Result<Value, Failure> {
     }
     let invalid = || Failure::new(ErrorName::InvalidInput, "invalid chat messages or tools");
     let chat: Chat = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let effort = match chat.reasoning_effort.as_deref() {
+        None => None,
+        Some(level @ ("instant" | "low" | "medium" | "high")) => Some(level),
+        Some(_) => return Err(invalid()),
+    };
+    let max_allowed = if matches!(effort, Some("low" | "medium" | "high")) {
+        4096
+    } else {
+        output_limit()
+    };
     if !(1..=64).contains(&chat.messages.len())
         || chat.tools.len() > 32
-        || !(1..=output_limit()).contains(&chat.max_tokens)
+        || !(1..=max_allowed).contains(&chat.max_tokens)
         || !chat.messages.iter().all(message_ok)
         || !chat.tools.iter().all(|t| {
             t.kind == "function"
@@ -145,6 +157,9 @@ pub fn chat_body(raw: &str) -> Result<Value, Failure> {
     });
     if !chat.tools.is_empty() {
         body["tools"] = json!(chat.tools);
+    }
+    if let Some(level) = effort {
+        body["reasoning_effort"] = json!(level);
     }
     Ok(body)
 }

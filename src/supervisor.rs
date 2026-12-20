@@ -70,15 +70,17 @@ pub struct State {
     pub loaded: Option<String>,
     pub backend: Option<String>,
     pub profile: Value,
-    pub(crate) large_worker: bool,
+    pub(crate) large_worker_mib: Option<u64>,
     app_text_memory_mib: Option<u64>,
 }
 
 impl State {
     /// RAM ceiling for the worker currently using the engine.
     pub fn worker_memory_mib(&self) -> f64 {
-        if self.large_worker && self.app_text_memory_mib.is_none() {
-            return policy::LARGE_WORKER_MIB as f64;
+        if let Some(cap) = self.large_worker_mib
+            && self.app_text_memory_mib.is_none()
+        {
+            return cap as f64;
         }
         self.app_text_memory_mib
             .map_or_else(|| policy::memory_mib(&self.config), |mib| mib as f64)
@@ -352,7 +354,7 @@ impl Supervisor {
                 loaded: None,
                 backend: None,
                 profile: Value::Null,
-                large_worker: false,
+                large_worker_mib: None,
                 app_text_memory_mib: None,
             }),
             engine: tokio::sync::Mutex::new(Engine::default()),
@@ -435,14 +437,14 @@ impl Supervisor {
                 let _ = child.kill().await;
             }
         }
-        self.set_large_worker(false).await;
+        self.set_large_worker(None).await;
         engine.openvino_leaf = None;
         engine.openvino_cache = None;
         let _ = std::fs::remove_file(self.engine_socket());
     }
 
-    async fn set_large_worker(&self, active: bool) {
-        if std::mem::replace(&mut self.state.lock().unwrap().large_worker, active) != active {
+    async fn set_large_worker(&self, cap_mib: Option<u64>) {
+        if std::mem::replace(&mut self.state.lock().unwrap().large_worker_mib, cap_mib) != cap_mib {
             let scheduler = self.idle_policy.lock().unwrap().upgrade();
             if let Some(scheduler) = scheduler {
                 scheduler.apply_cap().await;
@@ -589,17 +591,28 @@ impl Supervisor {
         {
             return Err(unavailable("model file changed since it was verified"));
         }
-        let variant = policy::qwen_profile(&config, model);
-        let large = variant.is_some();
+        let variant = policy::optional_profile(&config, model);
+        let file_mib = std::fs::metadata(entry["path"].as_str().unwrap_or_default())
+            .ok()
+            .map_or(0, |meta| meta.len().div_ceil(1 << 20));
+        let large = variant.is_some_and(|v| v.worker_mib as f64 > policy::memory_mib(&config))
+            || (variant.is_none() && file_mib as f64 > policy::memory_mib(&config));
         if large
             && (memory_constrained
                 || policy::memory_mib(&config) != policy::default_memory_mib() as f64
                 || self.base["memory_mib"].is_number())
         {
-            return Err(unavailable(
-                "Qwen3.5 9B exceeds the configured worker memory limit",
-            ));
+            self.state.lock().unwrap().failure = Some(MEMORY_BUDGET_EXCEEDED.into());
+            return Err(Failure::ModelLoad("model-out-of-memory"));
         }
+        let large_cap = large.then(|| {
+            let ram_total = crate::scheduler::memory_policy::Machine::detect().ram_total_mib;
+            large_worker_cap(
+                variant.map(|v| v.worker_mib),
+                ram_total,
+                policy::memory_mib(&config) as u64,
+            )
+        });
         if let Some(variant) = variant
             && runtime.is_none()
             && config["backend"].as_str().unwrap_or("auto") == "auto"
@@ -623,7 +636,7 @@ impl Supervisor {
                 }
             }
         }
-        let saved = if !large && runtime.is_none() && qualify {
+        let saved = if variant.is_none() && !large && runtime.is_none() && qualify {
             self.openvino_baseline_winner(&config, model, has_image)
         } else {
             None
@@ -634,7 +647,7 @@ impl Supervisor {
             plan["repack"] = json!(false);
             plan["calibrated"] = json!(false);
         }
-        if auto_uncalibrated && !large {
+        if auto_uncalibrated && variant.is_none() && !large {
             let mut cpu_plan = Self::cpu_execution_plan(&config, model, &hw)?;
             if memory_constrained && cpu_plan["repack"] != false {
                 cpu_plan["repack"] = json!(false);
@@ -669,11 +682,14 @@ impl Supervisor {
                 profile["repack"] = json!(false);
                 profile["calibrated"] = json!(false);
             }
-            let contexts = if large {
-                qwen_contexts(policy::context_for_model(&config, model), &backend)
-                    .into_iter()
-                    .map(Some)
-                    .collect()
+            let contexts = if variant.is_some() {
+                qwen_contexts(
+                    policy::context_for_model_on_backend(&config, model, &backend),
+                    &backend,
+                )
+                .into_iter()
+                .map(Some)
+                .collect()
             } else {
                 vec![None]
             };
@@ -682,7 +698,9 @@ impl Supervisor {
                     config["context"] = json!(size);
                     profile["context"] = json!(size);
                     profile["repack"] = json!(false);
-                    self.set_large_worker(true).await;
+                }
+                if let Some(cap) = large_cap {
+                    self.set_large_worker(Some(cap)).await;
                 }
                 match self
                     .launch_text(engine, model, &config, &profile, None)
@@ -690,7 +708,7 @@ impl Supervisor {
                 {
                     Ok(()) => return Ok(()),
                     Err(error) => {
-                        self.set_large_worker(false).await;
+                        self.set_large_worker(None).await;
                         load_error = Some(error);
                     }
                 }
@@ -780,13 +798,17 @@ impl Supervisor {
             } else {
                 Duration::from_secs(120)
             };
+        let mut exited_oom = false;
         while Instant::now() < deadline
-            && engine
-                .child
-                .as_mut()
-                .is_some_and(|c| c.try_wait().ok().flatten().is_none())
             && self.state.lock().unwrap().pid.is_some()
         {
+            if let Some(status) = engine.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                use std::os::unix::process::ExitStatusExt;
+                if status.signal() == Some(libc::SIGKILL) || status.code() == Some(137) {
+                    exited_oom = true;
+                }
+                break;
+            }
             if self.engine_socket().exists() && self.healthy().await {
                 self.state.lock().unwrap().loaded = Some(model.into());
                 return Ok(());
@@ -803,6 +825,9 @@ impl Supervisor {
         } else {
             None
         };
+        if load_error == Some("model-out-of-memory") || exited_oom {
+            self.state.lock().unwrap().failure = Some(MEMORY_BUDGET_EXCEEDED.into());
+        }
         let failure = self.state.lock().unwrap().failure.clone();
         Err(load_error.map_or_else(
             || inference_failure(failure, "runtime could not load model within budget"),
@@ -1574,22 +1599,60 @@ impl Supervisor {
                 "/v1/preferences" => Ok(Some((200, self.preferences.lock().unwrap().snapshot()))),
                 "/health" | "/status" => Ok(Some((200, self.status()))),
                 "/v1/models" => {
-                    let config = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .config
-                        .clone();
+                    let (config, hw, loaded, loaded_backend) = {
+                        let s = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (
+                            s.config.clone(),
+                            s.hw.clone(),
+                            s.loaded.clone(),
+                            s.backend.clone(),
+                        )
+                    };
                     let data = config["models"].as_object().into_iter().flatten().map(|(id, m)| {
                         let mut entry = json!({"id": id, "object": "model", "kind": m.get("kind").cloned().unwrap_or_else(|| json!("llm"))});
                         if entry["kind"] == "llm" {
-                            entry["context"] = json!(policy::context_for_model(&config, id));
+                            let effective_backend = if loaded.as_deref() == Some(id.as_str()) {
+                                loaded_backend.clone()
+                            } else {
+                                None
+                            }
+                            .or_else(|| {
+                                policy::execution_plan(&config, id, &hw)
+                                    .ok()
+                                    .and_then(|plan| plan["backend"].as_str().map(str::to_owned))
+                            })
+                            .unwrap_or_else(|| "cpu".to_owned());
+                            entry["context"] = json!(policy::context_for_model_on_backend(
+                                &config,
+                                id,
+                                &effective_backend
+                            ));
                             if let Some(limits) = policy::model_limits(&config, id) {
                                 entry["max_context"] = json!(limits.max_context);
                                 entry["kv_bytes_per_token"] = json!(limits.kv_bytes_per_token);
                             }
                             if let Some(bytes) = m["path"].as_str().and_then(|path| std::fs::metadata(path).ok()).map(|meta| meta.len()) {
                                 entry["file_mib"] = json!(bytes.div_ceil(1_048_576));
+                            }
+                            let caps = policy::model_capabilities(&config, id);
+                            if let Some(arch) = m.get("architecture").and_then(Value::as_str).or_else(|| caps.as_ref().and_then(|c| c.architecture.as_deref())) {
+                                entry["architecture"] = json!(arch);
+                            }
+                            if let Some(has_tpl) = m.get("has_chat_template").and_then(Value::as_bool).or_else(|| caps.as_ref().map(|c| c.has_chat_template)) {
+                                entry["has_chat_template"] = json!(has_tpl);
+                            }
+                            if let Some(tools) = m.get("supports_tools").and_then(Value::as_bool).or_else(|| caps.as_ref().map(|c| c.supports_tools)) {
+                                entry["supports_tools"] = json!(tools);
+                            }
+                            if let Some((levels, default_level)) = policy::reasoning_levels(&config, id) {
+                                entry["supports_reasoning"] = json!(true);
+                                entry["supported_reasoning_levels"] = json!(levels);
+                                entry["default_reasoning_level"] = json!(default_level);
+                            } else {
+                                entry["supports_reasoning"] = json!(false);
                             }
                         }
                         let title = match m.get("title").and_then(Value::as_str) {
@@ -1804,6 +1867,16 @@ fn live_profile_matches_winner(
         }
     }
     true
+}
+
+fn large_worker_cap(variant_worker_mib: Option<u64>, ram_total_mib: u64, base_memory_mib: u64) -> u64 {
+    let safe_max = if ram_total_mib > 0 {
+        crate::scheduler::memory_policy::safe_max_cap_mib(ram_total_mib)
+    } else {
+        policy::LARGE_WORKER_MIB
+    };
+    let wanted = variant_worker_mib.unwrap_or(policy::LARGE_WORKER_MIB);
+    wanted.min(safe_max).max(base_memory_mib)
 }
 
 fn qwen_contexts(context: u64, backend: &str) -> Vec<u64> {
@@ -2150,5 +2223,76 @@ mod launch_plan_tests {
         assert!(!sup.prepare_manual_calibration_engine().await);
         assert!(sup.engine.lock().await.child.is_none());
         assert!(sup.state.lock().unwrap().pid.is_none());
+    }
+
+    #[test]
+    fn large_worker_cap_respects_variant_and_safe_max() {
+        // 8 GB RAM: safe_max = min(4915, 5120) = 4915 MiB
+        assert_eq!(large_worker_cap(Some(3072), 8 * 1024, 1900), 3072);
+        assert_eq!(large_worker_cap(Some(6144), 8 * 1024, 1900), 4915);
+        assert_eq!(large_worker_cap(Some(9216), 8 * 1024, 1900), 4915);
+        // 16 GB RAM (15 GiB MemTotal): safe_max = 9216 MiB
+        assert_eq!(large_worker_cap(Some(3072), 15 * 1024, 3072), 3072);
+        assert_eq!(large_worker_cap(Some(6144), 15 * 1024, 3072), 6144);
+        assert_eq!(large_worker_cap(Some(9216), 15 * 1024, 3072), 9216);
+        // 32 GB RAM: still bounded by variant.worker_mib, never flat 9216 for smaller variants
+        assert_eq!(large_worker_cap(Some(6144), 32 * 1024, 3072), 6144);
+    }
+
+    #[tokio::test]
+    async fn oom_stderr_and_sigkill_propagate_to_state_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let model_file = dir.path().join("model.gguf");
+        std::fs::write(&model_file, b"weights").unwrap();
+        let digest = policy::file_sha256(&model_file).unwrap();
+
+        // 1. Worker logs OOM to stderr and exits 1
+        let oom_server = dir.path().join("oom-server");
+        std::fs::write(&oom_server, "#!/bin/sh\necho 'ggml_backend_cuda_buffer_type_alloc_buffer: failed to allocate buffer (out of memory)' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&oom_server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = json!({
+            "schema": 1,
+            "backend": "cpu",
+            "gpu_device": null,
+            "context": 4096,
+            "memory_mib": 1900,
+            "idle_seconds": 300,
+            "default_model": "m",
+            "models": {"m": {"path": model_file.to_string_lossy(), "sha256": digest}},
+            "runtimes": {"cpu": {"server": oom_server.to_string_lossy()}},
+            "calibration": [],
+        });
+        let sup = Supervisor::new(config.clone(), dir.path(), None).unwrap();
+        let mut engine = sup.engine.lock().await;
+        let err = sup
+            .launch_text(&mut engine, "m", &config, &json!({"backend": "cpu"}), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Failure::ModelLoad("model-out-of-memory")));
+        assert_eq!(
+            sup.state.lock().unwrap().failure.as_deref(),
+            Some(MEMORY_BUDGET_EXCEEDED)
+        );
+        drop(engine);
+
+        // 2. Worker killed by SIGKILL (OOM killer / earlyoom) with empty stderr
+        let kill_server = dir.path().join("kill-server");
+        std::fs::write(&kill_server, "#!/bin/sh\nkill -9 $$\n").unwrap();
+        std::fs::set_permissions(&kill_server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut kill_cfg = config;
+        kill_cfg["runtimes"]["cpu"]["server"] = json!(kill_server.to_string_lossy());
+        let sup2 = Supervisor::new(kill_cfg.clone(), dir.path(), None).unwrap();
+        let mut engine2 = sup2.engine.lock().await;
+        let err2 = sup2
+            .launch_text(&mut engine2, "m", &kill_cfg, &json!({"backend": "cpu"}), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, Failure::ModelLoad("model-out-of-memory")));
+        assert_eq!(
+            sup2.state.lock().unwrap().failure.as_deref(),
+            Some(MEMORY_BUDGET_EXCEEDED)
+        );
     }
 }

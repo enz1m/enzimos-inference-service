@@ -1143,8 +1143,10 @@ impl Scheduler {
 
     fn active_policy(&self) -> memory_policy::Stored {
         let mut policy = lock(&self.inner).policy.stored.clone();
-        if policy.cap_mib.is_none() && self.legacy().is_some_and(|s| lock(&s.state).large_worker) {
-            policy.cap_mib = Some(crate::policy::LARGE_WORKER_MIB);
+        if policy.cap_mib.is_none()
+            && let Some(cap) = self.legacy().and_then(|s| lock(&s.state).large_worker_mib)
+        {
+            policy.cap_mib = Some(cap);
         }
         policy
     }
