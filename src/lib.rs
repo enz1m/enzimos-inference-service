@@ -4,6 +4,7 @@
 //! It executes local models only; provider routing belongs to enzimos-ai-gateway.
 pub mod ai_socket;
 pub mod calibrate;
+pub mod hardware;
 pub mod http;
 pub mod models;
 pub mod policy;

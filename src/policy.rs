@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, io::Read, os::unix::fs::MetadataExt, path::Path};
 
-pub const BACKENDS: [&str; 4] = ["cpu", "vulkan", "sycl", "cuda"];
+pub const BACKENDS: [&str; 5] = ["cpu", "vulkan", "sycl", "cuda", "rocm"];
 
 pub fn get_u64(config: &Value, key: &str, default: u64) -> u64 {
     config.get(key).and_then(Value::as_u64).unwrap_or(default)
@@ -110,6 +110,19 @@ pub(crate) fn model_capabilities(
     let caps = crate::models::gguf_capabilities(path);
     cache.lock().ok()?.insert(key, caps.clone());
     caps
+}
+
+/// Whether `model` can serve `/v1/embeddings` via `llama-server --embeddings`.
+pub fn supports_embeddings(config: &Value, model: &str) -> bool {
+    if kind(config, model) != "llm" {
+        return false;
+    }
+    let item = &config["models"][model];
+    if item["embeddings"] == json!(false) {
+        return false;
+    }
+    item["embeddings"] == json!(true)
+        || model_capabilities(config, model).is_some_and(|caps| caps.supports_embeddings)
 }
 
 /// Supported thinking-effort levels and default level for `model`, or `None`
@@ -674,10 +687,32 @@ fn has_gpu_device(hw: &Value) -> bool {
         })
 }
 
+/// Priority order for automatic GPU backend selection.
+const GPU_PRIORITY: [&str; 4] = ["cuda", "rocm", "sycl", "vulkan"];
+
+fn driver_supports_backend(hw: &Value, backend: &str) -> bool {
+    hw["devices"].as_array().is_some_and(|devices| {
+        devices.iter().any(|dev| {
+            let driver = dev["driver"].as_str().unwrap_or_default();
+            match backend {
+                "cuda" => driver == "nvidia",
+                "rocm" => driver == "amdgpu",
+                "sycl" => matches!(driver, "xe" | "i915"),
+                "vulkan" => matches!(driver, "nvidia" | "nouveau" | "amdgpu" | "radeon" | "xe" | "i915"),
+                _ => false,
+            }
+        })
+    })
+}
+
 fn uncalibrated_default(config: &Value, hw: &Value) -> String {
-    // Only Vulkan is eligible as an uncalibrated GPU prior; never SYCL or CUDA.
-    if has_gpu_device(hw) && config["runtimes"].get("vulkan").is_some() {
-        return "vulkan".into();
+    if !has_gpu_device(hw) {
+        return "cpu".into();
+    }
+    for backend in GPU_PRIORITY {
+        if config["runtimes"].get(backend).is_some() && driver_supports_backend(hw, backend) {
+            return backend.into();
+        }
     }
     "cpu".into()
 }
@@ -691,10 +726,14 @@ pub fn execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, 
     match config["processing_unit"].as_str() {
         Some("cpu") if backend == "auto" => backend = "cpu".into(),
         Some("gpu") if matches!(backend.as_str(), "auto" | "cpu") => {
-            if let Some(gpu) = BACKENDS
+            if let Some(gpu) = GPU_PRIORITY
                 .into_iter()
-                .skip(1)
-                .find(|gpu| config["runtimes"].get(gpu).is_some())
+                .find(|gpu| config["runtimes"].get(gpu).is_some() && driver_supports_backend(hw, gpu))
+                .or_else(|| {
+                    GPU_PRIORITY
+                        .into_iter()
+                        .find(|gpu| config["runtimes"].get(gpu).is_some())
+                })
             {
                 backend = gpu.into();
             }
@@ -778,7 +817,11 @@ pub fn server_command(
         s("--ctx-size"),
         context_for_model_on_backend(config, model, backend).to_string(),
         s("--parallel"),
-        s("1"),
+        config
+            .get("max_concurrent")
+            .and_then(Value::as_u64)
+            .map_or(1, |n| n.clamp(1, 8))
+            .to_string(),
         s("--threads"),
         cpus.to_string(),
         s("--threads-batch"),
@@ -858,7 +901,18 @@ pub fn server_command(
             .or_else(|| runtime.get("device").and_then(Value::as_str))
             .filter(|device| !device.is_empty())
     };
-    if let Some(device) = device {
+    let multi_gpu_split = backend != "cpu"
+        && (config["multi_gpu_split"] == json!(true) || options["multi_gpu_split"] == json!(true));
+    if multi_gpu_split {
+        args.extend([s("--split-mode"), s("layer")]);
+    }
+    if item["embeddings"] == json!(true) || options["embeddings"] == json!(true) {
+        args.extend([s("--embeddings"), s("--pooling"), s("mean")]);
+    }
+    // Never pass a single --device together with --split-mode layer.
+    if !multi_gpu_split
+        && let Some(device) = device
+    {
         if !valid_device_name(device) {
             return Err("invalid GPU device".into());
         }
@@ -875,10 +929,16 @@ pub fn valid_device_name(name: &str) -> bool {
 /// Whether `device` is one of `backend`'s own devices: llama.cpp names them
 /// after the backend and an index, as in `Vulkan1` or `CUDA0`.
 fn runtime_device(backend: &str, device: &str) -> bool {
-    device.len() > backend.len()
-        && device.is_char_boundary(backend.len())
-        && device[..backend.len()].eq_ignore_ascii_case(backend)
-        && device[backend.len()..].bytes().all(|b| b.is_ascii_digit())
+    let prefix = if backend == "rocm" && device.len() > 3 && device[..3].eq_ignore_ascii_case("hip")
+    {
+        "hip"
+    } else {
+        backend
+    };
+    device.len() > prefix.len()
+        && device.is_char_boundary(prefix.len())
+        && device[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && device[prefix.len()..].bytes().all(|b| b.is_ascii_digit())
 }
 
 /// One graphics device a GPU runtime can use.
@@ -962,6 +1022,7 @@ pub fn check_request(
 ) -> Result<String, String> {
     if ![
         "/v1/chat/completions",
+        "/v1/embeddings",
         "/completion",
         "/tokenize",
         "/v1/models/warmup",
@@ -979,6 +1040,23 @@ pub fn check_request(
         .filter(|m| config["models"].get(*m).is_some() && kind(config, m) == "llm")
         .ok_or("unknown text model")?
         .to_owned();
+    if path == "/v1/embeddings" {
+        if !supports_embeddings(config, &model) {
+            return Err(format!("model {model} does not support embeddings"));
+        }
+        let valid_input = match body.get("input") {
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            _ => false,
+        };
+        if !valid_input {
+            return Err("input required".into());
+        }
+        if RESERVED.iter().any(|k| body.contains_key(*k)) {
+            return Err("request contains a reserved runtime option".into());
+        }
+        return Ok(model);
+    }
     if !matches!(path, "/tokenize" | "/v1/models/warmup") {
         if path == "/v1/chat/completions" && body.contains_key("n_predict") {
             return Err("native output override is reserved".into());
@@ -1403,7 +1481,16 @@ pub(crate) mod tests {
         config["runtimes"]["cuda"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "c1"});
         config["runtimes"]["sycl"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "s1"});
         assert_eq!(execution_plan(&config, "m", &amd_gpu).unwrap()["backend"], "cpu");
-        assert_eq!(execution_plan(&config, "m", &intel_gpu).unwrap()["backend"], "cpu");
+        assert_eq!(execution_plan(&config, "m", &intel_gpu).unwrap()["backend"], "sycl");
+
+        // NVIDIA prefers CUDA and AMD prefers ROCm over Vulkan when installed.
+        let nvidia_gpu = json!({"cpu_model": "z", "worker_cpus": [0, 1], "devices": [
+            {"render_node": "/dev/dri/renderD128", "vendor": "0x10de", "device": "0x1eb8", "driver": "nvidia"}
+        ]});
+        config["runtimes"]["vulkan"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "v1"});
+        config["runtimes"]["rocm"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "r1"});
+        assert_eq!(execution_plan(&config, "m", &nvidia_gpu).unwrap()["backend"], "cuda");
+        assert_eq!(execution_plan(&config, "m", &amd_gpu).unwrap()["backend"], "rocm");
 
         // Shared memory budget policy: 8 GiB hosts keep 1900 MiB, >= 12 GiB hosts get 3072 MiB,
         // and validation accepts up to MAX_MEMORY_MIB (4096 MiB).
@@ -1413,5 +1500,38 @@ pub(crate) mod tests {
         assert!(validate(&config, false).is_ok());
         config["memory_mib"] = json!(5120);
         assert!(validate(&config, false).is_err());
+    }
+
+    #[test]
+    fn server_command_parallel_split_mode_rocm_and_embeddings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        config["runtimes"]["cuda"] = json!({"server": config["runtimes"]["cpu"]["server"], "device": "CUDA0"});
+        config["runtimes"]["rocm"] = json!({"server": config["runtimes"]["cpu"]["server"]});
+        config["max_concurrent"] = json!(4);
+        config["multi_gpu_split"] = json!(true);
+        config["models"]["m"]["embeddings"] = json!(true);
+
+        let args = server_command(&config, "m", "cuda", &dir.path().join("s.sock"), None, 4).unwrap();
+        let p_idx = args.iter().position(|a| a == "--parallel").unwrap();
+        assert_eq!(args[p_idx + 1], "4", "--parallel honors max_concurrent");
+        assert!(args.windows(2).any(|w| w == ["--split-mode", "layer"]), "split mode set");
+        assert!(!args.iter().any(|a| a == "--device"), "--device omitted when --split-mode layer is active");
+        assert!(args.iter().any(|a| a == "--embeddings"), "--embeddings passed for embedding model");
+
+        assert!(runtime_device("rocm", "ROCm0"), "ROCm0 matches rocm");
+        assert!(runtime_device("rocm", "HIP0"), "HIP0 matches rocm");
+        assert!(!runtime_device("rocm", "CUDA0"), "CUDA0 does not match rocm");
+
+        let mut emb = json!({"model": "m", "input": "hello"}).as_object().unwrap().clone();
+        assert_eq!(check_request("/v1/embeddings", &mut emb, &config).unwrap(), "m");
+        let mut empty_emb = json!({"model": "m", "input": ""}).as_object().unwrap().clone();
+        assert!(check_request("/v1/embeddings", &mut empty_emb, &config).is_err());
+
+        // A model that does not support embeddings gets a clear rejection.
+        config["models"]["m"]["embeddings"] = json!(false);
+        let mut non_emb = json!({"model": "m", "input": "hello"}).as_object().unwrap().clone();
+        let err = check_request("/v1/embeddings", &mut non_emb, &config).unwrap_err();
+        assert!(err.contains("does not support embeddings"), "got: {err}");
     }
 }

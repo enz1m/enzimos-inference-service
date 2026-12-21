@@ -151,6 +151,8 @@ pub struct GgufCapabilities {
     pub supports_tools: bool,
     /// Whether the chat template supports toggleable thinking/reasoning.
     pub supports_reasoning: bool,
+    /// Whether the model can serve `/v1/embeddings` via `llama-server --embeddings`.
+    pub supports_embeddings: bool,
 }
 
 /// Inspects a GGUF file's header for architecture, context length, chat
@@ -171,6 +173,8 @@ pub fn gguf_capabilities(path: &Path) -> Option<GgufCapabilities> {
     let mut architecture = None;
     let mut template = None;
     let mut contexts = std::collections::BTreeMap::<String, u64>::new();
+    let mut has_pooling = false;
+    let mut has_embedding_len = false;
     let mut budget = GgufBudget::new();
     for _ in 0..entries {
         let key = read_string(&mut reader, &mut budget).ok()?;
@@ -183,6 +187,16 @@ pub fn gguf_capabilities(path: &Path) -> Option<GgufCapabilities> {
             let nums = read_numbers(&mut reader, kind, &mut budget).ok()?;
             if let Some(&ctx) = nums.first() {
                 contexts.insert(key, ctx);
+            }
+        } else if key.ends_with(".pooling_type") {
+            let nums = read_numbers(&mut reader, kind, &mut budget).ok()?;
+            if nums.first().is_some_and(|&v| v > 0) {
+                has_pooling = true;
+            }
+        } else if key.ends_with(".embedding_length") {
+            let nums = read_numbers(&mut reader, kind, &mut budget).ok()?;
+            if nums.first().is_some_and(|&v| v > 0) {
+                has_embedding_len = true;
             }
         } else {
             read_value(&mut reader, kind, false, 0, &mut budget).ok()?;
@@ -202,12 +216,19 @@ pub fn gguf_capabilities(path: &Path) -> Option<GgufCapabilities> {
                 || t.contains("<|think|>")
                 || t.contains("<|channel>thought")
         });
+    let supports_embeddings = has_pooling
+        || has_embedding_len
+        || matches!(
+            architecture.as_deref(),
+            Some("bert" | "nomic-bert" | "jina-bert-v2" | "bge" | "e5" | "snowflake-arctic-embed")
+        );
     Some(GgufCapabilities {
         architecture,
         context_length,
         has_chat_template,
         supports_tools,
         supports_reasoning,
+        supports_embeddings,
     })
 }
 
@@ -486,17 +507,18 @@ pub fn fresh_config(runtimes: &Path) -> Value {
     config
 }
 
-/// Makes an installed Vulkan runtime available to existing model registries.
+/// Makes installed GPU runtimes (`vulkan`, `cuda`, `rocm`, `sycl`) available to existing model registries.
 pub fn adopt_vulkan(config: &mut Value, runtimes: &Path) {
-    let path = runtimes.join("vulkan/llama-server");
-    if let Some(registered) = config["runtimes"].as_object_mut()
-        && !registered.contains_key("vulkan")
-        && path.is_file()
-    {
-        registered.insert(
-            "vulkan".into(),
-            json!({"server": path, "revision": "installed"}),
-        );
+    if let Some(registered) = config["runtimes"].as_object_mut() {
+        for backend in ["vulkan", "cuda", "rocm", "sycl"] {
+            let path = runtimes.join(backend).join("llama-server");
+            if !registered.contains_key(backend) && path.is_file() {
+                registered.insert(
+                    backend.into(),
+                    json!({"server": path, "revision": "installed"}),
+                );
+            }
+        }
     }
 }
 

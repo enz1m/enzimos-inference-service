@@ -1168,6 +1168,80 @@ impl Scheduler {
             eprintln!("inference: applying the AI memory cap failed: {e}");
         }
     }
+
+    /// Returns the currently loaded AI memory policy overrides.
+    pub fn memory_policy_stored(&self) -> memory_policy::Stored {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy
+            .stored
+            .clone()
+    }
+
+    /// Re-reads `ai-memory.json` from the state directory and re-applies the cap.
+    pub async fn reload_memory_policy(&self) -> memory_policy::Stored {
+        let path = self
+            .cfg
+            .state_dir
+            .as_ref()
+            .map(|d| d.join("ai-memory.json"));
+        let store = memory_policy::Store::open(path);
+        let stored = store.stored.clone();
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.policy = store;
+        }
+        self.apply_cap().await;
+        stored
+    }
+
+    pub(crate) fn commit_config(
+        &self,
+        config: &std::path::Path,
+        bytes: &[u8],
+        cap_mib: Option<u64>,
+        gpu_cap_mib: Option<u64>,
+        idle_unload_seconds: Option<u64>,
+    ) -> Result<memory_policy::Stored, String> {
+        let machine = self.machine();
+        let ram_max = memory_policy::safe_max_cap_mib(machine.ram_total_mib);
+        let gpu_max = memory_policy::gpu_safe_max_mib(&machine.gpus);
+        let next = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = &inner.policy.stored;
+            let next = memory_policy::Stored {
+                schema: 1,
+                revision: current.revision.saturating_add(1),
+                cap_mib: cap_mib
+                    .map(|v| v.clamp(memory_policy::MIN_CAP_MIB, ram_max))
+                    .or(current.cap_mib),
+                gpu_cap_mib: gpu_cap_mib
+                    .map(|v| if gpu_max == 0 { 0 } else { v.min(gpu_max) })
+                    .or(current.gpu_cap_mib),
+                idle_unload_seconds: idle_unload_seconds
+                    .map(|v| {
+                        v.clamp(
+                            *memory_policy::IDLE_RANGE.start(),
+                            *memory_policy::IDLE_RANGE.end(),
+                        )
+                    })
+                    .or(current.idle_unload_seconds),
+            };
+            inner
+                .policy
+                .commit_config(next.clone(), config, bytes)
+                .map_err(|e| format!("failed to persist AI configuration: {e}"))?;
+            next
+        };
+        Ok(next)
+    }
 }
 
 /// The unit that carries the cap: `enzimos-ai.slice` when the service runs

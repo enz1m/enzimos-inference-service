@@ -376,7 +376,7 @@ pub fn probe(config: &Value) -> Value {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let devices = stdout.lines().filter_map(|l| {
                     let (id, description) = l.trim_start().split_once(':')?;
-                    let digits = ["Vulkan", "SYCL", "CUDA"].iter().find_map(|p| id.strip_prefix(p))?;
+                    let digits = ["Vulkan", "SYCL", "CUDA", "ROCm", "HIP"].iter().find_map(|p| id.strip_prefix(p))?;
                     (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then(|| json!({"id": id, "description": description.trim()}))
                 }).collect::<Vec<_>>();
                 let code = output.status.code();

@@ -74,6 +74,10 @@ pub struct Preferences {
 }
 
 impl Preferences {
+    pub fn set_validator(&mut self, validate: Validate) {
+        self.validate = validate;
+    }
+
     pub fn new(
         defaults: Map<String, Value>,
         path: Option<&Path>,

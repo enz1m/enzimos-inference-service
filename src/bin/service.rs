@@ -35,8 +35,9 @@ fn main() -> ExitCode {
     let (Some(config), Some(socket)) = (config, socket) else {
         return usage();
     };
+    let config_path = PathBuf::from(&config);
     // Catalog workers may run before any chat or speech model is registered.
-    let config = match std::fs::read(&config) {
+    let config = match std::fs::read(&config_path) {
         Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw).ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Some(enzimos_inference_service::models::fresh_config(
@@ -96,6 +97,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        supervisor.set_config_path(config_path);
         supervisor.set_qualification_state(state.as_deref());
         hook(&scheduler, Arc::downgrade(&supervisor));
         scheduler.set_legacy(Arc::downgrade(&supervisor));

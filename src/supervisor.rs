@@ -100,6 +100,7 @@ pub struct Engine {
     openvino_key: Option<String>,
     openvino_leaf: Option<openvino::RemoveLeaf>,
     openvino_cache: Option<openvino::CompileCache>,
+    embeddings: bool,
 }
 
 struct CacheKey {
@@ -144,7 +145,9 @@ pub struct Supervisor {
     pub state: Mutex<State>,
     pub engine: tokio::sync::Mutex<Engine>,
     pub directory: PathBuf,
-    base: Value,
+    base: Mutex<Value>,
+    config_path: Mutex<Option<PathBuf>>,
+    models_dir: Mutex<Option<PathBuf>>,
     preferences: Mutex<Preferences>,
     uid: u32,
     /// Wakes the monitor as soon as a worker starts.
@@ -262,6 +265,55 @@ impl Drop for Speech<'_> {
     }
 }
 
+fn build_preferences_validator(checked: Value) -> preferences::Validate {
+    Box::new(move |value| {
+        if value.len() != PREFERENCE_KEYS.len()
+            || !PREFERENCE_KEYS.iter().all(|k| value.contains_key(*k))
+        {
+            return Err("unknown inference preference".into());
+        }
+        if !value["cpu_threads"].is_null() && !matches!(value["cpu_threads"].as_u64(), Some(1 | 2))
+        {
+            return Err("CPU threads must be1 or2 or null".into());
+        }
+        for (key, low, high) in [
+            ("memory_mib", policy::MIN_MEMORY_MIB, policy::MAX_MEMORY_MIB),
+            ("idle_seconds", 1, 3600),
+        ] {
+            if !value[key]
+                .as_u64()
+                .is_some_and(|v| value[key].is_u64() && (low..=high).contains(&v))
+            {
+                return Err("resource preference outside supported policy".into());
+            }
+        }
+        if !policy::valid_context(&value["context"]) {
+            return Err("context outside supported policy".into());
+        }
+        if !value["gpu_device"].is_null()
+            && !value["gpu_device"]
+                .as_str()
+                .is_some_and(policy::valid_device_name)
+        {
+            return Err("invalid GPU device".into());
+        }
+        if !matches!(
+            value["processing_unit"].as_str(),
+            Some("auto" | "cpu" | "gpu" | "npu")
+        ) {
+            return Err("invalid processing unit".into());
+        }
+        let backend = value["backend"].as_str().unwrap_or_default();
+        if backend != "auto" && checked["runtimes"].get(backend).is_none() {
+            return Err("requested runtime not installed".into());
+        }
+        if !policy::valid_text_default(&checked, &value["default_model"]) {
+            return Err("registered text model required".into());
+        }
+        Ok(value)
+    })
+}
+
 impl Supervisor {
     #[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
     pub fn new(
@@ -274,54 +326,7 @@ impl Supervisor {
         let defaults = json!({"cpu_threads": config.get("cpu_threads").cloned().unwrap_or(Value::Null), "memory_mib": config.get("memory_mib").cloned().unwrap_or_else(|| json!(policy::default_memory_mib())),
             "idle_seconds": config.get("idle_seconds").cloned().unwrap_or_else(|| json!(60)), "context": config["context"].clone(),
             "backend": config.get("backend").cloned().unwrap_or(json!("auto")), "default_model": config["default_model"], "gpu_device": config["gpu_device"], "processing_unit": config.get("processing_unit").cloned().unwrap_or(json!("auto"))});
-        let checked = config.clone();
-        let validate: preferences::Validate = Box::new(move |value| {
-            if value.len() != PREFERENCE_KEYS.len()
-                || !PREFERENCE_KEYS.iter().all(|k| value.contains_key(*k))
-            {
-                return Err("unknown inference preference".into());
-            }
-            if !value["cpu_threads"].is_null()
-                && !matches!(value["cpu_threads"].as_u64(), Some(1 | 2))
-            {
-                return Err("CPU threads must be1 or2 or null".into());
-            }
-            for (key, low, high) in [
-                ("memory_mib", policy::MIN_MEMORY_MIB, policy::MAX_MEMORY_MIB),
-                ("idle_seconds", 1, 3600),
-            ] {
-                if !value[key]
-                    .as_u64()
-                    .is_some_and(|v| value[key].is_u64() && (low..=high).contains(&v))
-                {
-                    return Err("resource preference outside supported policy".into());
-                }
-            }
-            if !policy::valid_context(&value["context"]) {
-                return Err("context outside supported policy".into());
-            }
-            if !value["gpu_device"].is_null()
-                && !value["gpu_device"]
-                    .as_str()
-                    .is_some_and(policy::valid_device_name)
-            {
-                return Err("invalid GPU device".into());
-            }
-            if !matches!(
-                value["processing_unit"].as_str(),
-                Some("auto" | "cpu" | "gpu" | "npu")
-            ) {
-                return Err("invalid processing unit".into());
-            }
-            let backend = value["backend"].as_str().unwrap_or_default();
-            if backend != "auto" && checked["runtimes"].get(backend).is_none() {
-                return Err("requested runtime not installed".into());
-            }
-            if !policy::valid_text_default(&checked, &value["default_model"]) {
-                return Err("registered text model required".into());
-            }
-            Ok(value)
-        });
+        let validate = build_preferences_validator(config.clone());
         let preferences =
             Preferences::new(defaults.as_object().unwrap().clone(), preferences, validate)
                 .map_err(|e| format!("{e:?}"))?;
@@ -359,7 +364,9 @@ impl Supervisor {
             }),
             engine: tokio::sync::Mutex::new(Engine::default()),
             directory: directory.to_path_buf(),
-            base,
+            base: Mutex::new(base),
+            config_path: Mutex::new(None),
+            models_dir: Mutex::new(None),
             preferences: Mutex::new(preferences),
             uid: unsafe { libc::getuid() },
             started: tokio::sync::Notify::new(),
@@ -378,6 +385,31 @@ impl Supervisor {
             openvino_preempt: Arc::new(tokio::sync::Notify::new()),
             openvino_requested: Arc::new(tokio::sync::Notify::new()),
         }))
+    }
+
+    pub fn set_config_path(&self, path: PathBuf) {
+        *self.config_path.lock().unwrap() = Some(path);
+    }
+
+    pub fn set_models_dir(&self, path: PathBuf) {
+        *self.models_dir.lock().unwrap() = Some(path);
+    }
+
+    fn effective_models_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = self.models_dir.lock().unwrap().clone() {
+            return Some(dir);
+        }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return Some(PathBuf::from(xdg).join("models"));
+        }
+        self.config_path
+            .lock()
+            .unwrap()
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|root| root.join("data").join("models"))
     }
 
     pub fn engine_socket(&self) -> PathBuf {
@@ -440,6 +472,7 @@ impl Supervisor {
         self.set_large_worker(None).await;
         engine.openvino_leaf = None;
         engine.openvino_cache = None;
+        engine.embeddings = false;
         let _ = std::fs::remove_file(self.engine_socket());
     }
 
@@ -482,7 +515,17 @@ impl Supervisor {
         model: &str,
         has_image: bool,
     ) -> Result<(), Failure> {
-        self.start_inner(engine, model, None, true, has_image).await
+        self.start_inner(engine, model, None, true, has_image, false)
+            .await
+    }
+
+    pub async fn start_for_embeddings(
+        &self,
+        engine: &mut Engine,
+        model: &str,
+    ) -> Result<(), Failure> {
+        self.start_inner(engine, model, None, false, false, true)
+            .await
     }
 
     async fn start_on(
@@ -491,7 +534,8 @@ impl Supervisor {
         model: &str,
         runtime: Option<&str>,
     ) -> Result<(), Failure> {
-        self.start_inner(engine, model, runtime, false, false).await
+        self.start_inner(engine, model, runtime, false, false, false)
+            .await
     }
 
     fn cpu_execution_plan(config: &Value, model: &str, hw: &Value) -> Result<Value, Failure> {
@@ -518,6 +562,7 @@ impl Supervisor {
         runtime: Option<&str>,
         qualify: bool,
         has_image: bool,
+        need_embeddings: bool,
     ) -> Result<(), Failure> {
         let alive = engine
             .child
@@ -548,6 +593,7 @@ impl Supervisor {
         if runtime.is_none()
             && alive
             && engine.openvino_leaf.is_none()
+            && engine.embeddings == need_embeddings
             && !saved_winner_mismatch
             && !(qualify
                 && (engine.context_fallback
@@ -600,7 +646,7 @@ impl Supervisor {
         if large
             && (memory_constrained
                 || policy::memory_mib(&config) != policy::default_memory_mib() as f64
-                || self.base["memory_mib"].is_number())
+                || self.base.lock().unwrap()["memory_mib"].is_number())
         {
             self.state.lock().unwrap().failure = Some(MEMORY_BUDGET_EXCEEDED.into());
             return Err(Failure::ModelLoad("model-out-of-memory"));
@@ -623,11 +669,24 @@ impl Supervisor {
                 .get()
                 .cloned()
                 .unwrap_or_else(|| policy::list_gpus(&config));
+            let backend_rank = |rt: &str| match rt {
+                "cuda" => 4_u8,
+                "rocm" => 3,
+                "sycl" => 2,
+                "vulkan" => 1,
+                _ => 0,
+            };
             if let Some(device) = devices
                 .iter()
-                .filter(|gpu| matches!(gpu.runtime.as_str(), "vulkan" | "cuda"))
+                .filter(|gpu| backend_rank(&gpu.runtime) > 0)
                 .filter(|gpu| config["gpu_device"].as_str().is_none_or(|id| id == gpu.id))
-                .max_by_key(|gpu| gpu.memory_mib)
+                .max_by_key(|gpu| {
+                    (
+                        gpu.memory_mib >= variant.gpu_mib,
+                        backend_rank(&gpu.runtime),
+                        gpu.memory_mib,
+                    )
+                })
             {
                 config["backend"] = json!(device.runtime);
                 config["gpu_device"] = json!(device.id);
@@ -702,11 +761,17 @@ impl Supervisor {
                 if let Some(cap) = large_cap {
                     self.set_large_worker(Some(cap)).await;
                 }
+                if need_embeddings {
+                    profile["embeddings"] = json!(true);
+                }
                 match self
                     .launch_text(engine, model, &config, &profile, None)
                     .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        engine.embeddings = need_embeddings;
+                        return Ok(());
+                    }
                     Err(error) => {
                         self.set_large_worker(None).await;
                         load_error = Some(error);
@@ -799,10 +864,12 @@ impl Supervisor {
                 Duration::from_secs(120)
             };
         let mut exited_oom = false;
-        while Instant::now() < deadline
-            && self.state.lock().unwrap().pid.is_some()
-        {
-            if let Some(status) = engine.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+        while Instant::now() < deadline && self.state.lock().unwrap().pid.is_some() {
+            if let Some(status) = engine
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+            {
                 use std::os::unix::process::ExitStatusExt;
                 if status.signal() == Some(libc::SIGKILL) || status.code() == Some(137) {
                     exited_oom = true;
@@ -980,12 +1047,20 @@ impl Supervisor {
             armed: true,
         };
         let has_image = openvino::body_has_image(&body);
-        let mut native_openvino = self
-            .try_openvino_text(&mut engine, &config, &model, path, &body)
-            .await;
+        let need_embeddings = path == "/v1/embeddings";
+        let mut native_openvino = if need_embeddings {
+            false
+        } else {
+            self.try_openvino_text(&mut engine, &config, &model, path, &body)
+                .await
+        };
         if !native_openvino {
-            self.start_for_request(&mut engine, &model, has_image)
-                .await?;
+            if need_embeddings {
+                self.start_for_embeddings(&mut engine, &model).await?;
+            } else {
+                self.start_for_request(&mut engine, &model, has_image)
+                    .await?;
+            }
         }
         let mut abort = abort;
         let mut body = Value::Object(body);
@@ -1501,7 +1576,7 @@ impl Supervisor {
         };
         {
             let mut s = self.state.lock().unwrap();
-            let mut config = self.base.clone();
+            let mut config = self.base.lock().unwrap().clone();
             for (k, v) in &value {
                 config[k] = v.clone();
             }
@@ -1514,6 +1589,291 @@ impl Supervisor {
         s.profile = Value::Null;
         s.failure = None;
         Ok(Some((200, snapshot)))
+    }
+
+    fn install_reloaded_base(&self, config: Value, overwrite_prefs: bool) {
+        *self.base.lock().unwrap() = config.clone();
+        let merged = {
+            let mut prefs = self.preferences.lock().unwrap();
+            prefs.set_validator(build_preferences_validator(config.clone()));
+            if overwrite_prefs {
+                for key in [
+                    "backend",
+                    "default_model",
+                    "memory_mib",
+                    "idle_seconds",
+                    "gpu_device",
+                ] {
+                    if let Some(v) = config.get(key) {
+                        prefs.value.insert(key.to_owned(), v.clone());
+                    }
+                }
+            } else {
+                // Keep user preferences merged, dropping any that are no longer valid under the new base.
+                if let Some(b) = prefs.value.get("backend").and_then(Value::as_str)
+                    && b != "auto"
+                    && config["runtimes"].get(b).is_none()
+                {
+                    prefs.value.insert("backend".into(), json!("auto"));
+                }
+                if !policy::valid_text_default(&config, &prefs.value["default_model"]) {
+                    prefs
+                        .value
+                        .insert("default_model".into(), config["default_model"].clone());
+                }
+            }
+            let mut effective = config;
+            for (k, v) in &prefs.value {
+                effective[k] = v.clone();
+            }
+            effective
+        };
+        let mut s = self.state.lock().unwrap();
+        s.hw["worker_cpus"] = json!(cpu_budget(merged["cpu_threads"].as_u64()));
+        s.config = merged;
+    }
+
+    async fn reload_config(&self) -> Result<Option<(u16, Value)>, Failure> {
+        let busy = || {
+            Ok(Some((
+                409,
+                json!({"error": "inference jobs active; retry after completion"}),
+            )))
+        };
+        if self.state.lock().unwrap().jobs > 0 {
+            return busy();
+        }
+        let mut engine = self.engine.lock().await;
+        if self.state.lock().unwrap().jobs > 0 {
+            return busy();
+        }
+        let Some(path) = self.config_path.lock().unwrap().clone() else {
+            return Err(bad("no configuration path to reload"));
+        };
+        let raw =
+            std::fs::read(&path).map_err(|e| unavailable(format!("cannot read config: {e}")))?;
+        let mut config: Value =
+            serde_json::from_slice(&raw).map_err(|e| bad(format!("invalid config JSON: {e}")))?;
+        crate::models::adopt_vulkan(&mut config, Path::new(crate::models::RUNTIMES));
+        policy::validate(&config, true).map_err(bad)?;
+        self.install_reloaded_base(config, false);
+        self.stop(&mut engine).await;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.backend = None;
+            s.profile = Value::Null;
+            s.failure = None;
+        }
+        let scheduler = self.idle_policy.lock().unwrap().upgrade();
+        if let Some(scheduler) = scheduler {
+            let _ = scheduler.reload_memory_policy().await;
+        }
+        Ok(Some((200, json!({"reloaded": true}))))
+    }
+
+    async fn apply_config(
+        &self,
+        body: &Map<String, Value>,
+    ) -> Result<Option<(u16, Value)>, Failure> {
+        let busy = || {
+            Ok(Some((
+                409,
+                json!({"error": "inference jobs active; retry after completion"}),
+            )))
+        };
+        if self.state.lock().unwrap().jobs > 0 {
+            return busy();
+        }
+        let mut engine = self.engine.lock().await;
+        if self.state.lock().unwrap().jobs > 0 {
+            return busy();
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Apply {
+            backend: Option<String>,
+            gpu_device: Option<String>,
+            default_model: Option<String>,
+            memory_mib: Option<u64>,
+            idle_seconds: Option<u64>,
+            max_concurrent: Option<u64>,
+            multi_gpu_split: Option<bool>,
+            models: Option<std::collections::BTreeMap<String, Model>>,
+            memory_policy: Option<Limits>,
+        }
+        #[derive(serde::Deserialize, serde::Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Model {
+            path: PathBuf,
+            sha256: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            kind: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            title: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            architecture: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            supports_reasoning: Option<bool>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            embeddings: Option<bool>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            context: Option<u64>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Limits {
+            cap_mib: Option<u64>,
+            gpu_cap_mib: Option<u64>,
+            idle_unload_seconds: Option<u64>,
+        }
+        let req: Apply =
+            serde_json::from_value(Value::Object(body.clone())).map_err(|e| bad(e.to_string()))?;
+        if body.contains_key("backend") && req.backend.is_none() {
+            return Err(bad("invalid backend"));
+        }
+        let prev = self.base.lock().unwrap().clone();
+        let mut runtimes = prev
+            .get("runtimes")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for rt in policy::BACKENDS {
+            if !runtimes.contains_key(rt) {
+                let bin = Path::new(crate::models::RUNTIMES)
+                    .join(rt)
+                    .join("llama-server");
+                if bin.is_file() {
+                    runtimes.insert(rt.to_owned(), json!({"server": bin.to_string_lossy()}));
+                }
+            }
+        }
+
+        let mut config = prev.as_object().cloned().unwrap_or_default();
+        config.insert("runtimes".into(), Value::Object(runtimes));
+        // Adopt installed Vulkan runtime if available before validating `backend`.
+        let mut config_val = Value::Object(config);
+        crate::models::adopt_vulkan(&mut config_val, Path::new(crate::models::RUNTIMES));
+
+        // Validate `backend` before writing anything.
+        let backend = req
+            .backend
+            .as_deref()
+            .unwrap_or_else(|| prev["backend"].as_str().unwrap_or("auto"));
+        if backend != "auto" && config_val["runtimes"].get(backend).is_none() {
+            return Err(bad(format!(
+                "requested runtime '{backend}' is not installed"
+            )));
+        }
+        config_val["backend"] = json!(backend);
+        if body.contains_key("gpu_device") {
+            config_val["gpu_device"] = json!(req.gpu_device);
+        }
+        if !config_val["gpu_device"].is_null()
+            && !config_val["gpu_device"]
+                .as_str()
+                .is_some_and(policy::valid_device_name)
+        {
+            return Err(bad("invalid GPU device"));
+        }
+        if let Some(models) = req.models {
+            let store = self
+                .effective_models_dir()
+                .and_then(|d| d.canonicalize().ok());
+            let mut registry = prev["models"].as_object().cloned().unwrap_or_default();
+            registry.retain(|_, entry| entry["kind"] == "speech");
+            for (id, model) in models {
+                if registry.contains_key(&id) || model.kind.as_deref().is_some_and(|k| k != "llm") {
+                    return Err(bad("only text models can be managed"));
+                }
+                let root = store
+                    .as_deref()
+                    .ok_or_else(|| bad("model store unavailable"))?;
+                if model.path.parent() != Some(root)
+                    || model.path.canonicalize().ok().as_ref() != Some(&model.path)
+                    || !model.path.is_file()
+                {
+                    return Err(bad("expected a regular file in the model store"));
+                }
+                registry.insert(id, json!(model));
+            }
+            config_val["models"] = Value::Object(registry);
+        }
+        if body.contains_key("default_model")
+            || config_val["default_model"]
+                .as_str()
+                .is_some_and(|id| config_val["models"].get(id).is_none())
+        {
+            config_val["default_model"] = json!(req.default_model);
+        }
+        if let Some(v) = req.memory_mib {
+            config_val["memory_mib"] = json!(v);
+        }
+        if let Some(v) = req.idle_seconds {
+            config_val["idle_seconds"] = json!(v);
+        }
+        if let Some(v) = req.max_concurrent {
+            if !(1..=8).contains(&v) {
+                return Err(bad("invalid concurrency"));
+            }
+            config_val["max_concurrent"] = json!(v);
+        }
+        if let Some(v) = req.multi_gpu_split {
+            config_val["multi_gpu_split"] = json!(v);
+        }
+        policy::validate(&config_val, true).map_err(bad)?;
+        let path = self
+            .config_path
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| unavailable("no configuration path"))?;
+        let bytes = serde_json::to_vec_pretty(&config_val).map_err(|e| bad(e.to_string()))?;
+        let scheduler = self.idle_policy.lock().unwrap().upgrade();
+        let applied_mem_policy = if let Some(mp) = req.memory_policy {
+            let sched = scheduler
+                .as_ref()
+                .ok_or_else(|| unavailable("no memory scheduler"))?;
+            Some(
+                sched
+                    .commit_config(
+                        &path,
+                        &bytes,
+                        mp.cap_mib,
+                        mp.gpu_cap_mib,
+                        mp.idle_unload_seconds,
+                    )
+                    .map_err(unavailable)?,
+            )
+        } else {
+            crate::scheduler::memory_policy::write_private_atomic(&path, &bytes)
+                .map_err(|e| unavailable(format!("cannot persist config: {e}")))?;
+            None
+        };
+        // Both persisted cleanly: now commit in-memory state and stop the old worker.
+        self.install_reloaded_base(config_val, true);
+        self.stop(&mut engine).await;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.backend = None;
+            s.profile = Value::Null;
+            s.failure = None;
+        }
+
+        let mut reply = json!({"applied": true});
+        if let Some(stored) = applied_mem_policy {
+            if let Some(sched) = scheduler {
+                sched.apply_cap().await;
+            }
+            reply["memory_policy"] = json!({
+                "schema": stored.schema,
+                "revision": stored.revision,
+                "cap_mib": stored.cap_mib,
+                "gpu_cap_mib": stored.gpu_cap_mib,
+                "idle_unload_seconds": stored.idle_unload_seconds,
+            });
+        }
+        Ok(Some((200, reply)))
     }
 
     fn status(&self) -> Value {
@@ -1654,6 +2014,8 @@ impl Supervisor {
                             } else {
                                 entry["supports_reasoning"] = json!(false);
                             }
+                            entry["supports_embeddings"] =
+                                json!(policy::supports_embeddings(&config, id));
                         }
                         let title = match m.get("title").and_then(Value::as_str) {
                             // Existing registries store the artifact stem for the bundled Whisper model.
@@ -1687,9 +2049,14 @@ impl Supervisor {
         }
         let limit = if matches!(
             path,
-            "/v1/preferences" | "/v1/models/benchmark" | "/v1/calibration/run"
+            "/v1/preferences"
+                | "/v1/models/benchmark"
+                | "/v1/calibration/run"
+                | "/v1/config/reload"
         ) {
             4096
+        } else if path == "/v1/config/apply" {
+            256 * 1024
         } else if path == "/v1/models/warmup" {
             8192
         } else {
@@ -1707,6 +2074,12 @@ impl Supervisor {
         let body = body.as_object().cloned().unwrap_or_default();
         if path == "/v1/preferences" {
             return self.configure(&body).await;
+        }
+        if path == "/v1/config/reload" {
+            return self.reload_config().await;
+        }
+        if path == "/v1/config/apply" {
+            return self.apply_config(&body).await;
         }
         if path == "/v1/calibration/run" {
             return self.request_manual_calibration().await;
@@ -1869,7 +2242,11 @@ fn live_profile_matches_winner(
     true
 }
 
-fn large_worker_cap(variant_worker_mib: Option<u64>, ram_total_mib: u64, base_memory_mib: u64) -> u64 {
+fn large_worker_cap(
+    variant_worker_mib: Option<u64>,
+    ram_total_mib: u64,
+    base_memory_mib: u64,
+) -> u64 {
     let safe_max = if ram_total_mib > 0 {
         crate::scheduler::memory_policy::safe_max_cap_mib(ram_total_mib)
     } else {
@@ -2286,7 +2663,13 @@ mod launch_plan_tests {
         let sup2 = Supervisor::new(kill_cfg.clone(), dir.path(), None).unwrap();
         let mut engine2 = sup2.engine.lock().await;
         let err2 = sup2
-            .launch_text(&mut engine2, "m", &kill_cfg, &json!({"backend": "cpu"}), None)
+            .launch_text(
+                &mut engine2,
+                "m",
+                &kill_cfg,
+                &json!({"backend": "cpu"}),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err2, Failure::ModelLoad("model-out-of-memory")));
@@ -2294,5 +2677,241 @@ mod launch_plan_tests {
             sup2.state.lock().unwrap().failure.as_deref(),
             Some(MEMORY_BUDGET_EXCEEDED)
         );
+    }
+
+    #[tokio::test]
+    async fn apply_and_reload_config_persists_ai_memory_rebuilds_validator_and_preserves_prefs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let models_dir = dir.path().join("data/models");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let config_path = dir.path().join("inference.json");
+        let model_a = models_dir.join("a.gguf");
+        let model_b = models_dir.join("b.gguf");
+        std::fs::write(&model_a, b"model-a-bytes").unwrap();
+        std::fs::write(&model_b, b"model-b-bytes").unwrap();
+        let sha_a = policy::file_sha256(&model_a).unwrap();
+        let sha_b = policy::file_sha256(&model_b).unwrap();
+        let dummy_srv = dir.path().join("llama-server");
+        std::fs::write(&dummy_srv, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&dummy_srv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base_cfg = json!({
+            "schema": 1,
+            "backend": "cpu",
+            "gpu_device": null,
+            "context": 4096,
+            "memory_mib": 1900,
+            "idle_seconds": 300,
+            "default_model": "a",
+            "models": {"a": {"path": model_a.to_string_lossy(), "sha256": sha_a, "kind": "llm"}},
+            "runtimes": {"cpu": {"server": dummy_srv.to_string_lossy()}},
+        });
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&base_cfg).unwrap()).unwrap();
+
+        let prefs_path = state_dir.join("preferences.json");
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(crate::scheduler::Config::installed(
+            Some(state_dir.clone()),
+        ));
+        let sup = Supervisor::new(base_cfg, dir.path(), Some(&prefs_path)).unwrap();
+        sup.set_config_path(config_path.clone());
+        sup.set_models_dir(models_dir.clone());
+        sup.set_idle_policy(std::sync::Arc::downgrade(&scheduler));
+
+        // 1. Apply config with new model "b" inside models_dir and memory_policy cap_mib=2048.
+        let apply_body = json!({
+            "backend": "cpu",
+            "memory_mib": 2048,
+            "idle_seconds": 120,
+            "default_model": "b",
+            "models": {
+                "a": {"path": model_a.to_string_lossy(), "sha256": sha_a, "kind": "llm"},
+                "b": {"path": model_b.to_string_lossy(), "sha256": sha_b, "kind": "llm", "embeddings": true}
+            },
+            "memory_policy": {
+                "cap_mib": 2048,
+                "idle_unload_seconds": 120
+            }
+        });
+        let (status, reply) = sup
+            .apply_config(apply_body.as_object().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(reply["applied"], true);
+        assert_eq!(reply["memory_policy"]["schema"], 1);
+        assert_eq!(reply["memory_policy"]["revision"], 1);
+        assert_eq!(reply["memory_policy"]["cap_mib"], 2048);
+
+        // ai-memory.json must be mode 0600, schema 1, revision 1, and readable by Store::open.
+        let mem_path = state_dir.join("ai-memory.json");
+        let mode = std::fs::metadata(&mem_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let reopened = crate::scheduler::memory_policy::Store::open(Some(mem_path.clone()));
+        assert_eq!(reopened.stored.schema, 1);
+        assert_eq!(reopened.stored.revision, 1);
+        assert_eq!(reopened.stored.cap_mib, Some(2048));
+        assert_eq!(scheduler.memory_policy_stored().cap_mib, Some(2048));
+
+        // 2. Rebuilt preferences validator must accept the newly added model "b" and preserve cpu_threads.
+        let rev = sup.preferences.lock().unwrap().revision.clone();
+        let pref_body = json!({
+            "schema_version": 1,
+            "revision": rev,
+            "preferences": {
+                "cpu_threads": 2,
+                "default_model": "b"
+            }
+        });
+        let (pref_status, _) = sup
+            .configure(pref_body.as_object().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pref_status, 200);
+        assert_eq!(sup.state.lock().unwrap().config["cpu_threads"], 2);
+
+        // 3. reload_config keeps user preference cpu_threads=2 merged and re-reads ai-memory.json.
+        let mut updated_mem = reopened.stored;
+        updated_mem.revision += 1;
+        updated_mem.cap_mib = Some(1536);
+        let mut mem_store = crate::scheduler::memory_policy::Store::open(Some(mem_path));
+        mem_store.replace(updated_mem).unwrap();
+        let (reload_status, _) = sup.reload_config().await.unwrap().unwrap();
+        assert_eq!(reload_status, 200);
+        assert_eq!(sup.state.lock().unwrap().config["cpu_threads"], 2);
+        assert_eq!(scheduler.memory_policy_stored().cap_mib, Some(1536));
+    }
+
+    #[tokio::test]
+    async fn apply_config_rejects_runtimes_external_paths_bad_backend_and_rolls_back_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let models_dir = dir.path().join("data/models");
+        let outside_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config_path = dir.path().join("inference.json");
+        let model_a = models_dir.join("a.gguf");
+        let model_ext = outside_dir.path().join("evil.gguf");
+        std::fs::write(&model_a, b"model-a").unwrap();
+        std::fs::write(&model_ext, b"model-ext").unwrap();
+        let sha_a = policy::file_sha256(&model_a).unwrap();
+        let sha_ext = policy::file_sha256(&model_ext).unwrap();
+        let dummy_srv = dir.path().join("llama-server");
+        std::fs::write(&dummy_srv, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&dummy_srv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base_cfg = json!({
+            "schema": 1,
+            "backend": "cpu",
+            "gpu_device": null,
+            "memory_mib": 1900,
+            "idle_seconds": 300,
+            "default_model": "a",
+            "models": {"a": {"path": model_a.to_string_lossy(), "sha256": sha_a, "kind": "llm"}},
+            "runtimes": {"cpu": {"server": dummy_srv.to_string_lossy()}},
+        });
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&base_cfg).unwrap()).unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(crate::scheduler::Config::installed(
+            Some(state_dir.clone()),
+        ));
+        let sup = Supervisor::new(base_cfg, dir.path(), None).unwrap();
+        sup.set_config_path(config_path.clone());
+        sup.set_models_dir(models_dir.clone());
+        sup.set_idle_policy(std::sync::Arc::downgrade(&scheduler));
+
+        // 1. Rejects caller-supplied runtimes (no arbitrary executable injection).
+        let with_runtimes = json!({
+            "runtimes": {"cpu": {"server": "/bin/sh"}},
+            "backend": "cpu"
+        });
+        assert!(matches!(
+            sup.apply_config(with_runtimes.as_object().unwrap()).await,
+            Err(Failure::Bad(_))
+        ));
+
+        // 2. Rejects model paths outside models_dir.
+        let ext_model = json!({
+            "models": {
+                "evil": {"path": model_ext.to_string_lossy(), "sha256": sha_ext, "kind": "llm"}
+            }
+        });
+        assert!(matches!(
+            sup.apply_config(ext_model.as_object().unwrap()).await,
+            Err(Failure::Bad(_))
+        ));
+
+        let link = models_dir.join("linked.gguf");
+        std::os::unix::fs::symlink(&model_ext, &link).unwrap();
+        for entry in [
+            json!({"path": link, "sha256": sha_ext}),
+            json!({"path": model_a, "sha256": sha_a, "server": dummy_srv}),
+        ] {
+            let req = json!({"models":{"a":entry}});
+            assert!(matches!(
+                sup.apply_config(req.as_object().unwrap()).await,
+                Err(Failure::Bad(_))
+            ));
+        }
+
+        // 3. Rejects uninstalled backend before writing anything.
+        let bad_backend = json!({
+            "backend": "missing-runtime",
+            "memory_policy": {"cap_mib": 2048}
+        });
+        assert!(matches!(
+            sup.apply_config(bad_backend.as_object().unwrap()).await,
+            Err(Failure::Bad(_))
+        ));
+        assert_eq!(scheduler.memory_policy_stored().revision, 0);
+
+        // 4. Rejects invalid gpu_device before writing anything.
+        let bad_gpu = json!({
+            "gpu_device": "../bad;cmd",
+            "memory_policy": {"cap_mib": 2048}
+        });
+        assert!(matches!(
+            sup.apply_config(bad_gpu.as_object().unwrap()).await,
+            Err(Failure::Bad(_))
+        ));
+        assert_eq!(scheduler.memory_policy_stored().revision, 0);
+
+        // 5. Atomic rollback when persisting inference.json fails: memory_policy & in-memory state stay unchanged.
+        let unwritable_path = dir.path().join("as-a-directory");
+        std::fs::create_dir_all(&unwritable_path).unwrap();
+        sup.set_config_path(unwritable_path);
+        let rollback_req = json!({
+            "memory_mib": 2560,
+            "memory_policy": {"cap_mib": 2560}
+        });
+        assert!(
+            sup.apply_config(rollback_req.as_object().unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(sup.state.lock().unwrap().config["memory_mib"], 1900);
+        assert_eq!(scheduler.memory_policy_stored().cap_mib, None);
+        let mem_path = state_dir.join("ai-memory.json");
+        assert!(!mem_path.exists());
+        let original = std::fs::read(&config_path).unwrap();
+        sup.set_config_path(config_path.clone());
+        std::fs::create_dir(&mem_path).unwrap();
+        assert!(
+            sup.apply_config(rollback_req.as_object().unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), original);
+        assert_eq!(scheduler.memory_policy_stored().revision, 0);
+        assert_eq!(sup.state.lock().unwrap().config["memory_mib"], 1900);
     }
 }

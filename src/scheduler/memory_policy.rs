@@ -509,6 +509,36 @@ impl Store {
         Self { path, stored }
     }
 
+    /// Stage both writes while the scheduler lock excludes other policy updates.
+    /// Keep a private copy ready to restore the previous policy on rename failure.
+    pub(super) fn commit_config(
+        &mut self,
+        next: Stored,
+        config: &Path,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let staged = stage(config, bytes)?;
+        if let Some(path) = &self.path {
+            let backup = read_private(path)?
+                .map(|old| stage(path, &old))
+                .transpose()?;
+            let body = serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?;
+            write_private_atomic(path, &body)?;
+            if let Err(e) = staged.persist(config) {
+                if let Some(old) = backup {
+                    old.persist(path).map_err(|e| e.error)?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+                return Err(e.error);
+            }
+        } else {
+            staged.persist(config).map_err(|e| e.error)?;
+        }
+        self.stored = next;
+        Ok(())
+    }
+
     /// Replaces the stored value, writing it first.
     ///
     /// # Errors
@@ -549,7 +579,7 @@ pub(crate) fn read_private(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// Writes `body` to a 0600 temporary file beside `path`, syncs it and renames it over `path`.
-pub(crate) fn write_private_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+fn stage(path: &Path, body: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::Builder::new()
@@ -557,7 +587,12 @@ pub(crate) fn write_private_atomic(path: &Path, body: &[u8]) -> std::io::Result<
         .tempfile_in(dir)?;
     tmp.write_all(body)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(tmp)
+}
+
+pub(crate) fn write_private_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    stage(path, body)?.persist(path).map_err(|e| e.error)?;
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
     }
