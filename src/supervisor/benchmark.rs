@@ -53,13 +53,14 @@ impl Supervisor {
             let sample = base64::engine::general_purpose::STANDARD.encode(AUDIO);
             let started = Instant::now();
             let (_, result) = self
-                .transcribe(
+                .transcribe_on(
                     Map::from_iter([
                         ("model".into(), json!(model)),
                         ("language".into(), json!("en")),
                         ("wav_base64".into(), json!(sample)),
                     ]),
                     true,
+                    runtime,
                 )
                 .await?
                 .ok_or_else(|| unavailable("no benchmark response"))?;
@@ -69,9 +70,10 @@ impl Supervisor {
             let elapsed = started.elapsed();
             let throughput = result["audio_seconds"].as_f64().unwrap_or_default()
                 / elapsed.as_secs_f64().max(0.001);
+            let measured_runtime = result["backend"].as_str().or(runtime).unwrap_or("cpu");
             return Ok(Value::Object(crate::scheduler::benchmark::result(
                 model,
-                "cpu",
+                measured_runtime,
                 Duration::ZERO,
                 elapsed,
                 result["memory_mib"]

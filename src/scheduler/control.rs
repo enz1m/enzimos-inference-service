@@ -208,6 +208,29 @@ impl Scheduler {
             let qualified = model
                 .as_ref()
                 .is_some_and(|m| inner.measured.contains_key(&m.id));
+            let runtimes = if capability == Capability::Transcription
+                && let Some(legacy) = self.legacy()
+            {
+                legacy
+                    .speech_runtimes()
+                    .into_iter()
+                    .map(|(rid, rt_qualified)| {
+                        json!({
+                            "id": rid,
+                            "available": true,
+                            "qualified": rt_qualified,
+                            "selected": runtime == rid || (runtime == "auto" && rid == "cpu"),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![json!({
+                    "id": "cpu",
+                    "available": true,
+                    "qualified": qualified,
+                    "selected": runtime == "cpu" || runtime == "auto",
+                })]
+            };
             services.push(json!({
                 "id": id,
                 "title": title(capability),
@@ -215,8 +238,7 @@ impl Scheduler {
                 "enabled": !inner.services.choices.disabled.contains(id),
                 "model": model.as_ref().map_or_else(|| external.clone().unwrap_or_default(), |m| m.id.clone()),
                 "runtime": runtime,
-                "runtimes": [{"id": "cpu", "available": true, "qualified": qualified,
-                              "selected": runtime == "cpu" || runtime == "auto"}],
+                "runtimes": runtimes,
                 "resident": model.as_ref().is_some_and(|m| inner.lanes.get(&m.id)
                     .is_some_and(|l| l.state != LaneState::Loading)),
                 "memory_mib": model.as_ref().map_or(0, |m| Self::expected_peak(&inner, m)),
@@ -400,7 +422,15 @@ impl Scheduler {
             ));
         }
         worker_service(service).ok_or_else(|| unsupported("service not managed here"))?;
-        if !matches!(runtime, "auto" | "cpu") {
+        let allowed = matches!(runtime, "auto" | "cpu")
+            || (service == "transcription"
+                && self.legacy().is_some_and(|legacy| {
+                    legacy
+                        .speech_runtimes()
+                        .iter()
+                        .any(|(id, _)| *id == runtime)
+                }));
+        if !allowed {
             return Err(unsupported("runtime not installed for this service"));
         }
         let mut inner = lock(&self.inner);

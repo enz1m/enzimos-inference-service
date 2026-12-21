@@ -15,12 +15,30 @@ const PARAKEET_LANGUAGES: [&str; 25] = [
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Plan {
     /// whisper-cli writes `<scratch>/transcript.json`.
-    Whisper { cli: String, language: String },
+    Whisper {
+        cli: String,
+        language: String,
+        use_gpu: bool,
+    },
     /// sherpa-onnx-offline prints one JSON result line on standard output.
     Sherpa {
         cli: String,
         architecture: &'static str,
     },
+}
+
+const DEFAULT_VULKAN_WHISPER_CLI: &str = "/usr/lib/enzimos-inference/speech-vulkan/whisper-cli";
+
+pub(super) fn vulkan_cli(config: &Value) -> Option<String> {
+    config["speech"]["vulkan_cli"]
+        .as_str()
+        .filter(|c| Path::new(c).is_file())
+        .map(str::to_owned)
+        .or_else(|| {
+            Path::new(DEFAULT_VULKAN_WHISPER_CLI)
+                .is_file()
+                .then(|| DEFAULT_VULKAN_WHISPER_CLI.to_owned())
+        })
 }
 
 impl Plan {
@@ -30,6 +48,15 @@ impl Plan {
     /// The model's runtime is not installed, its architecture is unknown, or
     /// it cannot transcribe the language.
     pub(super) fn new(config: &Value, model: &str, language: &str) -> Result<Self, Failure> {
+        Self::new_with_gpu(config, model, language, false)
+    }
+
+    pub(super) fn new_with_gpu(
+        config: &Value,
+        model: &str,
+        language: &str,
+        prefer_gpu: bool,
+    ) -> Result<Self, Failure> {
         let item = &config["models"][model];
         let runtime = |key: &str| {
             config["speech"][key]
@@ -39,10 +66,20 @@ impl Plan {
                 .ok_or_else(|| bad("speech runtime absent"))
         };
         match item.get("architecture").and_then(Value::as_str) {
-            None | Some("whisper") => Ok(Self::Whisper {
-                cli: runtime("cli")?,
-                language: language.to_owned(),
-            }),
+            None | Some("whisper") => {
+                if prefer_gpu && let Some(cli) = vulkan_cli(config) {
+                    return Ok(Self::Whisper {
+                        cli,
+                        language: language.to_owned(),
+                        use_gpu: true,
+                    });
+                }
+                Ok(Self::Whisper {
+                    cli: runtime("cli")?,
+                    language: language.to_owned(),
+                    use_gpu: false,
+                })
+            }
             Some("parakeet-tdt") => {
                 if language != "auto" && !PARAKEET_LANGUAGES.contains(&language) {
                     return Err(bad(format!(
@@ -68,6 +105,10 @@ impl Plan {
             }
             Some(_) => Err(bad("unsupported speech model architecture")),
         }
+    }
+
+    pub(super) fn uses_gpu(&self) -> bool {
+        matches!(self, Self::Whisper { use_gpu: true, .. })
     }
 
     pub(super) fn cli(&self) -> &str {
@@ -98,21 +139,32 @@ impl Plan {
     ) -> Vec<String> {
         let path = item["path"].as_str().unwrap_or_default();
         match self {
-            Self::Whisper { cli, language } => vec![
-                cli.clone(),
-                "-m".into(),
-                path.into(),
-                "-f".into(),
-                wav.to_string_lossy().into_owned(),
-                "-t".into(),
-                threads.to_string(),
-                "-ng".into(),
-                "-l".into(),
-                language.clone(),
-                "-oj".into(),
-                "-of".into(),
-                scratch.join("transcript").to_string_lossy().into_owned(),
-            ],
+            Self::Whisper {
+                cli,
+                language,
+                use_gpu,
+            } => {
+                let mut args = vec![
+                    cli.clone(),
+                    "-m".into(),
+                    path.into(),
+                    "-f".into(),
+                    wav.to_string_lossy().into_owned(),
+                    "-t".into(),
+                    threads.to_string(),
+                ];
+                if !use_gpu {
+                    args.push("-ng".into());
+                }
+                args.extend([
+                    "-l".into(),
+                    language.clone(),
+                    "-oj".into(),
+                    "-of".into(),
+                    scratch.join("transcript").to_string_lossy().into_owned(),
+                ]);
+                args
+            }
             Self::Sherpa { cli, architecture } => {
                 let file = |role: &str| {
                     Path::new(path)
@@ -261,5 +313,42 @@ mod tests {
             Some("Ask not what your country can do.")
         );
         assert_eq!(sherpa_text("Done!\n"), None);
+    }
+
+    #[test]
+    fn whisper_vulkan_plan_enables_gpu_and_cpu_plan_passes_no_gpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let cpu_cli = dir.path().join("whisper-cpu");
+        let vulkan_cli = dir.path().join("whisper-vulkan");
+        std::fs::write(&cpu_cli, b"").unwrap();
+        std::fs::write(&vulkan_cli, b"").unwrap();
+        let cfg = json!({
+            "speech": {
+                "cli": cpu_cli,
+                "vulkan_cli": vulkan_cli,
+            },
+            "models": {
+                "whisper-base": {"path": "/m/ggml-base.bin", "kind": "speech"}
+            }
+        });
+        let cpu_plan = Plan::new_with_gpu(&cfg, "whisper-base", "en", false).unwrap();
+        assert!(!cpu_plan.uses_gpu());
+        let cpu_args = cpu_plan.args(
+            &cfg["models"]["whisper-base"],
+            Path::new("/a.wav"),
+            dir.path(),
+            2,
+        );
+        assert!(cpu_args.contains(&"-ng".to_owned()));
+
+        let gpu_plan = Plan::new_with_gpu(&cfg, "whisper-base", "en", true).unwrap();
+        assert!(gpu_plan.uses_gpu());
+        let gpu_args = gpu_plan.args(
+            &cfg["models"]["whisper-base"],
+            Path::new("/a.wav"),
+            dir.path(),
+            2,
+        );
+        assert!(!gpu_args.contains(&"-ng".to_owned()));
     }
 }

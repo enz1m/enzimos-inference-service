@@ -182,8 +182,8 @@ impl ProbeTracker {
             self.failed_identity = Some(identity);
             self.failures = 1;
         }
-        self.next_retry = (self.failures < MAX_PROBE_ATTEMPTS)
-            .then(|| now + Self::backoff(self.failures));
+        self.next_retry =
+            (self.failures < MAX_PROBE_ATTEMPTS).then(|| now + Self::backoff(self.failures));
     }
 
     fn take_next_backoff(&mut self, now: Instant) -> Option<Duration> {
@@ -490,7 +490,9 @@ fn device_access(dir: &Path, prefix: Option<&str>) -> Vec<(String, bool)> {
         }
         let accessible = std::ffi::CString::new(entry.path().as_os_str().as_encoded_bytes())
             .ok()
-            .is_some_and(|path| unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 });
+            .is_some_and(|path| unsafe {
+                libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0
+            });
         rows.push((name, accessible));
     }
     rows.sort();
@@ -904,6 +906,65 @@ impl Supervisor {
             .collect()
     }
 
+    /// Available speech runtimes detected on this machine for the active default speech model,
+    /// with qualification status.
+    pub fn speech_runtimes(&self) -> Vec<(&'static str, bool)> {
+        let model = {
+            let state = self.state.lock().unwrap();
+            state.config["default_speech_model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        self.speech_runtimes_for_model(&model)
+    }
+
+    /// Available speech runtimes detected on this machine that can run `model`,
+    /// with qualification status.
+    pub fn speech_runtimes_for_model(&self, model: &str) -> Vec<(&'static str, bool)> {
+        let config = self.state.lock().unwrap().config.clone();
+        let devices = self.openvino_devices(&config);
+        let speech_bundle = (model == LEGACY)
+            .then(|| bundle(SPEECH_BUNDLE, "openvino-whisper"))
+            .flatten();
+        let qualified_units: Vec<String> = devices
+            .as_ref()
+            .zip(speech_bundle.as_ref())
+            .and_then(|(devices, item)| {
+                let key = fingerprint(self, &config, item, LEGACY, devices)?;
+                self.openvino_receipts
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        let is_whisper = matches!(
+            config["models"][model]
+                .get("architecture")
+                .and_then(Value::as_str),
+            None | Some("whisper")
+        );
+        let has_vulkan = is_whisper
+            && speech::vulkan_cli(&config).is_some()
+            && self.gpus.get().is_some_and(|gpus| !gpus.is_empty());
+        speech_runtimes_from(
+            has_vulkan,
+            speech_bundle.is_some(),
+            devices.as_ref(),
+            &qualified_units,
+        )
+    }
+
+    pub(super) fn speech_runtime_preference(&self) -> String {
+        self.idle_policy
+            .lock()
+            .unwrap()
+            .upgrade()
+            .and_then(|scheduler| scheduler.service_runtime("transcription"))
+            .unwrap_or_else(|| "auto".into())
+    }
+
     pub(super) fn processing_units(&self, config: &Value) -> Vec<&'static str> {
         let devices = self.openvino_devices(config);
         let mut units = vec!["auto", "cpu"];
@@ -1105,9 +1166,9 @@ impl Supervisor {
             let missing = self.openvino_receipts.lock().unwrap().get(&key).is_none();
             (manual || missing).then_some((item, key))
         });
-        let text_steps = text_plan
-            .as_ref()
-            .map_or(0u64, |(_, _, _, tasks)| tasks.len() as u64 * (2 + units.len() as u64));
+        let text_steps = text_plan.as_ref().map_or(0u64, |(_, _, _, tasks)| {
+            tasks.len() as u64 * (2 + units.len() as u64)
+        });
         let speech_steps = if speech_plan.is_some() {
             1 + units.len() as u64
         } else {
@@ -1163,13 +1224,7 @@ impl Supervisor {
                     }
                     let entry = self
                         .qualify_openvino_speech(
-                            &scheduler,
-                            &config,
-                            &item,
-                            key,
-                            &units,
-                            &mut step,
-                            total,
+                            &scheduler, &config, &item, key, &units, &mut step, total,
                         )
                         .await?;
                     staged.push(entry);
@@ -1625,7 +1680,8 @@ impl Supervisor {
         model: &str,
         language: &str,
         audio: &[u8],
-    ) -> Option<String> {
+        runtime_override: Option<&str>,
+    ) -> Option<(String, Duration, f64, String)> {
         if model != LEGACY || language != "en" {
             return None;
         }
@@ -1633,17 +1689,29 @@ impl Supervisor {
         let scheduler = self.idle_policy.lock().unwrap().upgrade()?;
         let item = bundle(SPEECH_BUNDLE, "openvino-whisper")?;
         let key = fingerprint(self, config, &item, LEGACY, &devices)?;
-        let units = match config["processing_unit"].as_str()? {
-            "auto" => self.openvino_receipts.lock().unwrap().get(&key)?.to_vec(),
-            explicit => vec![explicit.to_ascii_uppercase()],
-        };
+        let effective = runtime_override
+            .filter(|runtime| *runtime != "auto")
+            .unwrap_or_else(|| config["processing_unit"].as_str().unwrap_or("auto"));
+        let qualified = self
+            .openvino_receipts
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(ToOwned::to_owned);
+        let units = select_openvino_speech_units(effective, qualified.as_deref())?;
         for unit in units {
             if devices.supports(&unit)
-                && let Some((text, _)) = self
-                    .openvino_speech(&scheduler, config, &item, &unit, audio)
+                && let Some((text, elapsed, peak_mib)) = self
+                    .openvino_speech_measured(&scheduler, config, &item, &unit, audio)
                     .await
             {
-                return Some(text);
+                let backend = format!("openvino-{}", unit.to_ascii_lowercase());
+                eprintln!(
+                    "enzimos-inference: speech using OpenVINO {unit} for {model} ({:.0}ms, {:.0} MiB)",
+                    elapsed.as_secs_f64() * 1000.0,
+                    peak_mib
+                );
+                return Some((text, elapsed, peak_mib, backend));
             }
         }
         None
@@ -1682,6 +1750,20 @@ impl Supervisor {
         unit: &str,
         audio: &[u8],
     ) -> Option<(String, f64)> {
+        let (text, elapsed, _) = self
+            .openvino_speech_measured(scheduler, config, model, unit, audio)
+            .await?;
+        Some((text, elapsed.as_secs_f64() * 1000.0))
+    }
+
+    async fn openvino_speech_measured(
+        &self,
+        scheduler: &Scheduler,
+        config: &Value,
+        model: &Installed,
+        unit: &str,
+        audio: &[u8],
+    ) -> Option<(String, Duration, f64)> {
         let budget = policy::memory_mib(config) as u64;
         let limit = budget.checked_sub(DRIVER_RESERVE_MIB)?;
         if u64::from(model.memory.peak_mib) > limit {
@@ -1728,13 +1810,18 @@ impl Supervisor {
             state.failure = None;
         }
         self.started.notify_one();
+        let mut peak_mib = 0.0f64;
         let status = tokio::time::timeout(COLD_COMPILE_TIMEOUT, async {
             loop {
                 tokio::select! {
                     status = child.wait() => break status.ok().filter(|status| status.success()),
                     () = tokio::time::sleep(Duration::from_millis(50)) => {
+                        let used = rss_mib(pid) + driver_ram_mib(pid);
+                        if used > peak_mib {
+                            peak_mib = used;
+                        }
                         if scheduler.chat_qualification_under_pressure()
-                            || rss_mib(pid) + driver_ram_mib(pid) > limit as f64
+                            || used > limit as f64
                             || cache.as_ref().is_some_and(|cache| !cache.within_limit())
                         {
                             break None;
@@ -1758,7 +1845,7 @@ impl Supervisor {
             cache.mark_ready();
         }
         self.state.lock().unwrap().profile["phase"] = json!("ready");
-        Some((text, started.elapsed().as_secs_f64() * 1000.0))
+        Some((text, started.elapsed(), peak_mib))
     }
 }
 
@@ -1870,7 +1957,6 @@ mod tests {
         drop(cache);
         assert!(!path.exists());
     }
-
 }
 
 #[cfg(test)]
@@ -1892,7 +1978,6 @@ mod hardware_discovery_tests {
         .await;
         assert!(result.unwrap().is_none());
     }
-
 }
 
 #[cfg(test)]
@@ -1955,9 +2040,21 @@ mod device_tests {
         let mut busy_tracker = ProbeTracker::default();
         assert!(busy_tracker.begin(&id_a, t0));
         busy_tracker.finish_failure(id_a.clone(), t0);
-        assert!(busy_tracker.take_next_backoff(t0 + Duration::from_secs(1)).is_some());
-        assert!(busy_tracker.take_next_backoff(t0 + Duration::from_secs(5)).is_none());
-        assert!(busy_tracker.take_next_backoff(t0 + Duration::from_secs(5)).is_none());
+        assert!(
+            busy_tracker
+                .take_next_backoff(t0 + Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(
+            busy_tracker
+                .take_next_backoff(t0 + Duration::from_secs(5))
+                .is_none()
+        );
+        assert!(
+            busy_tracker
+                .take_next_backoff(t0 + Duration::from_secs(5))
+                .is_none()
+        );
         assert!(busy_tracker.begin(&id_a, t0 + Duration::from_secs(5)));
         // A permission or package change alters the identity and allows probing again.
         assert!(tracker.should_probe(&id_b, t2));
@@ -2046,10 +2143,16 @@ mod device_tests {
 
     #[test]
     fn non_chat_and_multipart_image_detection_never_panics() {
-        let completion = json!({"prompt": "Hello world"}).as_object().unwrap().clone();
+        let completion = json!({"prompt": "Hello world"})
+            .as_object()
+            .unwrap()
+            .clone();
         assert!(!body_has_image(&completion));
 
-        let tokenize = json!({"content": "Hello world"}).as_object().unwrap().clone();
+        let tokenize = json!({"content": "Hello world"})
+            .as_object()
+            .unwrap()
+            .clone();
         assert!(!body_has_image(&tokenize));
 
         let text_multipart = json!({
@@ -2801,9 +2904,7 @@ async fn watch_acceleration_changes(
             let mut offset = 0usize;
             while offset + header_size <= total {
                 let ev = unsafe {
-                    std::ptr::read_unaligned(
-                        buf.as_ptr().add(offset).cast::<libc::inotify_event>(),
-                    )
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::inotify_event>())
                 };
                 let name_len = ev.len as usize;
                 let name = if name_len > 0 && offset + header_size + name_len <= total {
@@ -2838,5 +2939,114 @@ async fn watch_acceleration_changes(
         if outcome.wake_monitor && local_ai_enabled() {
             notify.notify_one();
         }
+    }
+}
+
+fn speech_runtimes_from(
+    has_vulkan: bool,
+    has_openvino_bundle: bool,
+    devices: Option<&Devices>,
+    qualified_units: &[String],
+) -> Vec<(&'static str, bool)> {
+    let mut runtimes = vec![("cpu", true)];
+    if has_vulkan {
+        runtimes.push(("vulkan", true));
+    }
+    if has_openvino_bundle && let Some(devices) = devices {
+        if devices.supports("GPU") {
+            runtimes.push(("openvino-gpu", qualified_units.iter().any(|u| u == "GPU")));
+        }
+        if devices.supports("NPU") {
+            runtimes.push(("openvino-npu", qualified_units.iter().any(|u| u == "NPU")));
+        }
+    }
+    runtimes
+}
+
+fn select_openvino_speech_units(
+    effective: &str,
+    qualified_receipt: Option<&[String]>,
+) -> Option<Vec<String>> {
+    match effective {
+        "cpu" | "vulkan" => None,
+        "openvino-npu" | "npu" => Some(vec!["NPU".to_owned()]),
+        "openvino-gpu" | "gpu" => Some(vec!["GPU".to_owned()]),
+        "openvino-cpu" => Some(vec!["CPU".to_owned()]),
+        "auto" => {
+            let units = qualified_receipt?;
+            if units.is_empty() {
+                None
+            } else {
+                Some(units.to_vec())
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod speech_gating_tests {
+    use super::{Devices, select_openvino_speech_units, speech_runtimes_from};
+    use std::collections::BTreeMap;
+
+    fn mock_devices(list: &[&str]) -> Devices {
+        Devices {
+            runtime: "2026.5".into(),
+            devices: list.iter().map(|s| (*s).to_owned()).collect(),
+            unavailable: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn speech_runtimes_gate_openvino_on_bundle_and_vulkan_on_whisper() {
+        let devices = mock_devices(&["CPU", "GPU", "NPU"]);
+        let qualified = vec!["NPU".to_owned()];
+
+        assert_eq!(
+            speech_runtimes_from(true, true, Some(&devices), &qualified),
+            vec![
+                ("cpu", true),
+                ("vulkan", true),
+                ("openvino-gpu", false),
+                ("openvino-npu", true),
+            ]
+        );
+        // Without the OpenVINO speech bundle (or for non-whisper-base models), OpenVINO is hidden.
+        assert_eq!(
+            speech_runtimes_from(true, false, Some(&devices), &qualified),
+            vec![("cpu", true), ("vulkan", true)]
+        );
+        // Non-whisper speech models get CPU only.
+        assert_eq!(
+            speech_runtimes_from(false, false, Some(&devices), &qualified),
+            vec![("cpu", true)]
+        );
+    }
+
+    #[test]
+    fn auto_openvino_speech_respects_missing_and_rejected_receipts() {
+        // No receipt yet: do not cold-compile mid-dictation.
+        assert_eq!(select_openvino_speech_units("auto", None), None);
+        // Rejected receipt (empty devices): stay on CPU.
+        assert_eq!(select_openvino_speech_units("auto", Some(&[])), None);
+        // Qualified receipt: use qualified order.
+        let qualified = vec!["NPU".to_owned(), "GPU".to_owned()];
+        assert_eq!(
+            select_openvino_speech_units("auto", Some(&qualified)),
+            Some(qualified)
+        );
+        // Explicit overrides still select their requested unit.
+        assert_eq!(
+            select_openvino_speech_units("openvino-npu", None),
+            Some(vec!["NPU".to_owned()])
+        );
+        assert_eq!(
+            select_openvino_speech_units("openvino-gpu", Some(&[])),
+            Some(vec!["GPU".to_owned()])
+        );
+        assert_eq!(
+            select_openvino_speech_units("cpu", Some(&["NPU".into()])),
+            None
+        );
     }
 }

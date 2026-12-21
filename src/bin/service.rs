@@ -161,18 +161,30 @@ fn hook(scheduler: &Scheduler, supervisor: Weak<Supervisor>) {
         let Some(supervisor) = supervisor.upgrade() else {
             return Vec::new();
         };
-        let state = supervisor
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let config = &state.config;
-        let runtimes = config["runtimes"]
-            .as_object()
-            .map(|r| r.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let backend = config["backend"].as_str().unwrap_or("auto").to_owned();
-        let model = config["default_model"].as_str().unwrap_or_default();
-        let speech = config["default_speech_model"].as_str().unwrap_or_default();
+        let (runtimes, backend, model, speech, loaded, memory_mib) = {
+            let state = supervisor
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let config = &state.config;
+            (
+                config["runtimes"]
+                    .as_object()
+                    .map(|r| r.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                config["backend"].as_str().unwrap_or("auto").to_owned(),
+                config["default_model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                config["default_speech_model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                state.loaded.clone(),
+                policy::memory_mib(config) as u64,
+            )
+        };
         let entry =
             |id: &str, title: &str, model: &str, runtime: &str, runtimes: &[String]| -> Value {
                 json!({"id": id, "title": title,
@@ -180,17 +192,22 @@ fn hook(scheduler: &Scheduler, supervisor: Weak<Supervisor>) {
                    "enabled": true, "model": model, "runtime": runtime,
                    "runtimes": runtimes.iter().map(|r| json!({"id": r, "available": true,
                         "qualified": r == "cpu", "selected": r == runtime})).collect::<Vec<_>>(),
-                   "resident": state.loaded.as_deref() == Some(model) && !model.is_empty(),
-                   "memory_mib": policy::memory_mib(config) as u64, "languages": []})
+                   "resident": loaded.as_deref() == Some(model) && !model.is_empty(),
+                   "memory_mib": memory_mib, "languages": []})
             };
+        let speech_runtimes: Vec<String> = supervisor
+            .speech_runtimes()
+            .into_iter()
+            .map(|(id, _)| id.to_owned())
+            .collect();
         vec![
-            entry("chat", "Assistant", model, &backend, &runtimes),
+            entry("chat", "Assistant", &model, &backend, &runtimes),
             entry(
                 "dictation",
                 "Voice Typing",
-                speech,
-                "cpu",
-                &["cpu".to_owned()],
+                &speech,
+                "auto",
+                &speech_runtimes,
             ),
         ]
     }));

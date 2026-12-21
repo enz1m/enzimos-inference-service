@@ -54,28 +54,40 @@ impl Scheduler {
                 return Err(Failure::new(ErrorName::Disabled, "service is disabled"));
             }
             let speech = matches!(service, "transcription" | "dictation");
-            let state = lock(&supervisor.state);
-            let default = if speech {
-                "default_speech_model"
-            } else {
-                "default_model"
+            let (model, non_speech_runtime_ok) = {
+                let state = lock(&supervisor.state);
+                let default = if speech {
+                    "default_speech_model"
+                } else {
+                    "default_model"
+                };
+                let model = given_model
+                    .or_else(|| state.config[default].as_str())
+                    .ok_or_else(unavailable)?;
+                let valid = state.config["models"].get(model).is_some()
+                    && (crate::policy::kind(&state.config, model) == "speech") == speech;
+                if !valid {
+                    return Err(unavailable());
+                }
+                let non_speech_runtime_ok =
+                    runtime == "auto" || state.config["runtimes"].get(runtime).is_some();
+                (model.to_owned(), non_speech_runtime_ok)
             };
-            let model = given_model
-                .or_else(|| state.config[default].as_str())
-                .ok_or_else(unavailable)?;
-            let valid = state.config["models"].get(model).is_some()
-                && (crate::policy::kind(&state.config, model) == "speech") == speech;
-            if !valid {
-                return Err(unavailable());
-            }
-            if (speech && !matches!(runtime, "cpu" | "auto"))
-                || (!speech && runtime != "auto" && state.config["runtimes"].get(runtime).is_none())
-            {
+            let runtime_ok = if speech {
+                matches!(runtime, "cpu" | "auto")
+                    || supervisor
+                        .speech_runtimes_for_model(&model)
+                        .iter()
+                        .any(|(id, _)| *id == runtime)
+            } else {
+                non_speech_runtime_ok
+            };
+            if !runtime_ok {
                 return Err(unsupported());
             }
             return Ok(Benchmark::Legacy {
                 supervisor: supervisor.clone(),
-                model: model.to_owned(),
+                model,
                 runtime: runtime.to_owned(),
             });
         }
@@ -293,4 +305,56 @@ pub(crate) fn result(
         ("throughput".into(), json!(throughput)),
         ("unit".into(), json!(unit)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::{Config, Scheduler};
+    use crate::supervisor::Supervisor;
+    use std::sync::Arc;
+
+    #[test]
+    fn speech_benchmark_runtime_validation_does_not_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_file = dir.path().join("ggml-base.bin");
+        std::fs::write(&model_file, b"").unwrap();
+        let cfg = json!({
+            "schema": 1,
+            "default_speech_model": "whisper-base",
+            "models": {
+                "whisper-base": {
+                    "kind": "speech",
+                    "architecture": "whisper",
+                    "path": model_file,
+                    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                }
+            },
+            "runtimes": {
+                "cpu": {"server": "/usr/bin/true"}
+            }
+        });
+        let supervisor = Supervisor::new(cfg, dir.path(), None).unwrap();
+        let scheduler = Scheduler::new(Config::installed(Some(dir.path().to_path_buf())));
+        scheduler.set_legacy(Arc::downgrade(&supervisor));
+
+        // Passing a non-cpu/auto runtime exercises speech_runtimes_for_model() after
+        // releasing supervisor.state; previously this self-deadlocked.
+        let npu_args = Map::from_iter([
+            ("service".into(), json!("transcription")),
+            ("runtime".into(), json!("openvino-npu")),
+        ]);
+        let err = scheduler
+            .benchmark_args(&npu_args)
+            .err()
+            .expect("unsupported runtime should return an error without hanging");
+        assert_eq!(err.error, ErrorName::Unsupported);
+
+        // CPU runtime should succeed cleanly.
+        let cpu_args = Map::from_iter([
+            ("service".into(), json!("transcription")),
+            ("runtime".into(), json!("cpu")),
+        ]);
+        assert!(scheduler.benchmark_args(&cpu_args).is_ok());
+    }
 }

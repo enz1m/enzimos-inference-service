@@ -1113,6 +1113,16 @@ impl Supervisor {
         body: Map<String, Value>,
         benchmark: bool,
     ) -> Result<Option<(u16, Value)>, Failure> {
+        self.transcribe_on(body, benchmark, None).await
+    }
+
+    /// Transcribes audio using an optional per-request runtime override (`cpu`, `vulkan`, `openvino-gpu`, `openvino-npu`, or `auto`).
+    pub async fn transcribe_on(
+        &self,
+        body: Map<String, Value>,
+        benchmark: bool,
+        runtime_override: Option<&str>,
+    ) -> Result<Option<(u16, Value)>, Failure> {
         if self.state.lock().unwrap().jobs >= 2 {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         }
@@ -1134,7 +1144,17 @@ impl Supervisor {
             })
             .ok_or_else(|| bad("invalid speech language code"))?
             .to_owned();
-        let plan = speech::Plan::new(&config, &model, &language)?;
+        let effective_runtime = runtime_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.speech_runtime_preference());
+        let prefer_vulkan = effective_runtime == "vulkan"
+            || (effective_runtime == "auto"
+                && matches!(
+                    config["processing_unit"].as_str(),
+                    None | Some("auto" | "gpu")
+                )
+                && self.gpus.get().is_some_and(|g| !g.is_empty()));
+        let plan = speech::Plan::new_with_gpu(&config, &model, &language, prefer_vulkan)?;
         let audio = base64::engine::general_purpose::STANDARD
             .decode(
                 body.get("wav_base64")
@@ -1152,14 +1172,28 @@ impl Supervisor {
         self.app_text_preempt.notify_waiters();
         let mut engine = self.engine.lock().await;
         self.stop(&mut engine).await;
-        if !benchmark
-            && let Some(text) = self
-                .try_openvino_speech(&config, &model, &language, &audio)
-                .await
+        if let Some((text, elapsed, memory, backend)) = self
+            .try_openvino_speech(&config, &model, &language, &audio, Some(&effective_runtime))
+            .await
         {
-            return Ok(Some((200, json!({"text": text.trim(), "model": model}))));
+            if benchmark {
+                return Ok(Some((
+                    200,
+                    json!({
+                        "audio_seconds": (audio.len() - 44) as f64 / 32_000.0,
+                        "elapsed_seconds": elapsed.as_secs_f64(),
+                        "memory_mib": memory,
+                        "backend": backend,
+                    }),
+                )));
+            }
+            return Ok(Some((
+                200,
+                json!({"text": text.trim(), "model": model, "backend": backend}),
+            )));
         }
-        let (text, elapsed, memory) = self
+        let mut backend = if plan.uses_gpu() { "vulkan" } else { "cpu" };
+        let (text, elapsed, memory) = match self
             .run_speech(
                 &plan,
                 &config["models"][&model],
@@ -1168,7 +1202,24 @@ impl Supervisor {
                 benchmark,
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(_) if plan.uses_gpu() => {
+                backend = "cpu";
+                let cpu_plan = speech::Plan::new(&config, &model, &language)?;
+                self.run_speech(
+                    &cpu_plan,
+                    &config["models"][&model],
+                    &model,
+                    &audio,
+                    benchmark,
+                    None,
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         if benchmark {
             return Ok(Some((
                 200,
@@ -1176,10 +1227,14 @@ impl Supervisor {
                     "audio_seconds": (audio.len() - 44) as f64 / 32_000.0,
                     "elapsed_seconds": elapsed.as_secs_f64(),
                     "memory_mib": memory,
+                    "backend": backend,
                 }),
             )));
         }
-        Ok(Some((200, json!({"text": text.trim(), "model": model}))))
+        Ok(Some((
+            200,
+            json!({"text": text.trim(), "model": model, "backend": backend}),
+        )))
     }
 
     async fn run_speech(
@@ -1842,7 +1897,10 @@ mod launch_plan_tests {
     fn explicit_vulkan_device_is_never_overridden_or_downgraded_to_cpu() {
         let (mut config, hw) = sample_config();
         config["gpu_device"] = json!("Vulkan1");
-        let saved_cpu = Some(("cpu".to_owned(), Some(json!({"backend": "cpu", "repack": false}))));
+        let saved_cpu = Some((
+            "cpu".to_owned(),
+            Some(json!({"backend": "cpu", "repack": false})),
+        ));
         let (plan, auto_uncalibrated) =
             resolve_launch_plan(&mut config, "lfm3-vl-2b", &hw, None, true, saved_cpu).unwrap();
         assert_eq!(plan["backend"], "vulkan");
@@ -1974,12 +2032,9 @@ mod launch_plan_tests {
         }
         assert_eq!(sup.state.lock().unwrap().last_used, old);
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(20),
-                sup.openvino_requested.notified(),
-            )
-            .await
-            .is_err(),
+            tokio::time::timeout(Duration::from_millis(20), sup.openvino_requested.notified(),)
+                .await
+                .is_err(),
             "background job drop must not self-notify openvino_requested"
         );
         // Worker stays past idle timeout so idle_loop can unload it.
@@ -1987,18 +2042,17 @@ mod launch_plan_tests {
         // Once unloaded (pid = None) and idle_loop notifies, calibration consumes pending once.
         sup.state.lock().unwrap().pid = None;
         sup.openvino_requested.notify_one();
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            sup.openvino_requested.notified(),
-        )
-        .await
-        .expect("idle unload wakes monitor");
-        assert!(sup
-            .calibration_pending
-            .swap(false, std::sync::atomic::Ordering::Relaxed));
-        assert!(!sup
-            .calibration_pending
-            .load(std::sync::atomic::Ordering::Relaxed));
+        tokio::time::timeout(Duration::from_millis(50), sup.openvino_requested.notified())
+            .await
+            .expect("idle unload wakes monitor");
+        assert!(
+            sup.calibration_pending
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(
+            !sup.calibration_pending
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 
     #[tokio::test]
@@ -2036,12 +2090,14 @@ mod launch_plan_tests {
         assert_eq!(status["calibration_queued"], false);
         let result = sup.request_manual_calibration().await;
         assert!(matches!(result, Err(Failure::Unavailable(_))));
-        assert!(!sup
-            .calibration_manual
-            .load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!sup
-            .calibration_pending
-            .load(std::sync::atomic::Ordering::Relaxed));
+        assert!(
+            !sup.calibration_manual
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(
+            !sup.calibration_pending
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 
     #[tokio::test]

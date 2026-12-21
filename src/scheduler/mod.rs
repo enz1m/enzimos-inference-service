@@ -351,6 +351,16 @@ impl Scheduler {
         lock(&self.legacy).as_ref()?.upgrade()
     }
 
+    /// Returns the per-service runtime override stored in `ai-services.json`, if any.
+    pub(crate) fn service_runtime(&self, service: &str) -> Option<String> {
+        lock(&self.inner)
+            .services
+            .choices
+            .runtime
+            .get(service)
+            .cloned()
+    }
+
     /// The shared idle grace in seconds.
     pub fn idle_grace_seconds(&self) -> u64 {
         lock(&self.inner)
