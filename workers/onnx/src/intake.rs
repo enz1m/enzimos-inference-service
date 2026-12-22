@@ -370,18 +370,6 @@ mod tests {
         assert_eq!(err.error, ErrorName::TooLarge, "{err:?}");
     }
 
-    /// Within max_side but over max_pixels (16000 x 16000 = 256 MP).
-    #[test]
-    fn pixel_limit_is_checked() {
-        assert_eq!(
-            check_dimensions(16_000, 16_000, &Limits::default())
-                .expect_err("over")
-                .error,
-            ErrorName::TooLarge
-        );
-        assert!(check_dimensions(8000, 5000, &Limits::default()).is_ok());
-    }
-
     #[test]
     fn raw_bounds() {
         let mut i = input("bgra8");

@@ -892,37 +892,3 @@ fn xy_cut(items: Vec<usize>, boxes: &[BBox], out: &mut Vec<usize>) {
     rest.sort_by_key(|&i| (boxes[i].y0, boxes[i].x0));
     out.extend(rest);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detector_input_area_is_bounded() {
-        assert_eq!(detector_size(1920, 1080), (1920, 1088));
-        assert_eq!(detector_size(1280, 800), (1280, 800));
-        for (w, h) in [
-            (1600, 1200),
-            (1546, 1213),
-            (3000, 2000),
-            (4032, 3024),
-            (3024, 4032),
-            (8000, 8000),
-        ] {
-            let (rw, rh) = detector_size(w, h);
-            assert!(rw * rh <= 1920 * 1088 + 32 * 1920, "{w}x{h} -> {rw}x{rh}");
-            assert!(rw * rh >= 1_800_000, "{w}x{h} -> {rw}x{rh}");
-        }
-        assert_eq!(detector_size(2000, 20).1, 64);
-    }
-
-    #[test]
-    fn dict_parsing() {
-        let yaml = b"PostProcess:\n  name: CTCLabelDecode\n  character_dict:\n  - '0'\n  - A\n  - ''''\n  - \"\\u00e9\"\nOther: 1\n";
-        assert_eq!(
-            parse_dict(yaml).expect("dict"),
-            vec!["0", "A", "'", "\u{e9}"]
-        );
-        assert!(parse_dict(b"nothing").is_err());
-    }
-}

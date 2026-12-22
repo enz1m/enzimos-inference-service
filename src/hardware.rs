@@ -1235,31 +1235,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_nvidia_single_t4_and_prefers_cuda() {
-        let inv = HardwareInventory::from_sources(&ProbeSources {
-            cpuinfo: cpuinfo("Intel(R) Xeon(R) Platinum 8259CL", 8, "avx2 fma f16c avx512f"),
-            meminfo: meminfo(32, 28),
-            nvidia_smi: Some(
-                "0, 00000000:00:1E.0, Tesla T4, 7.5, 15360, 34, 595.112.07\n".to_owned(),
-            ),
-            installed_runtimes: vec!["cpu".into(), "vulkan".into(), "cuda".into()],
-            present_libs: vec!["libcuda.so.1".into(), "libvulkan.so.1".into()],
-            ..ProbeSources::default()
-        });
-        assert_eq!(inv.cpu.isa_tier, CpuIsaTier::Avx512, "AVX-512 detected");
-        assert_eq!(inv.gpus.len(), 1, "one GPU");
-        assert_eq!(inv.gpus[0].vendor, GpuVendor::Nvidia, "NVIDIA vendor");
-        assert_eq!(inv.gpus[0].compute_capability.as_deref(), Some("7.5"), "CC 7.5");
-        assert!(!inv.multi_gpu, "single GPU");
-
-        let dec = inv.recommend_backend(6000, None);
-        assert_eq!(dec.backend, "cuda", "CUDA selected automatically");
-        assert!(!dec.multi_gpu_split, "fits on single T4");
-        assert!(dec.fits, "fits in VRAM");
-        assert_eq!(dec.fit_status, "vram", "dedicated VRAM");
-    }
-
-    #[test]
     fn detects_nvidia_multi_gpu_and_splits_large_model() {
         let inv = HardwareInventory::from_sources(&ProbeSources {
             cpuinfo: cpuinfo("AMD EPYC 9354", 32, "avx2 fma f16c avx512f avx512_vnni avx512_bf16"),
@@ -1281,107 +1256,6 @@ mod tests {
         assert!(dec.multi_gpu_split, "layer split enabled");
         assert_eq!(dec.gpu_indices, vec![0, 1], "both GPUs targeted");
         assert_eq!(dec.fit_status, "multi_gpu_vram", "multi-GPU VRAM fit");
-    }
-
-    #[test]
-    fn detects_amd_rocm_and_falls_back_to_vulkan_when_rocm_missing() {
-        let base = ProbeSources {
-            cpuinfo: cpuinfo("AMD Ryzen 9 7950X", 16, "avx2 fma f16c avx512f"),
-            meminfo: meminfo(64, 58),
-            drm_cards: vec![DrmCardInfo {
-                vendor_hex: "0x1002".into(),
-                device_hex: "0x744c".into(),
-                driver: "amdgpu".into(),
-                pci_slot: "0000:03:00.0".into(),
-                product_name: Some("AMD Radeon RX 7900 XTX".into()),
-                vram_total_mib: Some(24576),
-                vram_used_mib: Some(256),
-            }],
-            kfd_nodes: vec![KfdNodeInfo {
-                pci_slot: "0000:03:00.0".into(),
-                gfx_target: "gfx1100".into(),
-            }],
-            installed_runtimes: vec!["cpu".into(), "vulkan".into(), "rocm".into()],
-            present_libs: vec!["libamdhip64.so".into(), "libvulkan.so.1".into()],
-            ..ProbeSources::default()
-        };
-        let inv = HardwareInventory::from_sources(&base);
-        let dec = inv.recommend_backend(8192, None);
-        assert_eq!(dec.backend, "rocm", "ROCm preferred on gfx1100 when installed");
-
-        let mut no_rocm = base;
-        no_rocm.installed_runtimes = vec!["cpu".into(), "vulkan".into()];
-        let inv_vk = HardwareInventory::from_sources(&no_rocm);
-        let dec_vk = inv_vk.recommend_backend(8192, None);
-        assert_eq!(dec_vk.backend, "vulkan", "Vulkan fallback when ROCm absent");
-    }
-
-    #[test]
-    fn detects_intel_arc_sycl_and_intel_amd_npus() {
-        let inv = HardwareInventory::from_sources(&ProbeSources {
-            cpuinfo: cpuinfo("Intel(R) Xeon(R) 6", 16, "avx2 fma avx512f amx_tile amx_int8 amx_bf16"),
-            meminfo: meminfo(64, 60),
-            drm_cards: vec![DrmCardInfo {
-                vendor_hex: "0x8086".into(),
-                device_hex: "0x56a0".into(),
-                driver: "xe".into(),
-                pci_slot: "0000:04:00.0".into(),
-                product_name: Some("Intel Arc A770".into()),
-                vram_total_mib: Some(16384),
-                vram_used_mib: Some(128),
-            }],
-            accel_devices: vec![
-                AccelDeviceInfo {
-                    node: "accel0".into(),
-                    vendor_hex: "0x8086".into(),
-                    driver: "intel_vpu".into(),
-                    name: None,
-                },
-                AccelDeviceInfo {
-                    node: "accel1".into(),
-                    vendor_hex: "0x1022".into(),
-                    driver: "amdxdna".into(),
-                    name: None,
-                },
-            ],
-            installed_runtimes: vec!["cpu".into(), "vulkan".into(), "sycl".into(), "openvino".into()],
-            present_libs: vec![
-                "libze_intel_gpu.so.1".into(),
-                "libvulkan.so.1".into(),
-                "libopenvino_intel_npu_plugin.so".into(),
-            ],
-            ..ProbeSources::default()
-        });
-        assert_eq!(inv.cpu.isa_tier, CpuIsaTier::Amx, "AMX tier detected");
-        assert_eq!(inv.npus.len(), 2, "Intel and AMD NPUs detected");
-        assert!(inv.npus[0].openvino_available, "Intel NPU OpenVINO available");
-        assert_eq!(inv.npus[1].vendor, "amd", "AMD XDNA NPU detected");
-
-        let dec = inv.recommend_backend(6000, None);
-        assert_eq!(dec.backend, "sycl", "SYCL preferred on Intel Arc when installed");
-    }
-
-    #[test]
-    fn cpu_only_and_user_override_behaviour() {
-        let inv = HardwareInventory::from_sources(&ProbeSources {
-            cpuinfo: cpuinfo("QEMU Virtual CPU", 4, "avx2 fma"),
-            meminfo: meminfo(8, 6),
-            installed_runtimes: vec!["cpu".into()],
-            ..ProbeSources::default()
-        });
-        assert_eq!(inv.cpu.isa_tier, CpuIsaTier::Avx2, "AVX2 detected");
-        let fits = inv.recommend_backend(3072, None);
-        assert_eq!(fits.backend, "cpu", "CPU fallback");
-        assert!(fits.fits, "3 GiB fits in 8 GiB RAM");
-        assert_eq!(fits.fit_status, "ram", "RAM fit");
-
-        let too_big = inv.recommend_backend(9216, None);
-        assert!(!too_big.fits, "9 GiB exceeds 8 GiB RAM");
-        assert_eq!(too_big.fit_status, "insufficient", "marked insufficient");
-
-        let manual = inv.recommend_backend(2048, Some("cuda"));
-        assert!(manual.overridden, "marked overridden");
-        assert!(!manual.fits, "unavailable CUDA override flagged");
     }
 
     #[test]

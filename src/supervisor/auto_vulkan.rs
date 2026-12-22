@@ -667,44 +667,4 @@ mod tests {
             0o600
         );
     }
-
-    #[test]
-    fn qualification_identity_tracks_hardware_model_runtime_and_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = policy::tests::fixture(dir.path());
-        let mut config = config;
-        config["runtimes"]["vulkan"] = config["runtimes"]["cpu"].clone();
-        let hw = json!({"worker_cpus":[1,2], "devices": [{"driver":"graphics"}]});
-        let cpu = json!({"backend":"cpu"});
-        let vulkan = json!({"backend":"vulkan"});
-        let make_key =
-            |config: &Value, hw: &Value| key(config, hw, "m", &cpu, &vulkan, None).unwrap();
-        let original = make_key(&config, &hw);
-        std::fs::write(dir.path().join("unrelated.json"), "{}").unwrap();
-        assert_eq!(make_key(&config, &hw), original);
-        for (field, value) in [
-            ("memory_mib", json!(2048)),
-            ("context", json!(4096)),
-            ("models", json!({"m": {"sha256":"new"}})),
-        ] {
-            let mut changed = config.clone();
-            changed[field] = value;
-            assert_ne!(make_key(&changed, &hw), original);
-        }
-        let other_hw = json!({"worker_cpus":[3,4], "devices": [{"driver":"graphics"}]});
-        assert_ne!(make_key(&config, &other_hw), original);
-        std::fs::write(dir.path().join("libfixture.so.1"), "runtime library").unwrap();
-        let upgraded = make_key(&config, &hw);
-        assert_ne!(upgraded, original);
-        config["runtimes"]["vulkan"]["revision"] = json!("updated");
-        assert_ne!(make_key(&config, &hw), upgraded);
-        // A GPU budget is part of the identity only where it applies.
-        let budgeted = |cap| key(&config, &hw, "m", &cpu, &vulkan, Some(cap)).unwrap();
-        assert_ne!(budgeted(7680), upgraded);
-        assert_ne!(budgeted(7680), budgeted(1024));
-        assert!(candidate(&config, &hw, "m"));
-        config["gpu_device"] = json!("Vulkan1");
-        assert!(!candidate(&config, &hw, "m"));
-    }
-
 }

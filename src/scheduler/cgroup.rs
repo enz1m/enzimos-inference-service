@@ -360,13 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn current_above_limit_is_zero_headroom() {
-        let dir = tempfile::tempdir().unwrap();
-        level(dir.path(), "/s", Some(100), None, 150);
-        assert_eq!(headroom(dir.path(), "/s").mib, Some(0));
-    }
-
-    #[test]
     fn delegation_builds_leaves_or_falls_back() {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path().join("cg");

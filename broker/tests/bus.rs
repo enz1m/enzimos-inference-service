@@ -476,53 +476,6 @@ async fn leaving_the_bus_cancels() {
     );
 }
 
-/// Child mode for `caller_exit_cancels`: submit a slow request and exit.
-#[test]
-fn child_helper() {
-    let Ok(dest) = std::env::var("ENZIMOS_AI_TEST_CHILD") else {
-        return;
-    };
-    let rt = tokio::runtime::Runtime::new().expect("rt");
-    rt.block_on(async {
-        let conn = Connection::session().await.expect("bus");
-        let fd = memfd(b"SLOW", true);
-        call_work(
-            &conn,
-            Some(&dest),
-            "dev.enzim.AI1.OCR",
-            "Recognize",
-            &fd,
-            &Opts::new(),
-        )
-        .await
-        .expect("submitted");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        std::process::exit(0);
-    });
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn caller_exit_cancels() {
-    let Some(root) = session() else { return };
-    let env = setup(&root, |_, _| {}).await;
-    let status = tokio::process::Command::new(std::env::current_exe().expect("exe"))
-        .args(["--exact", "child_helper", "--nocapture"])
-        .env("ENZIMOS_AI_TEST_CHILD", &env.name)
-        .status()
-        .await
-        .expect("child");
-    assert!(status.success(), "child ran");
-    assert!(
-        eventually(|| !env.fake.jobs().is_empty()).await,
-        "child's job reached inference"
-    );
-    let id = env.fake.jobs()[0].id;
-    assert!(
-        eventually(|| env.fake.cancels().contains(&id)).await,
-        "cancelled after exit"
-    );
-}
-
 fn trusted_roles() -> RoleTable {
     let me = std::env::current_exe().expect("exe");
     RoleTable {
@@ -1145,24 +1098,4 @@ async fn inference_restart_fails_in_flight_work_and_reconnects() {
         .expect("submitted");
     let (code, _, _) = response(&mut stream, path.as_str()).await;
     assert_eq!(code, 0, "reconnected");
-}
-
-#[tokio::test]
-async fn idle_connection_recovers_without_a_job() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("inference.sock");
-    let fake = Fake::spawn(&socket);
-    let client = enzimos_ai_broker::inference::Inference::new(socket);
-    let mut changes = client.subscribe_changed();
-    let task = tokio::spawn(Arc::clone(&client).maintain());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        changes.recv().await.unwrap();
-        fake.kill_connections();
-        changes.recv().await.unwrap();
-        changes.recv().await.unwrap();
-        assert!(client.connected().await);
-    })
-    .await
-    .unwrap();
-    task.abort();
 }

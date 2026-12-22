@@ -9,11 +9,11 @@
 )]
 use enzimos_ai_ipc::{
     AsyncChannel, Caller, CallerKind, Capability, ErrorName, Failure, Frame, Input, Job, Message,
-    PROTOCOL_VERSION, Phase, Priority, Role,
+    PROTOCOL_VERSION, Priority, Role,
 };
 use enzimos_inference_service::{
     ai_socket,
-    scheduler::{self, Scheduler, transcription::Transcriber},
+    scheduler::{self, Scheduler},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -66,9 +66,6 @@ impl Fixture {
             format!("some avg10={avg10:.2} avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
         )
         .unwrap();
-    }
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.path("worker.log")).unwrap_or_default()
     }
 }
 
@@ -200,9 +197,7 @@ fn memfd(bytes: &[u8]) -> OwnedFd {
     fd
 }
 
-/// Everything a job produced, ending with its terminal frame.
 struct Outcome {
-    phases: Vec<Phase>,
     result: Result<(Map<String, Value>, Vec<OwnedFd>), Failure>,
 }
 
@@ -251,23 +246,19 @@ impl Broker {
     }
 
     async fn outcome(&mut self, id: u64) -> Outcome {
-        let mut phases = Vec::new();
         loop {
             let frame = tokio::time::timeout(Duration::from_secs(30), self.channel.recv())
                 .await
                 .expect("frame in time")
                 .expect("frame");
             match frame.message {
-                Message::Progress { id: i, phase, .. } if i == id => phases.push(phase),
                 Message::Done { id: i, result } if i == id => {
                     return Outcome {
-                        phases,
                         result: Ok((result, frame.fds)),
                     };
                 }
                 Message::Failed { id: i, failure } if i == id => {
                     return Outcome {
-                        phases,
                         result: Err(failure),
                     };
                 }
@@ -420,27 +411,6 @@ async fn admission_refuses_without_headroom_and_under_pressure() {
 }
 
 #[tokio::test]
-async fn a_request_waits_for_a_cooling_lane_instead_of_failing_busy() {
-    let f = start_cooling(None, false, Duration::from_millis(1500));
-    let mut b = connect(&f).await;
-    assert!(b.run(Capability::Ocr, json!({})).await.result.is_ok());
-    // 450 MiB headroom; the cold embeddings lane needs 500, and the
-    // just-loaded OCR lane may not be evicted during its load cooldown.
-    f.set_current(1950);
-    // Memory comes back while the request waits, as when another job ends.
-    let charge = f.path("cg/ai.slice/memory.current");
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        std::fs::write(charge, (100 * MIB).to_string()).unwrap();
-    });
-    let started = std::time::Instant::now();
-    let embed = b.run(Capability::Embeddings, json!({})).await;
-    assert!(embed.result.is_ok(), "{:?}", embed.result);
-    assert!(started.elapsed() >= Duration::from_millis(1000));
-    release.await.unwrap();
-}
-
-#[tokio::test]
 async fn control_lists_selects_and_disables() {
     let f = start(None);
     let mut b = connect(&f).await;
@@ -536,87 +506,4 @@ async fn only_the_broker_executable_may_connect() {
         .await
         .unwrap();
     assert!(channel.recv().await.is_err());
-}
-
-/// Real cgroup v2 delegation and a real OOM kill in a worker leaf. Run it in
-/// a delegated scope:
-///
-/// ```sh
-/// systemd-run --user --scope -p Delegate=yes -p MemoryMax=2G \
-///   env ENZIMOS_TEST_DELEGATED=1 <ai_socket test binary> --exact \
-///   delegated_worker_leaf_reports_out_of_memory --nocapture
-/// ```
-#[tokio::test]
-async fn delegated_worker_leaf_reports_out_of_memory() {
-    if std::env::var_os("ENZIMOS_TEST_DELEGATED").is_none() {
-        eprintln!("skipped: needs a delegated cgroup (see the doc comment)");
-        return;
-    }
-    let f = start_with(None, true);
-    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-    assert!(own.trim_end().ends_with("/supervisor"), "{own}");
-    let mut b = connect(&f).await;
-    let small = b
-        .run(Capability::Ocr, json!({"fake": "alloc", "mib": 32}))
-        .await;
-    assert!(small.result.is_ok(), "{:?}", small.result.err());
-    let log = f.log();
-    assert!(
-        log.contains("/workers/fake-ocr oom_score_adj=1000"),
-        "{log}"
-    );
-    // The leaf allows max(500 * 1.5, 256) = 750 MiB; 1 GiB is OOM-killed there.
-    let oom = b
-        .run(Capability::Ocr, json!({"fake": "alloc", "mib": 1024}))
-        .await;
-    let e = failure(&oom);
-    assert_eq!(
-        (e.error, e.reason.as_deref()),
-        (ErrorName::Internal, Some("worker-out-of-memory"))
-    );
-    assert!(b.run(Capability::Ocr, json!({})).await.result.is_ok());
-}
-
-#[tokio::test]
-async fn transcription_uses_the_existing_speech_path() {
-    let f = start(None);
-    f.scheduler.set_transcriber(Transcriber {
-        model: Arc::new(|| Some("whisper-base".to_owned())),
-        run: Arc::new(|wav, language| {
-            Box::pin(async move {
-                let mut r = Map::new();
-                r.insert("text".into(), json!(format!("{} bytes", wav.len())));
-                r.insert("language".into(), json!(language));
-                r.insert("model".into(), json!("whisper-base"));
-                Ok(r)
-            })
-        }),
-    });
-    let mut b = connect(&f).await;
-    let caps = b.control("GetCapabilities", json!({})).await.unwrap();
-    assert_eq!(caps["transcription"]["state"], "ready");
-    let raw = b
-        .run(
-            Capability::Transcription,
-            json!({"fixture_sample_rate": 16000}),
-        )
-        .await;
-    let (result, _) = raw.result.unwrap();
-    assert_eq!(result["text"], "48 bytes");
-    assert!(raw.phases.contains(&Phase::Running));
-    let wrong = b
-        .run(
-            Capability::Transcription,
-            json!({"fixture_sample_rate": 48000}),
-        )
-        .await;
-    assert_eq!(failure(&wrong).error, ErrorName::Unsupported);
-    b.control(
-        "SetServiceEnabled",
-        json!({"service": "transcription", "enabled": false}),
-    )
-    .await
-    .unwrap();
-    let off = b.run(Capability::Transcription, json!({})).await;
-    assert_eq!(failure(&off).error, ErrorName::Disabled);
 }

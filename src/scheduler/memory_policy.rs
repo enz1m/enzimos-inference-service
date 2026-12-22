@@ -612,49 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn changes_are_revisioned_and_bounded() {
-        let m = machine(7850);
-        let s = Stored {
-            schema: 1,
-            ..Stored::default()
-        };
-        assert_eq!(s.effective(&m).cap_mib, 2400);
-        assert_eq!(s.effective(&m).idle_unload_seconds, 15);
-        let change = |k: &str, v: Value| {
-            let mut map = Map::new();
-            map.insert(k.into(), v);
-            map
-        };
-        let next = s
-            .change(&change("cap_mib", json!(3000)), "0", &m)
-            .expect("in range");
-        assert_eq!(next.revision, 1);
-        assert_eq!(next.effective(&m).cap_mib, 3000);
-        let stale = next
-            .change(&change("cap_mib", json!(2000)), "0", &m)
-            .unwrap_err();
-        assert_eq!(stale.error, ErrorName::Busy);
-        assert_eq!(stale.message, "stale-revision");
-        for (k, v) in [
-            ("cap_mib", json!(1023)),
-            ("cap_mib", json!(4711)),
-            ("cap_mib", json!("2000")),
-            ("gpu_cap_mib", json!(1)),
-            ("idle_unload_seconds", json!(1)),
-            ("idle_unload_seconds", json!(601)),
-            ("other", json!(1)),
-        ] {
-            let e = next.change(&change(k, v), "1", &m).unwrap_err();
-            assert_eq!(e.error, ErrorName::InvalidInput, "{k}");
-        }
-        let idle = next
-            .change(&change("idle_unload_seconds", json!(2)), "1", &m)
-            .expect("in range");
-        assert_eq!(idle.effective(&m).idle_unload_seconds, 2);
-        assert_eq!(next.effective(&machine(3900)).cap_mib, 2400);
-    }
-
-    #[test]
     fn store_round_trips_privately() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

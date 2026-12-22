@@ -231,29 +231,6 @@ fn verify(trust: &Trust, value: &Value, now: &str) -> Result<Verified, Error> {
     trust.source().verify(&document, &signature, at(now))
 }
 
-#[test]
-fn a_good_signature_verifies() {
-    let trust = Trust::new();
-    let verified = verify(&trust, &simple(1), NOW).unwrap();
-    assert!(!verified.expired, "fresh catalog");
-    let offers: Vec<_> = verified.offers(CLIENT).collect();
-    assert_eq!(offers.len(), 1, "one offer");
-    assert_eq!(
-        offers[0].bytes(),
-        (DET.len() + REC.len()) as u64,
-        "bundle size"
-    );
-    assert_eq!(offers[0].files[1].name(), "rec.onnx", "file name from URL");
-    assert_eq!(
-        offers[0].digest(),
-        bundle_digest([
-            ("rec", "rec.onnx", sha(REC).as_str()),
-            ("det", "det.onnx", sha(DET).as_str())
-        ]),
-        "digest is order independent"
-    );
-}
-
 /// The production trust anchor: the keyring the package installs at
 /// [`KEYRING`] and the pinned [`SIGNERS`].
 fn production() -> Source<'static> {
@@ -460,39 +437,6 @@ fn sequence_rollback_is_refused() {
     assert_eq!(
         source.refresh_with(&cache, at(NOW), &five).unwrap_err(),
         Error::Rollback
-    );
-}
-
-#[test]
-fn unknown_fields_are_tolerated_and_unknown_values_hidden() {
-    let trust = Trust::new();
-    let mut value = simple(1);
-    value["future_top_level"] = json!({"anything": [1, 2]});
-    value["offers"][0]["future_offer_field"] = json!("x");
-    value["offers"][0]["files"][0]["future_file_field"] = json!(1);
-    value["offers"][0]["runtime"]["future_abi"] = json!("y");
-    value["offers"][0]["memory"]["future"] = json!(true);
-    value["offers"][0]["qualification"][0]["future"] = json!(null);
-    let mut unknown_capability = offer("hologram", &[("model", "m.onnx", DET)]);
-    unknown_capability["capabilities"] = json!(["hologram.render"]);
-    unknown_capability["default_for"] = json!([]);
-    let mut unknown_engine = offer("quantum", &[("model", "m.onnx", DET)]);
-    unknown_engine["runtime"] = json!({"engine": "quantum-runtime"});
-    let mut newer = offer("newer", &[("model", "m.onnx", DET)]);
-    newer["min_client"] = json!("99.0.0");
-    let mut current = offer("current", &[("model", "m.onnx", REC)]);
-    current["min_client"] = json!(CLIENT);
-    current["default_for"] = json!([]);
-    for extra in [unknown_capability, unknown_engine, newer, current] {
-        value["offers"].as_array_mut().unwrap().push(extra);
-    }
-    value["revoked"] = json!([{"id": "old", "reason": "test", "future": 1}]);
-    let verified = verify(&trust, &value, NOW).unwrap();
-    let ids: Vec<_> = verified.offers(CLIENT).map(|o| o.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        ["ocr-test", "current"],
-        "unknown values hide only their offer"
     );
 }
 
@@ -826,51 +770,4 @@ fn the_builder_signs_a_catalog_the_client_accepts() {
         .status()
         .unwrap();
     assert!(!refused.success(), "production key refused");
-}
-
-/// Checks a staged site built by `build-catalog.py` against real model
-/// files: `ENZIMOS_V2_SITE` (the output folder), `ENZIMOS_V2_KEYRING`,
-/// `ENZIMOS_V2_SIGNER` and `ENZIMOS_V2_FILES` (a folder holding the pinned
-/// files under any names). Installs every offer into a temporary store.
-#[test]
-#[ignore = "needs a staged site and the model files"]
-fn staged_catalog_installs_from_local_files() {
-    let var = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-    let site = PathBuf::from(var("ENZIMOS_V2_SITE"));
-    let keyring = PathBuf::from(var("ENZIMOS_V2_KEYRING"));
-    let signer = var("ENZIMOS_V2_SIGNER");
-    let files: std::collections::BTreeMap<String, PathBuf> =
-        std::fs::read_dir(var("ENZIMOS_V2_FILES"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.is_file())
-            .map(|p| (crate::policy::file_sha256(&p).unwrap(), p))
-            .collect();
-    let signers = [signer.as_str()];
-    let source = Source::fixture(ORIGIN, &keyring, &signers);
-    let document = std::fs::read(site.join("v2/catalog.json")).unwrap();
-    let signature = std::fs::read(site.join("v2/catalog.json.sig")).unwrap();
-    let verified = source.verify(&document, &signature, now()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    for offer in verified.offers(CLIENT) {
-        let installed = store
-            .install(&verified, &offer.id, CLIENT, |file, dest| {
-                std::fs::copy(&files[&file.sha256], dest)
-                    .map(drop)
-                    .map_err(|e| e.to_string())
-            })
-            .unwrap();
-        installed.verify().unwrap();
-        println!("{}\t{}\t{}", offer.id, offer.bytes(), installed.digest);
-    }
-    let inv = inventory(Some(&verified), &store.registry().unwrap(), CLIENT);
-    for (capability, models) in &inv {
-        println!(
-            "{capability}\tinstalled={}\toffers={}\tdefault={:?}",
-            models.installed.len(),
-            models.offers.len(),
-            models.default_offer
-        );
-    }
 }

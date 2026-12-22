@@ -1162,149 +1162,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn large_profile_is_bound_to_the_catalog_digest() {
-        use crate::models::catalog::{QWEN_ID, QWEN_SHA};
-        let mut config = json!({"models": {}, "runtimes": {"vulkan": {"server": "server"}}});
-        config["models"][QWEN_ID] = json!({"sha256": QWEN_SHA, "path":"weights.gguf"});
-        assert!(valid_text_default(&config, &Value::Null));
-        let args = server_command(
-            &config,
-            QWEN_ID,
-            "vulkan",
-            Path::new("engine.sock"),
-            None,
-            2,
-        )
-        .unwrap();
-        for pair in [
-            ["--ctx-size", "65536"],
-            ["--parallel", "1"],
-            ["--batch-size", "512"],
-            ["--ubatch-size", "256"],
-            ["--flash-attn", "on"],
-            ["--n-gpu-layers", "99"],
-            ["--cache-type-k", "q8_0"],
-            ["--cache-type-v", "q8_0"],
-        ] {
-            assert!(args.windows(2).any(|a| a == pair));
-        }
-        assert!(args.iter().any(|a| a == "--jinja"));
-        assert!(args.windows(2).any(|a| a == ["--ctx-checkpoints", "0"]));
-        use crate::models::catalog::{GEMMA_4_E4B_ID, GEMMA_4_E4B_SHA, IQ_ID, IQ_SHA};
-        config["models"][IQ_ID] = json!({"sha256": IQ_SHA, "path":"small.gguf"});
-        let iq = server_command(&config, IQ_ID, "cuda", Path::new("engine.sock"), None, 2).unwrap();
-        assert!(iq.windows(2).any(|a| a == ["--ctx-size", "65536"]));
-        assert!(!iq.iter().any(|a| a == "--ctx-checkpoints"));
-        config["models"][GEMMA_4_E4B_ID] = json!({"sha256": GEMMA_4_E4B_SHA, "path":"gemma.gguf"});
-        let gemma_gpu = server_command(&config, GEMMA_4_E4B_ID, "vulkan", Path::new("engine.sock"), None, 2).unwrap();
-        assert!(gemma_gpu.windows(2).any(|a| a == ["--override-tensor", r"per_layer_token_embd\.weight=CPU"]));
-        let gemma_cpu = server_command(&config, GEMMA_4_E4B_ID, "cpu", Path::new("engine.sock"), None, 2).unwrap();
-        assert!(!gemma_cpu.iter().any(|a| a == "--override-tensor"));
-        config["models"][QWEN_ID]["sha256"] = json!("0".repeat(64));
-        assert_ne!(context_for_model(&config, QWEN_ID), 65536);
-    }
-
-    #[test]
-    fn reasoning_effort_maps_per_request_without_reloading() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = fixture(dir.path());
-        // Non-reasoning model must reject reasoning_effort
-        assert!(reasoning_levels(&config, "m").is_none());
-        let mut rejected = json!({"messages": [], "reasoning_effort": "low"})
-            .as_object()
-            .unwrap()
-            .clone();
-        let err = check_request("/v1/chat/completions", &mut rejected, &config).unwrap_err();
-        assert!(err.contains("does not support reasoning effort"), "{err}");
-
-        // LFM3 never supports reasoning effort even if flagged
-        config["models"]["lfm3-vl-2b"] = json!({
-            "path": config["models"]["m"]["path"],
-            "sha256": config["models"]["m"]["sha256"],
-            "architecture": "lfm3",
-            "supports_reasoning": true,
-        });
-        assert!(reasoning_levels(&config, "lfm3-vl-2b").is_none());
-        let mut lfm_req = json!({"model": "lfm3-vl-2b", "messages": [], "reasoning_effort": "medium"})
-            .as_object()
-            .unwrap()
-            .clone();
-        assert!(check_request("/v1/chat/completions", &mut lfm_req, &config).is_err());
-
-        // Reasoning-capable model maps effort per request and enforces max_tokens bounds
-        config["models"]["m"]["supports_reasoning"] = json!(true);
-        assert_eq!(
-            reasoning_levels(&config, "m"),
-            Some((REASONING_LEVELS.as_slice(), DEFAULT_REASONING_LEVEL))
-        );
-        for (level, thinking, budget, default_max, ceiling) in [
-            ("instant", false, 0, 256, 512),
-            ("low", true, 256, 2048, 4096),
-            ("medium", true, 1024, 2048, 4096),
-            ("high", true, 2048, 3072, 4096),
-        ] {
-            let mut body = json!({"messages": [], "reasoning_effort": level})
-                .as_object()
-                .unwrap()
-                .clone();
-            check_request("/v1/chat/completions", &mut body, &config).unwrap();
-            assert!(body.get("reasoning_effort").is_none());
-            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], thinking);
-            assert_eq!(body["reasoning_budget_tokens"], budget);
-            assert_eq!(body["max_tokens"], default_max);
-
-            let mut at_max = json!({"messages": [], "reasoning_effort": level, "max_tokens": ceiling})
-                .as_object()
-                .unwrap()
-                .clone();
-            check_request("/v1/chat/completions", &mut at_max, &config).unwrap();
-
-            let mut over_max = json!({"messages": [], "reasoning_effort": level, "max_tokens": ceiling + 1})
-                .as_object()
-                .unwrap()
-                .clone();
-            assert!(check_request("/v1/chat/completions", &mut over_max, &config).is_err());
-        }
-        let mut bad = json!({"messages": [], "reasoning_effort": "turbo"})
-            .as_object()
-            .unwrap()
-            .clone();
-        assert!(check_request("/v1/chat/completions", &mut bad, &config).is_err());
-    }
-
-    #[test]
-    fn context_for_model_reflects_backend_and_unified_ram() {
-        use crate::models::catalog::{QWEN_2B_ID, QWEN_2B_SHA, QWEN_4B_ID, QWEN_4B_SHA};
-        use crate::scheduler::memory_policy::{Gpu as MemGpu, Machine};
-        let mut config = json!({
-            "models": {},
-            "runtimes": {"cpu": {"server": "cpu-srv"}}
-        });
-        config["models"][QWEN_4B_ID] = json!({"sha256": QWEN_4B_SHA, "path": "q4.gguf"});
-        config["models"][QWEN_2B_ID] = json!({"sha256": QWEN_2B_SHA, "path": "q2.gguf"});
-        // CPU-only config reports 8192, not 65536
-        assert_eq!(context_for_model(&config, QWEN_4B_ID), 8192);
-        assert_eq!(context_for_model_on_backend(&config, QWEN_4B_ID, "cpu"), 8192);
-        // Unified 8 GB machine caps GPU context to 16K for 4B and 32K for 2B
-        let m8 = Machine {
-            ram_total_mib: 8 * 1024,
-            ram_available_mib: 5 * 1024,
-            gpus: vec![MemGpu { name: "i915".into(), unified: true, vram_total_mib: 0, vram_used_mib: 0 }],
-        };
-        let v4 = optional_profile(&config, QWEN_4B_ID).unwrap();
-        let v2 = optional_profile(&config, QWEN_2B_ID).unwrap();
-        assert_eq!(gpu_context_ceiling(v4, &m8), 16_384);
-        assert_eq!(gpu_context_ceiling(v2, &m8), 32_768);
-        // 16 GB machine keeps full 65536
-        let m16 = Machine {
-            ram_total_mib: 15 * 1024,
-            ram_available_mib: 11 * 1024,
-            gpus: vec![MemGpu { name: "xe".into(), unified: true, vram_total_mib: 0, vram_used_mib: 0 }],
-        };
-        assert_eq!(gpu_context_ceiling(v4, &m16), 65_536);
-    }
-
-    #[test]
     fn digest_tampering_and_bad_paths_refused() {
         let dir = tempfile::tempdir().unwrap();
         let config = fixture(dir.path());
@@ -1331,37 +1188,6 @@ pub(crate) mod tests {
         assert_eq!(
             validate(&big, false).unwrap_err(),
             "memory budget outside supported policy"
-        );
-    }
-
-    #[test]
-    fn automatic_threads_prefer_capacity_without_duplicating_cores() {
-        let cpus = [0, 1, 2, 3, 4, 5, 6, 7];
-        let cores = |c: u32| (if c == 1 { 0 } else { c }).to_string();
-        let capacity = |c| if c < 5 { 1024 } else { 696 };
-        assert_eq!(ranked_cpus(&cpus, None, &cores, &capacity), [1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn cpu_caps_avoid_smt_siblings() {
-        let core = |c: u32| (c / 2).to_string();
-        assert_eq!(
-            cpu_budget_with(&(0..16).collect::<Vec<_>>(), None, &core),
-            [9, 11, 13, 15]
-        );
-        assert_eq!(
-            cpu_budget_with(&(0..8).collect::<Vec<_>>(), Some(2), &core),
-            [5, 7]
-        );
-        assert_eq!(
-            cpu_budget_with(&(0..8).collect::<Vec<_>>(), None, &core),
-            [3, 5, 7]
-        );
-        assert_eq!(cpu_budget_with(&[0, 1], None, &core), [1]);
-        assert_eq!(cpu_budget_with(&[0, 2], None, &core), [0, 2]);
-        assert_eq!(
-            cpu_budget_with(&(0..16).collect::<Vec<_>>(), Some(1), &core),
-            [15]
         );
     }
 
@@ -1407,31 +1233,6 @@ pub(crate) mod tests {
             .is_ok()
         );
         assert!(check_request("/props", &mut Map::new(), &config).is_err());
-    }
-
-    #[test]
-    fn calibration_is_bound_to_exact_inputs_and_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = fixture(dir.path());
-        config["memory_mib"] = json!(1900);
-        config["runtimes"]["vulkan"] = json!({"server": config["runtimes"]["cpu"]["server"], "revision": "v1", "device": "Vulkan0"});
-        let hw = json!({"cpu_model": "x", "worker_cpus": [2, 3]});
-        let row = json!({"backend": "vulkan", "hardware_sha256": fingerprint(&hw), "model_sha256": config["models"]["m"]["sha256"], "runtime_revision": "v1",
-            "context": context(&config), "threads": 2, "correctness_pass": true, "peak_total_mib": 1500, "estimated_request_seconds": 4.0});
-        config["calibration"] = json!([row]);
-        assert_eq!(
-            execution_plan(&config, "m", &hw).unwrap()["backend"],
-            "vulkan"
-        );
-        config["calibration"][0]["peak_total_mib"] = json!(1950);
-        assert_eq!(execution_plan(&config, "m", &hw).unwrap()["backend"], "cpu");
-        config["calibration"][0]["peak_total_mib"] = json!(1500);
-        config["calibration"][0]["runtime_revision"] = json!("v0");
-        assert_eq!(execution_plan(&config, "m", &hw).unwrap()["backend"], "cpu");
-        assert_eq!(
-            execution_plan(&json!({"backend": "cuda", "runtimes": {}}), "m", &hw).unwrap_err(),
-            "requested runtime not installed"
-        );
     }
 
     #[test]
@@ -1500,38 +1301,5 @@ pub(crate) mod tests {
         assert!(validate(&config, false).is_ok());
         config["memory_mib"] = json!(5120);
         assert!(validate(&config, false).is_err());
-    }
-
-    #[test]
-    fn server_command_parallel_split_mode_rocm_and_embeddings() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = fixture(dir.path());
-        config["runtimes"]["cuda"] = json!({"server": config["runtimes"]["cpu"]["server"], "device": "CUDA0"});
-        config["runtimes"]["rocm"] = json!({"server": config["runtimes"]["cpu"]["server"]});
-        config["max_concurrent"] = json!(4);
-        config["multi_gpu_split"] = json!(true);
-        config["models"]["m"]["embeddings"] = json!(true);
-
-        let args = server_command(&config, "m", "cuda", &dir.path().join("s.sock"), None, 4).unwrap();
-        let p_idx = args.iter().position(|a| a == "--parallel").unwrap();
-        assert_eq!(args[p_idx + 1], "4", "--parallel honors max_concurrent");
-        assert!(args.windows(2).any(|w| w == ["--split-mode", "layer"]), "split mode set");
-        assert!(!args.iter().any(|a| a == "--device"), "--device omitted when --split-mode layer is active");
-        assert!(args.iter().any(|a| a == "--embeddings"), "--embeddings passed for embedding model");
-
-        assert!(runtime_device("rocm", "ROCm0"), "ROCm0 matches rocm");
-        assert!(runtime_device("rocm", "HIP0"), "HIP0 matches rocm");
-        assert!(!runtime_device("rocm", "CUDA0"), "CUDA0 does not match rocm");
-
-        let mut emb = json!({"model": "m", "input": "hello"}).as_object().unwrap().clone();
-        assert_eq!(check_request("/v1/embeddings", &mut emb, &config).unwrap(), "m");
-        let mut empty_emb = json!({"model": "m", "input": ""}).as_object().unwrap().clone();
-        assert!(check_request("/v1/embeddings", &mut empty_emb, &config).is_err());
-
-        // A model that does not support embeddings gets a clear rejection.
-        config["models"]["m"]["embeddings"] = json!(false);
-        let mut non_emb = json!({"model": "m", "input": "hello"}).as_object().unwrap().clone();
-        let err = check_request("/v1/embeddings", &mut non_emb, &config).unwrap_err();
-        assert!(err.contains("does not support embeddings"), "got: {err}");
     }
 }

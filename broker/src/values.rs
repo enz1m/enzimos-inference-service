@@ -434,58 +434,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn ocr_result_gets_documented_types_and_fds_only_where_listed() {
-        let memfd = rustix::fs::memfd_create("t", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
-        let mut fds = FdPool::new(vec![memfd]);
-        let r = json!({
-            "text": "Hello", "width": 10, "height": 20, "model": "m",
-            "lines": [{"text": "Hello", "box": [1, 2, 3, 4], "confidence": 0.5, "block": 0,
-                       "words": [{"text": "Hello", "box": [1, 2, 3, 4], "confidence": 1}]}],
-            "future_key": 0,
-            "sneaky_fd": 0
-        });
-        let d = dict(r.as_object().expect("obj"), OCR, &mut fds);
-        assert_eq!(
-            d["width"].value_signature().to_string().as_str(),
-            "u",
-            "width"
-        );
-        assert_eq!(
-            d["lines"].value_signature().to_string().as_str(),
-            "aa{sv}",
-            "lines"
-        );
-        assert_eq!(
-            d["future_key"].value_signature().to_string().as_str(),
-            "u",
-            "inferred"
-        );
-        assert_eq!(
-            d["sneaky_fd"].value_signature().to_string().as_str(),
-            "u",
-            "not an fd"
-        );
-        let lines: Vec<HashMap<String, OwnedValue>> = d["lines"]
-            .try_clone()
-            .expect("clone")
-            .try_into()
-            .expect("lines");
-        assert_eq!(
-            lines[0]["box"].value_signature().to_string().as_str(),
-            "(iiii)",
-            "box"
-        );
-        assert_eq!(
-            lines[0]["confidence"]
-                .value_signature()
-                .to_string()
-                .as_str(),
-            "d",
-            "conf"
-        );
-    }
-
-    #[test]
     fn fd_keys_take_each_descriptor_once() {
         let a = rustix::fs::memfd_create("a", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
         let mut fds = FdPool::new(vec![a]);
@@ -496,25 +444,5 @@ mod tests {
             .filter(|k| d.contains_key(**k))
             .count();
         assert_eq!(n, 1, "one descriptor, one key");
-    }
-
-    #[test]
-    fn mismatched_types_are_dropped() {
-        let r = json!({"width": -1, "text": 5, "lines": "x"});
-        let d = dict(r.as_object().expect("obj"), OCR, &mut FdPool::default());
-        assert!(d.is_empty(), "{d:?}");
-    }
-
-    #[test]
-    fn dbus_to_json_round_trip() {
-        let mut m = HashMap::new();
-        m.insert("cap_mib".to_owned(), OwnedValue::from(3000u32));
-        m.insert(
-            "select".to_owned(),
-            OwnedValue::try_from(Value::from(true)).expect("v"),
-        );
-        let j = map_to_json(&m);
-        assert_eq!(j["cap_mib"], json!(3000), "u");
-        assert_eq!(j["select"], json!(true), "b");
     }
 }

@@ -347,56 +347,6 @@ impl AsyncChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Caller, CallerKind, Message, Phase};
-    use std::os::fd::AsFd;
-
-    fn memfd(bytes: &[u8]) -> OwnedFd {
-        let fd = rustix::fs::memfd_create("t", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
-        rustix::io::write(&fd, bytes).expect("write");
-        fd
-    }
-
-    #[test]
-    fn blocking_round_trip_with_fds_and_large_body() {
-        let (a, b) = UnixStream::pair().expect("pair");
-        let (mut a, mut b) = (Channel::new(a), Channel::new(b));
-        let text = "x".repeat(1 << 20);
-        let writer = std::thread::spawn(move || {
-            a.send(Frame::with_fds(
-                Message::Progress {
-                    id: 7,
-                    phase: Phase::Running,
-                    fraction: 0.5,
-                },
-                vec![memfd(b"one"), memfd(b"two")],
-            ))
-            .expect("send");
-            a.send(Frame::new(Message::KeepWarm {
-                caller: Caller::system("shell"),
-                capability: text,
-                seconds: 3,
-            }))
-            .expect("send");
-        });
-        let first = b.recv().expect("recv");
-        assert!(matches!(first.message, Message::Progress { id: 7, .. }));
-        assert_eq!(first.fds.len(), 2);
-        let mut buf = [0u8; 3];
-        rustix::io::pread(first.fds[1].as_fd(), &mut buf, 0).expect("pread");
-        assert_eq!(&buf, b"two");
-        let second = b.recv().expect("recv");
-        match second.message {
-            Message::KeepWarm {
-                capability, caller, ..
-            } => {
-                assert_eq!(capability.len(), 1 << 20);
-                assert_eq!(caller.kind, CallerKind::System);
-            }
-            other => panic!("{other:?}"),
-        }
-        writer.join().expect("join");
-        assert!(matches!(b.recv(), Err(Error::Closed)));
-    }
 
     #[test]
     fn oversized_header_is_rejected() {

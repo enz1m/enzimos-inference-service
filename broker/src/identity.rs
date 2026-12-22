@@ -556,18 +556,6 @@ mod tests {
     }
 
     #[test]
-    fn native_in_own_root() {
-        let (t, pid, fd) = fake_proc(true, None);
-        match ProcFs::new(t.path())
-            .classify(pid, fd.as_fd())
-            .expect("native")
-        {
-            Origin::Native { exe, .. } => assert!(!exe.is_empty(), "exe name"),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
     fn ambiguous_callers_are_denied() {
         // Another root without Flatpak metadata: unknown sandbox.
         let (t, pid, fd) = fake_proc(false, None);

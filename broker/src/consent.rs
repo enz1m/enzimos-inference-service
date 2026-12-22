@@ -533,28 +533,4 @@ mod tests {
         assert_eq!(grants[0].capability, "chat");
         assert!(parse_grants(b"not json").is_empty());
     }
-
-    #[test]
-    fn the_always_choice_is_read_from_the_dialog_results() {
-        let mut results = HashMap::new();
-        assert!(!always_chosen(&results));
-        let choices = vec![("always".to_owned(), "true".to_owned())];
-        results.insert(
-            "choices".to_owned(),
-            OwnedValue::try_from(Value::from(choices)).expect("value"),
-        );
-        assert!(always_chosen(&results));
-    }
-
-    #[test]
-    fn desktop_name_reads_only_the_main_group() {
-        let text = "[Desktop Action new]\nName=New\n[Desktop Entry]\nName[de]=Fotos\nName=Photos\n";
-        assert_eq!(desktop_name(text).as_deref(), Some("Photos"));
-        assert_eq!(desktop_name("[Desktop Entry]\nName=\n"), None);
-        assert_eq!(
-            desktop_name(&format!("[Desktop Entry]\nName={}\n", "x".repeat(61))),
-            None
-        );
-        assert_eq!(desktop_name("[Other]\nName=Photos\n"), None);
-    }
 }

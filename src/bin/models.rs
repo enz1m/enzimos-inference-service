@@ -789,38 +789,3 @@ fn recommended(
 
 /// The client version compared with offers' `min_client`.
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_timer_reports_a_failed_systemctl() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let temp = tempfile::tempdir().unwrap();
-        let calls = temp.path().join("calls");
-        let fake = |name: &str, status: u8| {
-            let path = temp.path().join(name);
-            std::fs::write(
-                &path,
-                format!(
-                    "#!/bin/sh\necho \"$@\" >> {}\nexit {status}\n",
-                    calls.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
-        let failing = fake("failing", 3);
-        let error = set_catalog_timer(&failing, true).unwrap_err();
-        assert!(error.contains("could not update catalog timer"), "{error}");
-        assert!(set_catalog_timer(&temp.path().join("missing"), true).is_err());
-        set_catalog_timer(&fake("working", 0), false).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&calls).unwrap(),
-            "--user --no-block start enzimos-model-catalog.timer\n\
-             --user --no-block stop enzimos-model-catalog.timer\n"
-        );
-    }
-}

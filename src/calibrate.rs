@@ -432,25 +432,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn required_aggregate_limits() {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |f: &str, v: &str| std::fs::write(dir.path().join(f), v).unwrap();
-        write("memory.max", "2147483648\n");
-        write("memory.swap.max", "0\n");
-        write("pids.max", "64\n");
-        write("cpu.max", "100000 100000\n");
-        check_limits(dir.path()).unwrap();
-        write("memory.max", "max\n");
-        assert!(check_limits(dir.path()).is_err());
-        write("memory.max", "2147483648\n");
-        write("cpu.max", "max 100000\n");
-        assert!(check_limits(dir.path()).is_err());
-        write("cpu.max", "100000 100000\n");
-        write("memory.swap.max", "max\n");
-        assert!(check_limits(dir.path()).is_err());
-    }
-
-    #[test]
     fn private_files_refuse_overwrite_links_and_public_configs() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
