@@ -191,7 +191,18 @@ pub fn valid_context(value: &Value) -> bool {
             .is_some_and(|context| (MIN_CONTEXT..=MAX_CONTEXT).contains(&context))
 }
 pub const MIN_MEMORY_MIB: u64 = 256;
-pub const MAX_MEMORY_MIB: u64 = 4096;
+/// Largest budget a configuration may name; `memory_mib` keeps it to what the
+/// machine can spare, so a server with less RAM than before still starts.
+pub const MAX_MEMORY_MIB: u64 = 1024 * 1024;
+
+fn spare_memory_mib() -> u64 {
+    static SPARE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        total_memory_mib().map_or(4096, |total| {
+            crate::scheduler::memory_policy::safe_max_cap_mib(total).max(4096)
+        })
+    });
+    *SPARE
+}
 
 fn total_memory_mib() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -218,7 +229,10 @@ pub fn memory_mib(config: &Value) -> f64 {
     config
         .get("memory_mib")
         .and_then(Value::as_f64)
-        .unwrap_or_else(|| default_memory_mib() as f64)
+        .map_or_else(
+            || default_memory_mib() as f64,
+            |mib| mib.min(spare_memory_mib() as f64),
+        )
 }
 
 /// Python's `json.dumps(value, sort_keys=True)`: ", " and ": " separators and
@@ -514,7 +528,11 @@ pub fn validate(config: &Value, verify: bool) -> Result<(), String> {
     if !(1..=3600).contains(&get_u64(config, "idle_seconds", 60)) {
         return Err("invalid idle interval".into());
     }
-    if !(MIN_MEMORY_MIB as f64..=MAX_MEMORY_MIB as f64).contains(&memory_mib(config)) {
+    if !config
+        .get("memory_mib")
+        .and_then(Value::as_f64)
+        .is_none_or(|mib| (MIN_MEMORY_MIB as f64..=MAX_MEMORY_MIB as f64).contains(&mib))
+    {
         return Err("memory budget outside supported policy".into());
     }
     if !matches!(config.get("cpu_threads"), None | Some(Value::Null))
@@ -1383,12 +1401,13 @@ pub(crate) mod tests {
         assert_eq!(execution_plan(&config, "m", &amd_gpu).unwrap()["backend"], "rocm");
 
         // Shared memory budget policy: 8 GiB hosts keep 1900 MiB, >= 12 GiB hosts get 3072 MiB,
-        // and validation accepts up to MAX_MEMORY_MIB (4096 MiB).
+        // and a larger budget is kept to what the machine can spare.
         assert_eq!(default_memory_mib_for(Some(8192)), 1900);
         assert_eq!(default_memory_mib_for(Some(16384)), 3072);
         config["memory_mib"] = json!(3072);
         assert!(validate(&config, false).is_ok());
-        config["memory_mib"] = json!(5120);
-        assert!(validate(&config, false).is_err());
+        config["memory_mib"] = json!(MAX_MEMORY_MIB);
+        assert!(validate(&config, false).is_ok());
+        assert_eq!(memory_mib(&config), spare_memory_mib() as f64);
     }
 }

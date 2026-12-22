@@ -645,15 +645,18 @@ impl Supervisor {
             .map_or(0, |meta| meta.len().div_ceil(1 << 20));
         let large = variant.is_some_and(|v| v.worker_mib as f64 > policy::memory_mib(&config))
             || (variant.is_none() && file_mib as f64 > policy::memory_mib(&config));
+        // A limit someone chose is never exceeded; a model whose file fits it
+        // may try, even when it can use more at its best.
+        let chosen_limit = policy::memory_mib(&config) != policy::default_memory_mib() as f64
+            || self.base.lock().unwrap()["memory_mib"].is_number();
         if large
             && (memory_constrained
-                || policy::memory_mib(&config) != policy::default_memory_mib() as f64
-                || self.base.lock().unwrap()["memory_mib"].is_number())
+                || (chosen_limit && file_mib as f64 > policy::memory_mib(&config)))
         {
             self.state.lock().unwrap().failure = Some(MEMORY_BUDGET_EXCEEDED.into());
             return Err(Failure::ModelLoad("model-out-of-memory"));
         }
-        let large_cap = large.then(|| {
+        let large_cap = (large && !chosen_limit).then(|| {
             let ram_total = crate::scheduler::memory_policy::Machine::detect().ram_total_mib;
             large_worker_cap(
                 variant.map(|v| v.worker_mib),
