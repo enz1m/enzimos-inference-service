@@ -20,6 +20,28 @@ pub const MAX_DEFAULT_CAP_MIB: u64 = 6144;
 pub const IDLE_DEFAULT_SECONDS: u64 = 15;
 /// Idle unload range.
 pub const IDLE_RANGE: std::ops::RangeInclusive<u64> = 2..=600;
+/// Longest idle grace a server configuration may apply; 0 there never unloads.
+const MAX_APPLIED_IDLE_SECONDS: u64 = 3600;
+/// Ten years, which still fits the control interface and `Instant` sums.
+const NEVER_IDLE_SECONDS: u64 = 315_360_000;
+
+/// The idle grace a configuration may store.
+pub fn applied_idle_seconds(seconds: u64) -> u64 {
+    if seconds == 0 {
+        0
+    } else {
+        seconds.clamp(*IDLE_RANGE.start(), MAX_APPLIED_IDLE_SECONDS)
+    }
+}
+
+/// The idle grace in force for a stored value.
+pub fn idle_grace_seconds(stored: Option<u64>) -> u64 {
+    match stored.map(applied_idle_seconds) {
+        Some(0) => NEVER_IDLE_SECONDS,
+        Some(seconds) => seconds,
+        None => IDLE_DEFAULT_SECONDS,
+    }
+}
 
 /// A GPU and its memory, as Settings shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,10 +411,7 @@ impl Stored {
                 .gpu_cap_mib
                 .unwrap_or_else(|| default_gpu_cap_mib(&machine.gpus))
                 .min(gpu_safe_max_mib(&machine.gpus)),
-            idle_unload_seconds: self
-                .idle_unload_seconds
-                .unwrap_or(IDLE_DEFAULT_SECONDS)
-                .clamp(*IDLE_RANGE.start(), *IDLE_RANGE.end()),
+            idle_unload_seconds: idle_grace_seconds(self.idle_unload_seconds),
         }
     }
 

@@ -363,15 +363,7 @@ impl Scheduler {
 
     /// The shared idle grace in seconds.
     pub fn idle_grace_seconds(&self) -> u64 {
-        lock(&self.inner)
-            .policy
-            .stored
-            .idle_unload_seconds
-            .unwrap_or(memory_policy::IDLE_DEFAULT_SECONDS)
-            .clamp(
-                *memory_policy::IDLE_RANGE.start(),
-                *memory_policy::IDLE_RANGE.end(),
-            )
+        memory_policy::idle_grace_seconds(lock(&self.inner).policy.stored.idle_unload_seconds)
     }
 
     /// Re-reads the model tables after an install or removal.
@@ -1226,12 +1218,7 @@ impl Scheduler {
                     .map(|v| if gpu_max == 0 { 0 } else { v.min(gpu_max) })
                     .or(current.gpu_cap_mib),
                 idle_unload_seconds: idle_unload_seconds
-                    .map(|v| {
-                        v.clamp(
-                            *memory_policy::IDLE_RANGE.start(),
-                            *memory_policy::IDLE_RANGE.end(),
-                        )
-                    })
+                    .map(memory_policy::applied_idle_seconds)
                     .or(current.idle_unload_seconds),
             };
             inner

@@ -2604,7 +2604,7 @@ mod launch_plan_tests {
             },
             "memory_policy": {
                 "cap_mib": 2048,
-                "idle_unload_seconds": 120
+                "idle_unload_seconds": 0
             }
         });
         let (status, reply) = sup
@@ -2627,6 +2627,7 @@ mod launch_plan_tests {
         assert_eq!(reopened.stored.revision, 1);
         assert_eq!(reopened.stored.cap_mib, Some(2048));
         assert_eq!(scheduler.memory_policy_stored().cap_mib, Some(2048));
+        assert!(scheduler.idle_grace_seconds() > 24 * 3600);
 
         // 2. Rebuilt preferences validator must accept the newly added model "b" and preserve cpu_threads.
         let rev = sup.preferences.lock().unwrap().revision.clone();
