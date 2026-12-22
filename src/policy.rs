@@ -541,37 +541,7 @@ pub fn validate(config: &Value, verify: bool) -> Result<(), String> {
         return Err("CPU fallback required".into());
     }
     for (name, item) in models {
-        if !alias(name) {
-            return Err("invalid model alias".into());
-        }
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("llm");
-        if !["llm", "speech"].contains(&kind) {
-            return Err("unsupported model kind".into());
-        }
-        // A sherpa-onnx speech model is a folder of files, each with a digest.
-        if kind == "speech" && item.get("files").is_some() {
-            crate::models::folder::validate(item, verify)?;
-            continue;
-        }
-        if !matches!(
-            item.get("architecture").and_then(Value::as_str),
-            None | Some("whisper")
-        ) && kind == "speech"
-        {
-            return Err("unsupported speech model architecture".into());
-        }
-        let path = Path::new(item["path"].as_str().unwrap_or_default());
-        let regular = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
-        if !path.is_absolute() || !regular {
-            return Err("invalid model path".into());
-        }
-        let sha = item["sha256"].as_str().unwrap_or_default();
-        if !hex64(sha) {
-            return Err("model digest required".into());
-        }
-        if verify && !digest_matches(path, sha).map_err(|_| "invalid model path")? {
-            return Err("model digest mismatch".into());
-        }
+        validate_model(name, item, verify)?;
     }
     if !valid_text_default(config, &config["default_model"]) {
         return Err("default text model invalid".into());
@@ -584,6 +554,71 @@ pub fn validate(config: &Value, verify: bool) -> Result<(), String> {
         return Err("default speech model absent".into());
     }
     Ok(())
+}
+
+fn validate_model(name: &str, item: &Value, verify: bool) -> Result<(), String> {
+    if !alias(name) {
+        return Err("invalid model alias".into());
+    }
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("llm");
+    if !["llm", "speech"].contains(&kind) {
+        return Err("unsupported model kind".into());
+    }
+    // A sherpa-onnx speech model is a folder of files, each with a digest.
+    if kind == "speech" && item.get("files").is_some() {
+        return crate::models::folder::validate(item, verify);
+    }
+    if !matches!(
+        item.get("architecture").and_then(Value::as_str),
+        None | Some("whisper")
+    ) && kind == "speech"
+    {
+        return Err("unsupported speech model architecture".into());
+    }
+    let path = Path::new(item["path"].as_str().unwrap_or_default());
+    let regular = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if !path.is_absolute() || !regular {
+        return Err("invalid model path".into());
+    }
+    let sha = item["sha256"].as_str().unwrap_or_default();
+    if !hex64(sha) {
+        return Err("model digest required".into());
+    }
+    if verify && !digest_matches(path, sha).map_err(|_| "invalid model path")? {
+        return Err("model digest mismatch".into());
+    }
+    Ok(())
+}
+
+/// The configuration without the models that can't be used, such as one whose
+/// file is missing or changed, so the other models keep working.
+pub fn usable(config: &Value, verify: bool) -> Value {
+    let mut usable = config.clone();
+    for (name, item) in config["models"].as_object().into_iter().flatten() {
+        if let Err(error) = validate_model(name, item, verify) {
+            eprintln!("inference: model '{name}' left out: {error}");
+            let chosen = config["default_model"] == json!(name) && is_optional(config, name);
+            crate::models::unregister(&mut usable, name);
+            // Only a user picks an optional model as the default, so another
+            // one may stand in for it.
+            if chosen && usable["default_model"].is_null() {
+                let other = usable["models"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(Map::keys)
+                    .find(|id| kind(&usable, id) == "llm")
+                    .cloned();
+                usable["default_model"] = json!(other);
+            }
+        }
+    }
+    usable
+}
+
+/// Checks a configuration in which model `name` was added or changed.
+pub(crate) fn validate_change(config: &Value, name: &str) -> Result<(), String> {
+    validate_model(name, &config["models"][name], false)?;
+    validate(&usable(config, false), false)
 }
 
 pub(crate) fn valid_text_default(config: &Value, default: &Value) -> bool {
@@ -1228,6 +1263,21 @@ pub(crate) mod tests {
             validate(&big, false).unwrap_err(),
             "memory budget outside supported policy"
         );
+    }
+
+    #[test]
+    fn a_missing_model_file_leaves_the_other_models_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        let other = dir.path().join("other.gguf");
+        fs::write(&other, b"more weights").unwrap();
+        config["models"]["other"] =
+            json!({"path": other, "sha256": file_sha256(&other).unwrap()});
+        fs::remove_file(dir.path().join("model.gguf")).unwrap();
+        let usable = usable(&config, true);
+        validate(&usable, true).unwrap();
+        assert_eq!(usable["default_model"], "other");
+        assert!(usable["models"].get("m").is_none());
     }
 
     #[test]

@@ -647,7 +647,7 @@ pub fn add(
     if identity.kind == "speech" && default {
         next["default_speech_model"] = json!(alias);
     }
-    policy::validate(&next, false)?;
+    policy::validate_change(&next, &alias)?;
     *config = next;
     Ok(alias)
 }
@@ -747,7 +747,7 @@ fn add_folder(
     if default {
         next["default_speech_model"] = json!(alias);
     }
-    policy::validate(&next, false)?;
+    policy::validate_change(&next, &alias)?;
     *config = next;
     Ok(alias)
 }
@@ -854,7 +854,7 @@ pub fn set_default(config: &mut Value, id: &str) -> Result<(), String> {
     };
     let mut next = config.clone();
     next[key] = json!(id);
-    policy::validate(&next, false)?;
+    policy::validate_change(&next, id)?;
     *config = next;
     Ok(())
 }
@@ -890,12 +890,23 @@ fn cpu_options(path: &Path) -> Value {
 /// There is no such model, or the configuration would no longer validate.
 pub fn remove(config: &mut Value, id: &str) -> Result<(), String> {
     let mut next = config.clone();
+    if !unregister(&mut next, id) {
+        return Err(format!("no model named {id}"));
+    }
+    policy::validate(&policy::usable(&next, false), false)?;
+    *config = next;
+    Ok(())
+}
+
+/// Takes `id` out of the registry and moves the default to another text model
+/// if it was it. Returns whether it was registered.
+pub(crate) fn unregister(next: &mut Value, id: &str) -> bool {
     if next["models"]
         .as_object_mut()
         .and_then(|m| m.remove(id))
         .is_none()
     {
-        return Err(format!("no model named {id}"));
+        return false;
     }
     if next["default_model"] == json!(id) {
         let other = next["models"]
@@ -903,7 +914,7 @@ pub fn remove(config: &mut Value, id: &str) -> Result<(), String> {
             .into_iter()
             .flatten()
             .find(|(name, _)| {
-                !policy::is_optional(&next, name) && policy::kind(&next, name) == "llm"
+                !policy::is_optional(next, name) && policy::kind(next, name) == "llm"
             })
             .map(|(name, _)| name.clone());
         next["default_model"] = other.map_or(Value::Null, Value::from);
@@ -913,9 +924,7 @@ pub fn remove(config: &mut Value, id: &str) -> Result<(), String> {
     {
         object.remove("default_speech_model");
     }
-    policy::validate(&next, false)?;
-    *config = next;
-    Ok(())
+    true
 }
 
 fn set_mode(path: &Path, mode: u32) -> Result<(), String> {

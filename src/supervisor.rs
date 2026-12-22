@@ -322,6 +322,7 @@ impl Supervisor {
         directory: &Path,
         preferences: Option<&Path>,
     ) -> Result<Arc<Self>, String> {
+        let config = policy::usable(&config, true);
         policy::validate(&config, true)?;
         let base = config.clone();
         let defaults = json!({"cpu_threads": config.get("cpu_threads").cloned().unwrap_or(Value::Null), "memory_mib": config.get("memory_mib").cloned().unwrap_or_else(|| json!(policy::default_memory_mib())),
@@ -1762,6 +1763,7 @@ impl Supervisor {
         let mut config: Value =
             serde_json::from_slice(&raw).map_err(|e| bad(format!("invalid config JSON: {e}")))?;
         crate::models::adopt_vulkan(&mut config, Path::new(crate::models::RUNTIMES));
+        let config = policy::usable(&config, true);
         policy::validate(&config, true).map_err(bad)?;
         self.install_reloaded_base(config, false);
         self.stop(&mut engine).await;
