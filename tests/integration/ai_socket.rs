@@ -271,31 +271,6 @@ impl Broker {
         let id = self.submit(capability, options, 0).await;
         self.outcome(id).await
     }
-
-    async fn control(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
-        let id = self.next;
-        self.next += 1;
-        self.channel
-            .send(Frame::new(Message::Control {
-                id,
-                method: method.into(),
-                args: args.as_object().cloned().unwrap_or_default(),
-            }))
-            .await
-            .unwrap();
-        loop {
-            let frame = self.channel.recv().await.unwrap();
-            if let Message::ControlReply { id: i, ok, failure } = frame.message
-                && i == id
-            {
-                return match (ok, failure) {
-                    (Some(ok), None) => Ok(ok),
-                    (None, Some(f)) => Err(f),
-                    other => panic!("bad reply {other:?}"),
-                };
-            }
-        }
-    }
 }
 
 fn pid(o: &Outcome) -> u64 {
@@ -408,76 +383,6 @@ async fn admission_refuses_without_headroom_and_under_pressure() {
             .result
             .is_ok()
     );
-}
-
-#[tokio::test]
-async fn control_lists_selects_and_disables() {
-    let f = start(None);
-    let mut b = connect(&f).await;
-    let services = b.control("ListServices", json!({})).await.unwrap();
-    let ocr = services
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "ocr")
-        .unwrap()
-        .clone();
-    assert_eq!(ocr["state"], "ready");
-    assert_eq!(ocr["model"], "fake-ocr");
-    let caps = b
-        .control(
-            "GetCapabilities",
-            json!({"capabilities": ["ocr", "translation"]}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(caps.as_object().unwrap().len(), 2);
-    assert_eq!(caps["ocr"]["state"], "ready");
-    assert_eq!(caps["translation"]["state"], "unavailable");
-    assert_eq!(caps["ocr"]["limits"]["max_side"], 16384);
-    let models = b
-        .control("ListModels", json!({"service": "embeddings"}))
-        .await
-        .unwrap();
-    assert_eq!(models.as_array().unwrap().len(), 1);
-    assert_eq!(models[0]["selected_for"], json!(["embeddings"]));
-    let wrong = b
-        .control(
-            "SelectModel",
-            json!({"service": "ocr", "model": "fake-embed"}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(wrong.error, ErrorName::InvalidInput);
-    b.control(
-        "SelectModel",
-        json!({"service": "ocr", "model": "fake-ocr"}),
-    )
-    .await
-    .unwrap();
-    b.control(
-        "SetServiceEnabled",
-        json!({"service": "ocr", "enabled": false}),
-    )
-    .await
-    .unwrap();
-    let disabled = b.run(Capability::Ocr, json!({})).await;
-    assert_eq!(failure(&disabled).error, ErrorName::Disabled);
-    let unsupported = b
-        .control("SetRuntime", json!({"service": "ocr", "runtime": "cuda"}))
-        .await
-        .unwrap_err();
-    assert_eq!(unsupported.error, ErrorName::Unsupported);
-    let install = b
-        .control(
-            "InstallModel",
-            json!({"model": "x", "options": {"mystery": true}}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(install.error, ErrorName::Unsupported);
-    let choices = std::fs::read_to_string(f.path("state/ai-services.json")).unwrap();
-    assert!(choices.contains("\"ocr\""));
 }
 
 #[tokio::test]

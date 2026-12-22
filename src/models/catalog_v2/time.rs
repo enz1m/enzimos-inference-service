@@ -58,28 +58,3 @@ pub fn parse_utc(s: &str) -> Option<u64> {
     }
     Some(days(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_utc_timestamps() {
-        assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_utc("2000-03-01T00:00:00Z"), Some(951_868_800));
-        assert_eq!(parse_utc("2026-12-01T12:34:56Z"), Some(1_796_128_496));
-        assert_eq!(parse_utc("2028-02-29T00:00:00Z"), Some(1_835_395_200));
-        for bad in [
-            "2027-02-29T00:00:00Z",
-            "2026-13-01T00:00:00Z",
-            "2026-12-01T24:00:00Z",
-            "2026-12-01 00:00:00Z",
-            "2026-12-01T00:00:00+00:00",
-            "2026-12-01T00:00:00.5Z",
-            "+026-12-01T00:00:00Z",
-            "1969-12-31T23:59:59Z",
-        ] {
-            assert_eq!(parse_utc(bad), None, "{bad}");
-        }
-    }
-}

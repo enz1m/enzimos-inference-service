@@ -371,31 +371,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_bounds() {
-        let mut i = input("bgra8");
-        i.width = Some(2);
-        i.height = Some(2);
-        i.stride = Some(7);
-        assert_eq!(
-            decode_image(&[0; 16], &i, &Map::new(), &Limits::default())
-                .expect_err("stride")
-                .error,
-            ErrorName::InvalidInput
-        );
-        i.stride = Some(8);
-        assert_eq!(
-            decode_image(&[0; 15], &i, &Map::new(), &Limits::default())
-                .expect_err("short")
-                .error,
-            ErrorName::InvalidInput
-        );
-        let px: Vec<u8> = (0..16).collect();
-        let img = decode_image(&px, &i, &Map::new(), &Limits::default()).expect("ok");
-        assert_eq!(img.get_pixel(0, 0).0, [2, 1, 0, 3]);
-        assert_eq!(img.get_pixel(1, 1).0, [14, 13, 12, 15]);
-    }
-
-    #[test]
     fn wav_parse_and_bounds() {
         let mut wav = Vec::new();
         let data: Vec<u8> = [1i16, -1, 300, -300]

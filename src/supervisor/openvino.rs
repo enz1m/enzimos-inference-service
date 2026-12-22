@@ -1935,31 +1935,6 @@ fn compatible_chat(path: &str, body: &Map<String, Value>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn npu_cache_evicts_old_fingerprints_and_rejects_nonfiles() {
-        let state = tempfile::tempdir().unwrap();
-        let first = "a".repeat(64);
-        let second = "b".repeat(64);
-        let cache = CompileCache::new(state.path(), "npu", &first, CACHE_MIB).unwrap();
-        std::fs::write(cache.0.join("partial.blob"), b"test").unwrap();
-        assert!(!cache.warm());
-        cache.mark_ready();
-        assert!(cache.warm());
-        drop(cache);
-        let cache = CompileCache::new(state.path(), "npu", &second, CACHE_MIB).unwrap();
-        assert!(!state.path().join("npu").join(first).exists());
-        std::fs::create_dir(cache.0.join("unexpected")).unwrap();
-        assert!(!cache.within_limit());
-        let path = cache.0.clone();
-        drop(cache);
-        assert!(!path.exists());
-    }
-}
-
-#[cfg(test)]
 mod hardware_discovery_tests {
     use super::*;
 

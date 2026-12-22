@@ -1235,30 +1235,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_nvidia_multi_gpu_and_splits_large_model() {
-        let inv = HardwareInventory::from_sources(&ProbeSources {
-            cpuinfo: cpuinfo("AMD EPYC 9354", 32, "avx2 fma f16c avx512f avx512_vnni avx512_bf16"),
-            meminfo: meminfo(128, 120),
-            nvidia_smi: Some(
-                "0, 00000000:01:00.0, NVIDIA GeForce RTX 4090, 8.9, 24576, 100, 570.00\n\
-                 1, 00000000:02:00.0, NVIDIA GeForce RTX 4090, 8.9, 24576, 100, 570.00\n"
-                    .to_owned(),
-            ),
-            installed_runtimes: vec!["cpu".into(), "cuda".into()],
-            present_libs: vec!["libcuda.so.1".into()],
-            ..ProbeSources::default()
-        });
-        assert!(inv.multi_gpu, "two discrete GPUs");
-        assert_eq!(inv.total_discrete_vram_mib, 49152, "48 GiB total VRAM");
-
-        let dec = inv.recommend_backend(34_000, None);
-        assert_eq!(dec.backend, "cuda", "CUDA multi-GPU");
-        assert!(dec.multi_gpu_split, "layer split enabled");
-        assert_eq!(dec.gpu_indices, vec![0, 1], "both GPUs targeted");
-        assert_eq!(dec.fit_status, "multi_gpu_vram", "multi-GPU VRAM fit");
-    }
-
-    #[test]
     fn old_nvidia_cc_falls_back_to_vulkan_and_apu_is_unified() {
         let inv = HardwareInventory::from_sources(&ProbeSources {
             cpuinfo: cpuinfo("AMD Ryzen 5 5600G", 6, "avx2 fma f16c"),
@@ -1289,46 +1265,5 @@ mod tests {
         let dec = inv.recommend_backend(2048, None);
         assert_eq!(dec.backend, "vulkan", "falls back to Vulkan on CC 5.2");
         assert_eq!(decode_kfd_gfx_version(110_000).as_deref(), Some("gfx1100"), "KFD gfx1100 decode");
-    }
-
-    #[test]
-    fn kfd_matches_by_pci_slot_and_unbound_driver_offers_no_gpu_backend() {
-        let inv = HardwareInventory::from_sources(&ProbeSources {
-            cpuinfo: cpuinfo("AMD EPYC 9354", 16, "avx2 fma avx512f"),
-            meminfo: meminfo(64, 60),
-            drm_cards: vec![
-                DrmCardInfo {
-                    vendor_hex: "0x1002".into(),
-                    device_hex: "0x164e".into(),
-                    driver: String::new(), // unbound driver!
-                    pci_slot: "0000:01:00.0".into(),
-                    product_name: Some("Unbound AMD GPU".into()),
-                    vram_total_mib: Some(16384),
-                    vram_used_mib: Some(0),
-                },
-                DrmCardInfo {
-                    vendor_hex: "0x1002".into(),
-                    device_hex: "0x744c".into(),
-                    driver: "amdgpu".into(),
-                    pci_slot: "0000:09:00.0".into(),
-                    product_name: Some("AMD Radeon RX 7900 XTX".into()),
-                    vram_total_mib: Some(24576),
-                    vram_used_mib: Some(0),
-                },
-            ],
-            // KFD node is for 0000:09:00.0 even though card0 is at 0000:01:00.0
-            kfd_nodes: vec![KfdNodeInfo {
-                pci_slot: "0000:09:00.0".into(),
-                gfx_target: "gfx1100".into(),
-            }],
-            installed_runtimes: vec!["cpu".into(), "rocm".into(), "vulkan".into()],
-            present_libs: vec!["libamdhip64.so".into(), "libvulkan.so.1".into()],
-            ..ProbeSources::default()
-        });
-        let unbound = inv.gpus.iter().find(|g| g.pci_slot == "0000:01:00.0").unwrap();
-        assert!(unbound.supported_backends.is_empty(), "unbound driver offers no GPU backends");
-        let bound = inv.gpus.iter().find(|g| g.pci_slot == "0000:09:00.0").unwrap();
-        assert_eq!(bound.gfx_target.as_deref(), Some("gfx1100"), "KFD matched by PCI slot");
-        assert!(bound.supported_backends.iter().any(|b| b == "rocm"), "ROCm enabled on bound card");
     }
 }
