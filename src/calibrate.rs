@@ -314,7 +314,7 @@ pub async fn calibrate(config: &Value, model: &str, group: &Path) -> Result<Valu
             })
         };
         let run = async {
-            let mut engine = supervisor.engine.lock().await;
+            let mut engine = supervisor.engine.write().await;
             supervisor.start(&mut engine, model).await.map_err(|e| format!("{e:?}"))?;
             let socket = supervisor.engine_socket();
             let tokenized = native_request(&socket, "/tokenize", &json!({"content": "The quick brown fox jumps over the lazy dog. ", "add_special": false})).await?;
@@ -337,7 +337,7 @@ pub async fn calibrate(config: &Value, model: &str, group: &Path) -> Result<Valu
         };
         let result = tokio::time::timeout(Duration::from_secs(1800), run).await.map_err(|_| "calibration timed out".to_owned()).and_then(|r| r);
         monitor.abort();
-        let mut engine = supervisor.engine.lock().await;
+        let mut engine = supervisor.engine.write().await;
         supervisor.stop(&mut engine).await;
         result
     }

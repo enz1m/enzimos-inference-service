@@ -64,7 +64,7 @@ impl Supervisor {
         Fut: std::future::Future<Output = Result<T, Failure>>,
     {
         let busy = || Failure::busy("local text engine busy", 1000);
-        let mut engine = self.engine.try_lock().map_err(|_| busy())?;
+        let mut engine = self.engine.try_write().map_err(|_| busy())?;
         let config = {
             let state = self
                 .state

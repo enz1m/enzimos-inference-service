@@ -68,6 +68,20 @@ pub(crate) fn context_for_model_on_backend(config: &Value, model: &str, backend:
     model_limits(config, model).map_or(chosen, |limits| chosen.min(limits.max_context))
 }
 
+/// Smallest context worth giving each parallel answer.
+const MIN_SLOT_CONTEXT: u64 = 2048;
+
+/// The configured number of parallel requests; one unless a server sets it.
+pub(crate) fn max_concurrent(config: &Value) -> u64 {
+    get_u64(config, "max_concurrent", 1).clamp(1, 8)
+}
+
+/// How many answers a worker runs at once. They split its context, so a small
+/// context lowers the configured number.
+pub(crate) fn parallel_slots(config: &Value, context: u64) -> u64 {
+    max_concurrent(config).min((context / MIN_SLOT_CONTEXT).max(1))
+}
+
 pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
     let backend = match config["backend"].as_str() {
         Some("cpu") => "cpu",
@@ -805,6 +819,15 @@ pub fn server_command(
     if !["f16", "q8_0"].contains(&cache) {
         return Err("unqualified KV cache type".into());
     }
+    let context = context_for_model_on_backend(config, model, backend);
+    let slots = parallel_slots(config, context);
+    let ubatch: u64 = if large_gpu {
+        256
+    } else if options["ubatch_size"] == 32 {
+        32
+    } else {
+        128
+    };
     let s = |v: &str| v.to_owned();
     let mut args = vec![
         s(runtime["server"].as_str().unwrap_or_default()),
@@ -815,13 +838,9 @@ pub fn server_command(
         s("--host"),
         socket.to_string_lossy().into_owned(),
         s("--ctx-size"),
-        context_for_model_on_backend(config, model, backend).to_string(),
+        context.to_string(),
         s("--parallel"),
-        config
-            .get("max_concurrent")
-            .and_then(Value::as_u64)
-            .map_or(1, |n| n.clamp(1, 8))
-            .to_string(),
+        slots.to_string(),
         s("--threads"),
         cpus.to_string(),
         s("--threads-batch"),
@@ -835,13 +854,8 @@ pub fn server_command(
         s("--batch-size"),
         s(if large_gpu { "512" } else { "256" }),
         s("--ubatch-size"),
-        if large_gpu {
-            s("256")
-        } else if options["ubatch_size"] == 32 {
-            s("32")
-        } else {
-            s("128")
-        },
+        // Mean pooling aborts the worker unless every slot gets an equal share.
+        (ubatch - ubatch % slots).to_string(),
         s("--cache-type-k"),
         s(cache),
         s("--cache-type-v"),
@@ -1159,6 +1173,27 @@ pub(crate) mod tests {
         fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
         json!({"schema": 1, "default_model": "m", "runtimes": {"cpu": {"server": server, "revision": "r1", "artifact_sha256": "a".repeat(64)}},
                "models": {"m": {"path": model, "sha256": file_sha256(&model).unwrap()}}})
+    }
+
+    #[test]
+    fn parallel_answers_get_equal_batches_and_enough_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        config["context"] = json!(8192);
+        for (wanted, slots, ubatch) in [
+            (1, "1", "128"),
+            (2, "2", "128"),
+            (3, "3", "126"),
+            (4, "4", "128"),
+            (6, "4", "128"),
+            (8, "4", "128"),
+        ] {
+            config["max_concurrent"] = json!(wanted);
+            let args = server_command(&config, "m", "cpu", Path::new("/s"), None, 4).unwrap();
+            let value = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
+            assert_eq!(value("--parallel"), slots);
+            assert_eq!(value("--ubatch-size"), ubatch);
+        }
     }
 
     #[test]

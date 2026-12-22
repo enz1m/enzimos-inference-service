@@ -124,7 +124,7 @@ fn main() -> ExitCode {
             _ = term.recv() => {}
             _ = int.recv() => {}
         }
-        let mut engine = supervisor.engine.lock().await;
+        let mut engine = supervisor.engine.write().await;
         supervisor.stop(&mut engine).await;
         let _ = std::fs::remove_file(&socket);
         let _ = std::fs::remove_file(&ai_path);

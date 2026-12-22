@@ -86,7 +86,7 @@ impl Supervisor {
 
         let mut engine = self
             .engine
-            .try_lock()
+            .try_write()
             .map_err(|_| unavailable("Local AI is busy."))?;
         let _job = self
             .admit()

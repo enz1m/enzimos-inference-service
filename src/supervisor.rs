@@ -87,7 +87,8 @@ impl State {
     }
 }
 
-/// The native worker; held across a request, so one job runs at a time.
+/// The native worker; held across a request, so one job runs at a time unless
+/// parallel answers share it.
 #[derive(Default)]
 pub struct Engine {
     child: Option<Child>,
@@ -143,7 +144,7 @@ fn static_prefix(path: &str, body: &Map<String, Value>) -> Option<Value> {
 
 pub struct Supervisor {
     pub state: Mutex<State>,
-    pub engine: tokio::sync::Mutex<Engine>,
+    pub engine: tokio::sync::RwLock<Engine>,
     pub directory: PathBuf,
     base: Mutex<Value>,
     config_path: Mutex<Option<PathBuf>>,
@@ -362,7 +363,7 @@ impl Supervisor {
                 large_worker_mib: None,
                 app_text_memory_mib: None,
             }),
-            engine: tokio::sync::Mutex::new(Engine::default()),
+            engine: tokio::sync::RwLock::new(Engine::default()),
             directory: directory.to_path_buf(),
             base: Mutex::new(base),
             config_path: Mutex::new(None),
@@ -917,9 +918,16 @@ impl Supervisor {
         Ok(job)
     }
 
+    /// The configured parallel answers and one waiting job.
+    fn job_limit(config: &Value) -> usize {
+        policy::max_concurrent(config) as usize + 1
+    }
+
     fn admit_with_budget(&self, app_text_memory_mib: Option<u64>) -> Result<Job<'_>, ()> {
         let mut state = self.state.lock().unwrap();
-        if state.jobs >= 2 || (app_text_memory_mib.is_some() && state.jobs != 0) {
+        if state.jobs >= Self::job_limit(&state.config)
+            || (app_text_memory_mib.is_some() && state.jobs != 0)
+        {
             return Err(());
         }
         if let Some(budget) = app_text_memory_mib {
@@ -943,7 +951,7 @@ impl Supervisor {
         }
         let seed = body.remove("prefix");
         let skipped = Ok(Some((200, json!({"warmed": false}))));
-        let Ok(mut engine) = self.engine.try_lock() else {
+        let Ok(mut engine) = self.engine.try_write() else {
             return skipped;
         };
         let config = {
@@ -1022,6 +1030,85 @@ impl Supervisor {
         Ok(Some((200, result)))
     }
 
+    /// Whether the resident worker can take this request beside others.
+    fn can_share(&self, engine: &Engine, model: &str, embeddings: bool) -> bool {
+        let state = self.state.lock().unwrap();
+        state.pid.is_some()
+            && state.loaded.as_deref() == Some(model)
+            && engine.embeddings == embeddings
+            && !engine.preloaded
+            && engine.openvino_leaf.is_none()
+            && engine.compact_context.is_none()
+            && !engine.context_fallback
+    }
+
+    /// Relays one of several parallel answers; the worker queues any beyond its slots.
+    async fn relay_shared(
+        &self,
+        engine: tokio::sync::RwLockReadGuard<'_, Engine>,
+        path: &str,
+        mut body: Value,
+        writer: &mut OwnedWriteHalf,
+        started: &mut bool,
+    ) -> Result<Option<(u16, Value)>, Failure> {
+        let _boost = (path != "/tokenize").then(Boost::while_processing);
+        if path != "/tokenize" {
+            body["cache_prompt"] = json!(false);
+        }
+        let relay = async {
+            let mut native = UnixStream::connect(self.engine_socket())
+                .await
+                .map_err(|_| unavailable("runtime unavailable"))?;
+            native
+                .write_all(&http::post(path, "localhost", &[], &body))
+                .await
+                .map_err(|_| unavailable("runtime unavailable"))?;
+            let mut total = 0usize;
+            let mut chunk = vec![0u8; 65536];
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(600), native.read(&mut chunk))
+                    .await
+                    .map_err(|_| unavailable("runtime timed out"))?
+                    .map_err(|_| unavailable("runtime unavailable"))?;
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if total > 4 * 1024 * 1024 {
+                    return Err(unavailable("runtime response exceeds limit"));
+                }
+                *started = true;
+                writer
+                    .write_all(&chunk[..n])
+                    .await
+                    .map_err(|_| Failure::Closed)?;
+            }
+            if total == 0 {
+                let failure = self.state.lock().unwrap().failure.clone();
+                return Err(inference_failure(failure, "runtime exited before response"));
+            }
+            Ok(None)
+        }
+        .await;
+        drop(engine);
+        if matches!(&relay, Err(failure) if !matches!(failure, Failure::Closed)) {
+            // Clear a dead worker so the next request starts a new one.
+            let mut engine = self.engine.write().await;
+            let exited = engine
+                .child
+                .as_mut()
+                .is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+            if exited {
+                self.reject_automatic_worker(
+                    &mut engine,
+                    "qualified Vulkan worker failed a request",
+                );
+                self.stop(&mut engine).await;
+            }
+        }
+        relay
+    }
+
     pub async fn proxy(
         &self,
         path: &str,
@@ -1040,14 +1127,23 @@ impl Supervisor {
         };
         let config = self.state.lock().unwrap().config.clone();
         let model = check_request(path, &mut body, &config).map_err(bad)?;
-        let mut engine = self.engine.lock().await;
+        let need_embeddings = path == "/v1/embeddings";
+        let parallel = policy::max_concurrent(&config) > 1;
+        if parallel {
+            let engine = self.engine.read().await;
+            if self.can_share(&engine, &model, need_embeddings) {
+                return self
+                    .relay_shared(engine, path, Value::Object(body), writer, started)
+                    .await;
+            }
+        }
+        let mut engine = self.engine.write().await;
         // Cancel a live request by closing its connection so the loaded model remains resident.
         let abort = Abort {
             supervisor: self,
             armed: true,
         };
         let has_image = openvino::body_has_image(&body);
-        let need_embeddings = path == "/v1/embeddings";
         let mut native_openvino = if need_embeddings {
             false
         } else {
@@ -1068,6 +1164,13 @@ impl Supervisor {
             .await?;
         abort.armed = false;
         engine.preloaded = false;
+        if parallel && self.can_share(&engine, &model, need_embeddings) {
+            engine.cache_key = None;
+            engine.snapshot = None;
+            return self
+                .relay_shared(engine.downgrade(), path, body, writer, started)
+                .await;
+        }
         let key = match path {
             "/tokenize" => None,
             _ => session.map(|session| CacheKey {
@@ -1223,7 +1326,11 @@ impl Supervisor {
         benchmark: bool,
         runtime_override: Option<&str>,
     ) -> Result<Option<(u16, Value)>, Failure> {
-        if self.state.lock().unwrap().jobs >= 2 {
+        let full = {
+            let state = self.state.lock().unwrap();
+            state.jobs >= Self::job_limit(&state.config)
+        };
+        if full {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         }
         let config = self.state.lock().unwrap().config.clone();
@@ -1270,7 +1377,7 @@ impl Supervisor {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         };
         self.app_text_preempt.notify_waiters();
-        let mut engine = self.engine.lock().await;
+        let mut engine = self.engine.write().await;
         self.stop(&mut engine).await;
         if let Some((text, elapsed, memory, backend)) = self
             .try_openvino_speech(&config, &model, &language, &audio, Some(&effective_runtime))
@@ -1432,7 +1539,7 @@ impl Supervisor {
             }
             let Some(pid) = self.state.lock().unwrap().pid else {
                 // A worker killed by an aborted request is reaped once the engine is free.
-                if let Ok(mut engine) = self.engine.try_lock()
+                if let Ok(mut engine) = self.engine.try_write()
                     && engine.child.is_some()
                 {
                     self.stop(&mut engine).await;
@@ -1463,7 +1570,7 @@ impl Supervisor {
                 .unwrap_or(idle_seconds);
             if over {
                 self.kill_worker();
-                if let Ok(mut engine) = self.engine.try_lock() {
+                if let Ok(mut engine) = self.engine.try_write() {
                     self.reject_openvino_text(&mut engine);
                     self.reject_automatic_worker(
                         &mut engine,
@@ -1471,7 +1578,7 @@ impl Supervisor {
                     );
                     self.stop(&mut engine).await;
                 }
-            } else if let Ok(mut engine) = self.engine.try_lock() {
+            } else if let Ok(mut engine) = self.engine.try_write() {
                 let idle_limit = if engine.preloaded {
                     idle_seconds.min(PRELOAD_IDLE_SECONDS)
                 } else {
@@ -1562,7 +1669,7 @@ impl Supervisor {
         if self.state.lock().unwrap().jobs > 0 {
             return busy();
         }
-        let mut engine = self.engine.lock().await;
+        let mut engine = self.engine.write().await;
         if self.state.lock().unwrap().jobs > 0 {
             return busy();
         }
@@ -1643,7 +1750,7 @@ impl Supervisor {
         if self.state.lock().unwrap().jobs > 0 {
             return busy();
         }
-        let mut engine = self.engine.lock().await;
+        let mut engine = self.engine.write().await;
         if self.state.lock().unwrap().jobs > 0 {
             return busy();
         }
@@ -1684,7 +1791,7 @@ impl Supervisor {
         if self.state.lock().unwrap().jobs > 0 {
             return busy();
         }
-        let mut engine = self.engine.lock().await;
+        let mut engine = self.engine.write().await;
         if self.state.lock().unwrap().jobs > 0 {
             return busy();
         }
@@ -1985,11 +2092,13 @@ impl Supervisor {
                                     .and_then(|plan| plan["backend"].as_str().map(str::to_owned))
                             })
                             .unwrap_or_else(|| "cpu".to_owned());
-                            entry["context"] = json!(policy::context_for_model_on_backend(
+                            let context = policy::context_for_model_on_backend(
                                 &config,
                                 id,
-                                &effective_backend
-                            ));
+                                &effective_backend,
+                            );
+                            entry["context"] = json!(context);
+                            entry["parallel"] = json!(policy::parallel_slots(&config, context));
                             if let Some(limits) = policy::model_limits(&config, id) {
                                 entry["max_context"] = json!(limits.max_context);
                                 entry["kv_bytes_per_token"] = json!(limits.kv_bytes_per_token);
@@ -2402,7 +2511,7 @@ mod launch_plan_tests {
             "calibration": [],
         });
         let sup = Supervisor::new(config.clone(), dir.path(), None).unwrap();
-        let mut engine = sup.engine.lock().await;
+        let mut engine = sup.engine.write().await;
         let err = sup
             .launch_text(&mut engine, "m", &config, &json!({"backend": "cpu"}), None)
             .await
@@ -2421,7 +2530,7 @@ mod launch_plan_tests {
         let mut kill_cfg = config;
         kill_cfg["runtimes"]["cpu"]["server"] = json!(kill_server.to_string_lossy());
         let sup2 = Supervisor::new(kill_cfg.clone(), dir.path(), None).unwrap();
-        let mut engine2 = sup2.engine.lock().await;
+        let mut engine2 = sup2.engine.write().await;
         let err2 = sup2
             .launch_text(
                 &mut engine2,

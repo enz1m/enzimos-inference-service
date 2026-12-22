@@ -802,7 +802,7 @@ impl Supervisor {
     pub(super) async fn prepare_manual_calibration_engine(&self) -> bool {
         // If a worker is resident only because of the idle timer (no active jobs),
         // unload it immediately so the user's manual test starts right away.
-        if let Ok(mut engine) = self.engine.try_lock() {
+        if let Ok(mut engine) = self.engine.try_write() {
             if engine.child.is_some() {
                 if self.state.lock().unwrap().jobs == 0 {
                     self.stop(&mut engine).await;
@@ -1053,7 +1053,7 @@ impl Supervisor {
         preempt.as_mut().enable();
         // Check engine availability BEFORE admitting any job so a resident worker
         // never gets its idle timer reset or self-notifies in a retry loop.
-        let Ok(mut engine) = self.engine.try_lock() else {
+        let Ok(mut engine) = self.engine.try_write() else {
             self.calibration_pending
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return;
