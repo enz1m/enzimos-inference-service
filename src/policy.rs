@@ -821,7 +821,11 @@ pub fn server_command(
     }
     let context = context_for_model_on_backend(config, model, backend);
     let slots = parallel_slots(config, context);
-    let ubatch: u64 = if large_gpu {
+    // An embedded text must fit in one batch.
+    let embeddings = options["embeddings"] == json!(true);
+    let ubatch: u64 = if embeddings {
+        MIN_SLOT_CONTEXT
+    } else if large_gpu {
         256
     } else if options["ubatch_size"] == 32 {
         32
@@ -852,7 +856,7 @@ pub fn server_command(
         s("--poll-batch"),
         s("0"),
         s("--batch-size"),
-        s(if large_gpu { "512" } else { "256" }),
+        ubatch.max(if large_gpu { 512 } else { 256 }).to_string(),
         s("--ubatch-size"),
         // Mean pooling aborts the worker unless every slot gets an equal share.
         (ubatch - ubatch % slots).to_string(),
@@ -920,7 +924,7 @@ pub fn server_command(
     if multi_gpu_split {
         args.extend([s("--split-mode"), s("layer")]);
     }
-    if item["embeddings"] == json!(true) || options["embeddings"] == json!(true) {
+    if item["embeddings"] == json!(true) || embeddings {
         args.extend([s("--embeddings"), s("--pooling"), s("mean")]);
     }
     // Never pass a single --device together with --split-mode layer.
