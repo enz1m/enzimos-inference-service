@@ -3,7 +3,9 @@
 Description=enzimOS local streaming speech recognition
 After=pipewire.service wireplumber.service
 PartOf=enzimos-session-ready.target
-ConditionPathExists=!%E/enzimos/local-ai-disabled
+# For on-device AI, or for dictation on its own.
+ConditionPathExists=|%E/enzimos/dictation-enabled
+ConditionPathExists=|!%E/enzimos/local-ai-disabled
 
 [Service]
 Type=notify
