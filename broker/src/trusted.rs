@@ -228,12 +228,10 @@ async fn serve_channel(
     let builder = crate::core::serve_builder(builder, &core, Channel::Trusted(Arc::clone(&peer)))
         .map_err(|e| e.to_string())?;
     let conn = builder.build().await.map_err(|e| e.to_string())?;
-    log(&format!("trusted channel open: {}", role.name()));
     core.add_trusted(Arc::clone(&peer), conn.clone());
     let _ = tokio::task::spawn_blocking(move || wait_hangup(&watch)).await;
     peer.closed.send_replace(true);
     core.owner_left(&conn, &peer.owner).await;
-    log(&format!("trusted channel closed: {}", role.name()));
     Ok(())
 }
 
