@@ -6,8 +6,9 @@
 //!
 //! An install downloads every file into a private staging folder beside the
 //! store, checks each file's size and SHA-256, makes the files read-only and
-//! renames the folder into place in one step. Any failure removes the staging
-//! folder and leaves the store and the registry as they were. The registry is
+//! renames the folder into place in one step. A failed download keeps its
+//! staging folder for the next try unless the disk is full, and any other
+//! failure removes it. Both leave the store and the registry as they were. The registry is
 //! separate from `inference.json`, whose released validators reject new
 //! model kinds.
 
@@ -16,8 +17,9 @@ use crate::policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Registry file name in the user's `enzimos` configuration folder.
 pub const REGISTRY: &str = "ai-models.json";
@@ -286,32 +288,51 @@ pub fn user_inventory(
 }
 
 /// Downloads `file` to `dest` with HTTPS-only curl, capped at its size.
+/// Continues a partial `dest` where the server allows it.
 ///
 /// # Errors
-/// curl fails.
-pub fn curl_download(file: &File, dest: &Path) -> Result<(), String> {
-    let result = super::super::catalog::curl()
-        .args([
-            "--speed-limit",
-            "1024",
-            "--speed-time",
-            "45",
-            "--max-time",
-            "7200",
-            "--max-filesize",
-            &file.bytes.to_string(),
-            "--output",
-        ])
-        .arg(dest)
-        .arg(&file.url)
-        .output()
-        .map_err(|e| format!("curl: {e}"))?;
+/// curl fails; `StorageFull` when it could not write `dest`.
+pub fn curl_download(file: &File, dest: &Path) -> io::Result<()> {
+    const WRITE_ERROR: i32 = 23;
+    const NO_RANGES: i32 = 33;
+    if std::fs::metadata(dest).is_ok_and(|m| m.len() == file.bytes) {
+        return Ok(());
+    }
+    let run = || {
+        super::super::catalog::curl()
+            .args([
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "45",
+                "--max-filesize",
+                &file.bytes.to_string(),
+                "--continue-at",
+                "-",
+                "--output",
+            ])
+            .arg(dest)
+            .arg(&file.url)
+            .output()
+            .map_err(|e| io::Error::new(e.kind(), format!("curl: {e}")))
+    };
+    let mut result = run()?;
+    if result.status.code() == Some(NO_RANGES) {
+        std::fs::remove_file(dest)?;
+        result = run()?;
+    }
     if result.status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "the download failed: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
+        let kind = if result.status.code() == Some(WRITE_ERROR) {
+            io::ErrorKind::StorageFull
+        } else {
+            io::ErrorKind::Other
+        };
+        let detail = String::from_utf8_lossy(&result.stderr);
+        Err(io::Error::new(
+            kind,
+            format!("the download failed: {}", detail.trim()),
         ))
     }
 }
@@ -505,7 +526,7 @@ impl Store {
         verified: &Verified,
         id: &str,
         client: &str,
-        mut download: impl FnMut(&File, &Path) -> Result<(), String>,
+        mut download: impl FnMut(&File, &Path) -> io::Result<()>,
     ) -> Result<Installed, String> {
         let offer = verified.offer(id, client).ok_or(
             "the model is not offered: unknown, revoked, unsupported, or the catalog has expired",
@@ -527,8 +548,10 @@ impl Store {
             false
         } else {
             let dir = self.root.join(format!("{STAGING}{digest}"));
-            self.remove_staging();
-            std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            self.remove_staging(|path| path != dir);
+            if !dir.is_dir() {
+                std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            }
             let mut staging = Staging {
                 root: &self.root,
                 dir: Some(dir.clone()),
@@ -536,7 +559,14 @@ impl Store {
             set_mode(&dir, 0o700)?;
             for file in &offer.files {
                 let dest = dir.join(file.name());
-                download(file, &dest)?;
+                if let Err(error) = download(file, &dest) {
+                    if error.kind() != io::ErrorKind::StorageFull {
+                        staging.dir = None;
+                        // Only an empty folder goes; the next try continues the rest.
+                        let _ = std::fs::remove_dir(&dir);
+                    }
+                    return Err(error.to_string());
+                }
                 check_file(&dest, file)?;
                 set_mode(&dest, 0o444)?;
             }
@@ -563,22 +593,25 @@ impl Store {
         Ok(installed)
     }
 
-    /// Removes the files of installs that were cancelled or cut off. Does
-    /// nothing while another install runs.
-    pub fn discard_unfinished(&self) {
+    /// Removes unfinished installs begun at least `age` ago. Does nothing
+    /// while another install runs.
+    pub fn discard_unfinished(&self, age: Duration) {
         let Some(parent) = self.registry.parent() else {
             return;
         };
         let lock = std::fs::File::create(parent.join(LOCK));
         if lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok()) {
-            self.remove_staging();
+            self.remove_staging(|path| {
+                let begun = std::fs::symlink_metadata(path).and_then(|m| m.modified());
+                begun.is_ok_and(|begun| begun.elapsed().unwrap_or_default() >= age)
+            });
         }
     }
 
     /// Needs the lock.
-    fn remove_staging(&self) {
+    fn remove_staging(&self, unwanted: impl Fn(&Path) -> bool) {
         for entry in std::fs::read_dir(&self.root).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(STAGING) {
+            if entry.file_name().to_string_lossy().starts_with(STAGING) && unwanted(&entry.path()) {
                 let _ = remove_tree(&self.root, &entry.path());
             }
         }

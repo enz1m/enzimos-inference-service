@@ -261,9 +261,9 @@ fn main() -> ExitCode {
     };
     let config_dir = config_home.join("enzimos");
     if args == ["sync-catalog-timer"] {
-        // Runs when the session starts, so this follows a power cut.
+        // Runs when the session starts. A recent download can still be continued.
         if let Ok(store) = enzimos_inference_service::models::catalog_v2::Store::for_user() {
-            store.discard_unfinished();
+            store.discard_unfinished(std::time::Duration::from_secs(7 * 24 * 60 * 60));
         }
         return report(sync_catalog_timer(&config_dir, &data_home));
     }
@@ -744,7 +744,7 @@ fn catalog_v2_command(
         }
         [cmd, id] if cmd == "remove" => store.remove(id),
         [cmd] if cmd == "discard-unfinished" => {
-            store.discard_unfinished();
+            store.discard_unfinished(std::time::Duration::ZERO);
             Ok(())
         }
         [cmd] if cmd == "recommended" => {

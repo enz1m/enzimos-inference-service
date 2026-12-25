@@ -505,14 +505,14 @@ fn store(dir: &Path) -> Store {
 /// Serves the files of [`simple`], or other bytes for chosen names.
 fn server<'a>(
     bad: &'a [(&'a str, &'a [u8])],
-) -> impl FnMut(&File, &Path) -> Result<(), String> + 'a {
+) -> impl FnMut(&File, &Path) -> std::io::Result<()> + 'a {
     move |file: &File, dest: &Path| {
         let normal = if file.name() == "det.onnx" { DET } else { REC };
         let bytes = bad
             .iter()
             .find(|(name, _)| *name == file.name())
             .map_or(normal, |(_, b)| *b);
-        std::fs::write(dest, bytes).map_err(|e| e.to_string())
+        std::fs::write(dest, bytes)
     }
 }
 
@@ -559,7 +559,7 @@ fn install_is_transactional() {
     );
     store
         .install(&verified, "ocr-test", CLIENT, |_, _| {
-            Err("no download expected".into())
+            Err(std::io::Error::other("no download expected"))
         })
         .unwrap();
 
@@ -571,6 +571,43 @@ fn install_is_transactional() {
     store.remove("ocr-test").unwrap();
     assert!(!installed.path.exists(), "removal reclaims the folder");
     assert!(store.registry().unwrap().models.is_empty());
+}
+
+#[test]
+fn a_failed_download_continues_at_the_next_try() {
+    let trust = Trust::new();
+    let store = store(trust.dir.path());
+    let verified = verify(&trust, &simple(1), NOW).unwrap();
+    store
+        .install(&verified, "ocr-test", CLIENT, |_, dest| {
+            std::fs::write(dest, &DET[..3])?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        })
+        .unwrap_err();
+    assert!(
+        entries(&trust.dir.path().join("data/enzimos/models")).is_empty(),
+        "a full disk gets its space back"
+    );
+    store
+        .install(&verified, "ocr-test", CLIENT, |file, dest| {
+            if file.name() == "det.onnx" {
+                return std::fs::write(dest, DET);
+            }
+            std::fs::write(dest, &REC[..3]).unwrap();
+            Err(std::io::Error::other("network down"))
+        })
+        .unwrap_err();
+    let mut kept = Vec::new();
+    store
+        .install(&verified, "ocr-test", CLIENT, |file, dest| {
+            kept.push(std::fs::read(dest).unwrap());
+            if file.name() == "rec.onnx" {
+                std::fs::write(dest, REC).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(kept, [DET.to_vec(), REC[..3].to_vec()]);
 }
 
 #[test]
@@ -620,7 +657,7 @@ fn a_hash_mismatch_rolls_back() {
     }
     store
         .install(&second, "ocr-test", CLIENT, |_, _| {
-            Err("network down".into())
+            Err(std::io::Error::other("network down"))
         })
         .unwrap_err();
     assert_eq!(entries(&root), before_store);
@@ -629,7 +666,7 @@ fn a_hash_mismatch_rolls_back() {
     let cut_off = root.join(format!(".v2-staging-{}", "0".repeat(64)));
     std::fs::create_dir(&cut_off).unwrap();
     std::fs::write(cut_off.join("det.onnx"), DET).unwrap();
-    store.discard_unfinished();
+    store.discard_unfinished(std::time::Duration::ZERO);
     assert_eq!(entries(&root), before_store);
 
     let good = [("rec.onnx", new_rec)];
