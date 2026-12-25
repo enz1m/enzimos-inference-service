@@ -5,6 +5,11 @@ Runtime binaries and model weights are packaged separately.
 The process executes local models only. Provider routing, account login and cloud
 credentials belong to the separate `enzimos-ai-gateway` repository.
 
+<p align="center">
+  <a href="docs/screenshots/assistant.webp"><img src="docs/screenshots/assistant.webp" width="800" alt="The Assistant answering with a packing list beside Messages, Music and Calendar"></a>
+  <br><sub>The Assistant answering with a model on this computer</sub>
+</p>
+
 Rust binaries: `enzimos-inference` (service), `enzimos-inference-calibrate`,
 `enzimos-inference-models` (the account's model registry) and `enzimos-inference-probe`. Private mode-0600 Unix HTTP socket,
 verified model registry, lazy loading, one native worker, two admitted jobs maximum (one active, one waiting),
