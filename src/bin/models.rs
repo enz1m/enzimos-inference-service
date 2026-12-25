@@ -12,7 +12,7 @@
 //! model the service answers with, or the speech model dictation uses. The
 //! running service is restarted to pick the change up.
 use enzimos_inference_service::models::{self, catalog, streaming};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,32 +27,53 @@ fn home(var: &str, fallback: &str) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(fallback)))
 }
 
-fn download(url: &str, file: &std::path::Path, bytes: u64) -> Result<(), String> {
+/// Continues a partial `file` where the server allows it. `StorageFull` when
+/// curl could not write it.
+fn download(url: &str, file: &std::path::Path, bytes: u64) -> io::Result<()> {
+    const WRITE_ERROR: i32 = 23;
+    const NO_RANGES: i32 = 33;
+    let mut status = curl(url, file, bytes)?;
+    if status.code() == Some(NO_RANGES) {
+        std::fs::remove_file(file)?;
+        status = curl(url, file, bytes)?;
+    }
+    if status.success() {
+        let _ = writeln!(io::stdout(), "verifying");
+        return Ok(());
+    }
+    let kind = if status.code() == Some(WRITE_ERROR) {
+        io::ErrorKind::StorageFull
+    } else {
+        io::ErrorKind::Other
+    };
+    Err(io::Error::new(
+        kind,
+        format!("the download failed ({status})"),
+    ))
+}
+
+/// Runs curl and reports how much of `file` is there.
+fn curl(url: &str, file: &std::path::Path, bytes: u64) -> io::Result<std::process::ExitStatus> {
     let mut curl = catalog::curl()
         .args([
             "--speed-limit",
             "1024",
             "--speed-time",
             "45",
-            "--max-time",
-            "7200",
             "--max-filesize",
             &bytes.to_string(),
+            "--continue-at",
+            "-",
             "--output",
         ])
         .arg(file)
         .arg(url)
         .spawn()
-        .map_err(|error| format!("curl: {error}"))?;
+        .map_err(|error| io::Error::new(error.kind(), format!("curl: {error}")))?;
     let mut previous = None;
     loop {
-        match curl.try_wait().map_err(|error| error.to_string())? {
-            Some(status) if status.success() => {
-                let _ = writeln!(std::io::stdout(), "verifying");
-                return Ok(());
-            }
-            Some(status) => return Err(format!("the download failed ({status})")),
-            None => {}
+        if let Some(status) = curl.try_wait()? {
+            return Ok(status);
         }
         if let Ok(meta) = file.metadata() {
             let done = meta.len().min(bytes);
@@ -262,9 +283,11 @@ fn main() -> ExitCode {
     let config_dir = config_home.join("enzimos");
     if args == ["sync-catalog-timer"] {
         // Runs when the session starts. A recent download can still be continued.
+        let age = Duration::from_secs(7 * 24 * 60 * 60);
         if let Ok(store) = enzimos_inference_service::models::catalog_v2::Store::for_user() {
-            store.discard_unfinished(std::time::Duration::from_secs(7 * 24 * 60 * 60));
+            store.discard_unfinished(age);
         }
+        catalog::discard_unfinished(&data_home.join("enzimos/models"), age);
         return report(sync_catalog_timer(&config_dir, &data_home));
     }
     let Some(state_home) = home("XDG_STATE_HOME", ".local/state") else {
@@ -334,7 +357,8 @@ fn main() -> ExitCode {
     let store = data_home.join("enzimos/models");
     let streaming_store = data_home.join("enzimos/streaming-speech");
     if args == ["discard-partial"] {
-        return report(discard_partial(&store));
+        catalog::discard_unfinished(&store, Duration::ZERO);
+        return report(discard_scratch(&store));
     }
     if let Some(id) = args.get(1)
         && streaming::ASSETS.iter().any(|(asset, _, _)| *asset == id)
@@ -353,12 +377,12 @@ fn main() -> ExitCode {
                         .filter(|offer| offer.available(&serde_json::Value::Null))
                         .ok_or("streaming speech asset or runtime unavailable")?;
                     std::fs::create_dir_all(&store).map_err(|error| error.to_string())?;
-                    discard_partial(&store)?;
+                    discard_scratch(&store)?;
                     streaming::fetch(
                         &streaming_store,
                         &store.join(".catalog-download"),
                         offer,
-                        |url, path| download(url, path, offer.bytes),
+                        |_, path| catalog::download_to(&store, offer, path, download),
                     )
                 })()
             }
@@ -662,14 +686,14 @@ fn fetch(
         .ok_or_else(|| "the selected model or its runtime is unavailable".to_owned())?;
     std::fs::create_dir_all(store).map_err(|error| error.to_string())?;
     let scratch = store.join(".catalog-download");
-    discard_partial(store)?;
-    models::fetch(config, store, &scratch, offer, default, |url, path| {
-        download(url, path, offer.bytes)
+    discard_scratch(store)?;
+    models::fetch(config, store, &scratch, offer, default, |_, path| {
+        catalog::download_to(store, offer, path, download)
     })
     .map(|alias| format!("added {alias}"))
 }
 
-fn discard_partial(store: &std::path::Path) -> Result<(), String> {
+fn discard_scratch(store: &std::path::Path) -> Result<(), String> {
     match std::fs::remove_dir_all(store.join(".catalog-download")) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -371,6 +371,59 @@ pub fn curl() -> Command {
     command
 }
 
+/// Folder in the model store for downloads that were cut off.
+const PARTIAL: &str = ".catalog-partial";
+
+/// Downloads `offer` to `dest`. A failed download stays in `store` for the
+/// next try to continue, unless the disk is full. `run` gets the URL, the
+/// partial file and the full size.
+///
+/// # Errors
+/// The download fails or the store cannot be written.
+pub fn download_to(
+    store: &Path,
+    offer: &Offer,
+    dest: &Path,
+    run: impl FnOnce(&str, &Path, u64) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let folder = store.join(PARTIAL);
+    let partial = folder.join(offer.sha256.to_ascii_lowercase());
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let mut size = std::fs::metadata(&partial).map_or(0, |metadata| metadata.len());
+    if size > offer.bytes {
+        std::fs::remove_file(&partial).map_err(|error| error.to_string())?;
+        size = 0;
+    }
+    if size != offer.bytes
+        && let Err(error) = run(&offer.url, &partial, offer.bytes)
+    {
+        let full = error.kind() == std::io::ErrorKind::StorageFull;
+        remove_partials(&folder, |_| full);
+        return Err(error.to_string());
+    }
+    std::fs::rename(&partial, dest).map_err(|error| error.to_string())?;
+    remove_partials(&folder, |_| false);
+    Ok(())
+}
+
+/// Removes downloads that were cut off and not continued for `age`.
+pub fn discard_unfinished(store: &Path, age: std::time::Duration) {
+    remove_partials(&store.join(PARTIAL), |path| {
+        let written = std::fs::symlink_metadata(path).and_then(|metadata| metadata.modified());
+        written.is_ok_and(|written| written.elapsed().unwrap_or_default() >= age)
+    });
+}
+
+fn remove_partials(folder: &Path, unwanted: impl Fn(&Path) -> bool) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if unwanted(&entry.path()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    // Only an empty folder goes.
+    let _ = std::fs::remove_dir(folder);
+}
+
 /// Optional package-pinned Qwen3.5 2B chat model.
 pub const QWEN_2B_ID: &str = "qwen3.5-2b";
 pub(crate) const QWEN_2B_SHA: &str =

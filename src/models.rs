@@ -1492,6 +1492,42 @@ pub(crate) mod tests {
         assert!(!work.exists());
     }
 
+    #[test]
+    fn a_cut_off_download_continues_at_the_next_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, dest) = (dir.path().join("store"), dir.path().join("model"));
+        let offer = |sha: &str| -> catalog::Offer {
+            serde_json::from_value(json!({
+                "id": "whisper-base", "title": "Whisper Base", "description": "Speech recognition",
+                "kind": "speech", "license": "MIT", "default": true, "bytes": 8,
+                "url": "https://ai.enzim.dev/v1/models/whisper-base/base.bin",
+                "sha256": sha.repeat(64), "runtime": {"engine": "whisper"}
+            }))
+            .unwrap()
+        };
+        let (offer, next) = (offer("0"), offer("1"));
+        let cut_off = |offer: &catalog::Offer, kind: std::io::ErrorKind| {
+            catalog::download_to(&store, offer, &dest, |_, file, _| {
+                std::fs::write(file, b"lmgg")?;
+                Err(kind.into())
+            })
+            .unwrap_err();
+        };
+        cut_off(&offer, std::io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+        cut_off(&offer, std::io::ErrorKind::Other);
+        cut_off(&next, std::io::ErrorKind::Other);
+        catalog::discard_unfinished(&store, std::time::Duration::from_secs(3600));
+        catalog::download_to(&store, &offer, &dest, |_, file, bytes| {
+            assert_eq!((std::fs::read(file)?, bytes), (b"lmgg".to_vec(), 8));
+            std::fs::write(file, b"lmggfake")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"lmggfake");
+        catalog::discard_unfinished(&store, std::time::Duration::ZERO);
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+    }
+
     fn write_gguf_str(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&(s.len() as u64).to_le_bytes());
         out.extend_from_slice(s.as_bytes());
