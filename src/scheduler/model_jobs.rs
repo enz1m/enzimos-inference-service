@@ -181,6 +181,15 @@ impl Scheduler {
                     .status()
                     .await;
             }
+            let _ = child.kill().await;
+            // A stopped tool leaves its partial download behind.
+            let (mut discard, _) = self.model_tool(&["catalog-v2", "discard-unfinished"]);
+            let _ = discard
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
             errors.abort();
             send(Message::Failed {
                 id,

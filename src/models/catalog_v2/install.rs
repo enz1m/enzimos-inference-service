@@ -24,6 +24,7 @@ pub const REGISTRY: &str = "ai-models.json";
 /// Catalog cache name in the user's `enzimos-inference` state folder.
 pub const CACHE: &str = "model-catalog-v2.json";
 const STAGING: &str = ".v2-staging-";
+const LOCK: &str = "ai-models.lock";
 
 /// One file of an installed bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -446,7 +447,7 @@ impl Store {
             .ok_or("the registry needs a folder")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let lock =
-            std::fs::File::create(parent.join("ai-models.lock")).map_err(|e| e.to_string())?;
+            std::fs::File::create(parent.join(LOCK)).map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
         Ok(lock)
     }
@@ -526,7 +527,7 @@ impl Store {
             false
         } else {
             let dir = self.root.join(format!("{STAGING}{digest}"));
-            remove_tree(&self.root, &dir)?;
+            self.remove_staging();
             std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
             let mut staging = Staging {
                 root: &self.root,
@@ -560,6 +561,27 @@ impl Store {
             self.reclaim(&registry, &previous.path);
         }
         Ok(installed)
+    }
+
+    /// Removes the files of installs that were cancelled or cut off. Does
+    /// nothing while another install runs.
+    pub fn discard_unfinished(&self) {
+        let Some(parent) = self.registry.parent() else {
+            return;
+        };
+        let lock = std::fs::File::create(parent.join(LOCK));
+        if lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok()) {
+            self.remove_staging();
+        }
+    }
+
+    /// Needs the lock.
+    fn remove_staging(&self) {
+        for entry in std::fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(STAGING) {
+                let _ = remove_tree(&self.root, &entry.path());
+            }
+        }
     }
 
     /// Unregisters `id` and reclaims its folder.

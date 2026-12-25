@@ -625,6 +625,13 @@ fn a_hash_mismatch_rolls_back() {
         .unwrap_err();
     assert_eq!(entries(&root), before_store);
 
+    // A killed install cannot remove its own files.
+    let cut_off = root.join(format!(".v2-staging-{}", "0".repeat(64)));
+    std::fs::create_dir(&cut_off).unwrap();
+    std::fs::write(cut_off.join("det.onnx"), DET).unwrap();
+    store.discard_unfinished();
+    assert_eq!(entries(&root), before_store);
+
     let good = [("rec.onnx", new_rec)];
     let updated = store
         .install(&second, "ocr-test", CLIENT, server(&good))

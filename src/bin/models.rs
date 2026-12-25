@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID | catalog-v2 refresh | catalog-v2 install ID [--allow-metered] | catalog-v2 remove ID | catalog-v2 recommended";
+const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID | catalog-v2 refresh | catalog-v2 install ID [--allow-metered] | catalog-v2 remove ID | catalog-v2 discard-unfinished | catalog-v2 recommended";
 
 fn home(var: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(var)
@@ -261,6 +261,10 @@ fn main() -> ExitCode {
     };
     let config_dir = config_home.join("enzimos");
     if args == ["sync-catalog-timer"] {
+        // Runs when the session starts, so this follows a power cut.
+        if let Ok(store) = enzimos_inference_service::models::catalog_v2::Store::for_user() {
+            store.discard_unfinished();
+        }
         return report(sync_catalog_timer(&config_dir, &data_home));
     }
     let Some(state_home) = home("XDG_STATE_HOME", ".local/state") else {
@@ -673,7 +677,7 @@ fn discard_partial(store: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// `catalog-v2 refresh | install ID | remove ID | recommended`. Runs outside the inference
+/// `catalog-v2 refresh | install ID | remove ID | discard-unfinished | recommended`. Runs outside the inference
 /// sandbox (inference has no network and a read-only home): inference starts
 /// it in a transient unit for `Control.InstallModel` / `RemoveModel`.
 /// `install` prints `progress DONE TOTAL` lines (bytes) on stdout.
@@ -739,6 +743,10 @@ fn catalog_v2_command(
                 .map(|_| ())
         }
         [cmd, id] if cmd == "remove" => store.remove(id),
+        [cmd] if cmd == "discard-unfinished" => {
+            store.discard_unfinished();
+            Ok(())
+        }
         [cmd] if cmd == "recommended" => {
             let verified = match source.open(&cache, now) {
                 Ok(v) if !v.expired || !may_download => v,
