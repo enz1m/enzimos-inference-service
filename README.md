@@ -149,7 +149,8 @@ The default inference memory budget is 1,900 MiB. The shared AI slice applies
 the configured memory cap. The user unit sets `MemorySwapMax=0`, `CPUQuota=400%`,
 `CPUWeight=20` and `Nice=15`. Automatic llama.cpp inference uses up to four
 distinct physical cores. The one- and two-thread preferences still cap the
-worker. Speech, OpenVINO and catalog workers keep their two-core limit.
+worker. Speech and catalog workers keep their two-core limit. OpenVINO workers may use
+every allowed core, with two CPU inference threads.
 GPU allocations need separate driver accounting and installed cgroup tests;
 RSS alone is not a total-memory guarantee. Unqualified GPU calibration is refused.
 

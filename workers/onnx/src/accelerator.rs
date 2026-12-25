@@ -2,7 +2,7 @@
 //! Tensor-only bridge to the optional OpenVINO driver process. The profile
 //! worker keeps its existing sandbox. Only release-pinned graph bytes are
 //! passed to the driver, which shares the lane's memory limits.
-use crate::runtime::Tensor;
+use crate::runtime::{Current, Tensor};
 use ort::{session::SessionInputs, value::Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -10,17 +10,45 @@ use std::{
     cell::RefCell,
     io::{BufRead, BufReader, Read, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
+    path::Path,
     process::{Command, Stdio},
-    rc::Rc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Duration, Instant},
 };
 
 const EXECUTABLE: &str = "/usr/lib/enzimos-inference/openvino/enzimos-openvino";
 const MAX_TENSOR_BYTES: usize = 64 << 20;
 const MAX_MODEL_BYTES: usize = 256 << 20;
+/// Longest a job waits for the driver.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(8);
+/// Longest a trial, which no job waits for, lets the driver prepare a model.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+/// No automatic trial below this charge while running on battery.
+const TRIAL_CHARGE_PERCENT: u32 = 30;
 
 thread_local! {
-    static DRIVER: RefCell<Option<Rc<RefCell<Driver>>>> = const { RefCell::new(None) };
+    static DRIVER: RefCell<Option<Arc<Mutex<Driver>>>> = const { RefCell::new(None) };
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a battery is discharging below [`TRIAL_CHARGE_PERCENT`].
+fn battery_low(supplies: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(supplies) else {
+        return false;
+    };
+    entries.flatten().any(|supply| {
+        let read = |name: &str| std::fs::read_to_string(supply.path().join(name)).ok();
+        let is = |name: &str, value: &str| read(name).is_some_and(|text| text.trim() == value);
+        is("type", "Battery")
+            && !is("scope", "Device")
+            && is("status", "Discharging")
+            && read("capacity")
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .is_some_and(|charge| charge < TRIAL_CHARGE_PERCENT)
+    })
 }
 
 pub(crate) fn prepare() {
@@ -37,12 +65,29 @@ pub(crate) fn prepare() {
         return;
     }
     if let Some(driver) = Driver::start(units, mode == "prefer") {
-        DRIVER.set(Some(Rc::new(RefCell::new(driver))));
+        DRIVER.set(Some(Arc::new(Mutex::new(driver))));
     }
 }
 
+/// Runs after confinement, which the trial thread inherits.
 pub(crate) fn finish_loading() {
-    DRIVER.set(None);
+    let Some(driver) = DRIVER.take() else {
+        return;
+    };
+    let mut driver = lock(&driver);
+    if driver.trial_allowed {
+        let (trials, queue) = mpsc::channel::<Trial>();
+        let thread = std::thread::Builder::new()
+            .name("trial".into())
+            .spawn(move || {
+                for trial in queue {
+                    if trial.run().is_none() {
+                        eprintln!("enzimos-ai-onnx: OpenVINO trial failed");
+                    }
+                }
+            });
+        driver.trials = thread.is_ok().then_some(trials);
+    }
 }
 
 struct Driver {
@@ -50,6 +95,11 @@ struct Driver {
     units: Vec<String>,
     prefer: bool,
     broken: bool,
+    /// How long [`Driver::reply`] waits.
+    patience: Duration,
+    trial_allowed: bool,
+    /// Hands trials to their thread; `None` when trials are off.
+    trials: Option<mpsc::Sender<Trial>>,
 }
 
 impl Driver {
@@ -57,9 +107,8 @@ impl Driver {
         let (ours, theirs) = UnixStream::pair().ok()?;
         let stdin: OwnedFd = theirs.try_clone().ok()?.into();
         let stdout: OwnedFd = theirs.into();
-        let timeout = Some(Duration::from_secs(8));
-        ours.set_read_timeout(timeout).ok()?;
-        ours.set_write_timeout(timeout).ok()?;
+        ours.set_read_timeout(Some(PREPARE_TIMEOUT)).ok()?;
+        ours.set_write_timeout(Some(REPLY_TIMEOUT)).ok()?;
         Command::new(EXECUTABLE)
             .args(["serve-onnx", &std::process::id().to_string()])
             .stdin(Stdio::from(stdin))
@@ -71,6 +120,9 @@ impl Driver {
             units,
             prefer,
             broken: false,
+            patience: REPLY_TIMEOUT,
+            trial_allowed: prefer || !battery_low(Path::new("/sys/class/power_supply")),
+            trials: None,
         })
     }
 
@@ -80,6 +132,18 @@ impl Driver {
     }
 
     fn reply(&mut self) -> Option<Json> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        // The sandbox refuses to change the socket's own timeout.
+        let limit = Timespec::try_from(self.patience).ok()?;
+        let mut ready = [PollFd::new(self.stream.get_ref(), PollFlags::IN)];
+        while self.stream.buffer().is_empty() {
+            match poll(&mut ready, Some(&limit)) {
+                Ok(0) => return None,
+                Ok(_) => break,
+                Err(rustix::io::Errno::INTR) => {}
+                Err(_) => return None,
+            }
+        }
         let mut line = Vec::new();
         (&mut self.stream)
             .take(16 << 10)
@@ -172,12 +236,15 @@ fn encode<T: Copy, const WIDTH: usize>(
         .then(|| data.iter().copied().flat_map(le_bytes).collect())
 }
 
+type Choice = (Vec<Descriptor>, Option<String>);
+
 pub(crate) struct Graph {
-    driver: Rc<RefCell<Driver>>,
+    driver: Arc<Mutex<Driver>>,
     id: u64,
     inputs: Vec<String>,
     outputs: Vec<String>,
-    qualified: Option<(Vec<Descriptor>, Option<String>)>,
+    qualified: Arc<Mutex<Option<Choice>>>,
+    tried: bool,
 }
 
 impl Graph {
@@ -187,7 +254,7 @@ impl Graph {
         }
         let driver = DRIVER.with(|driver| driver.borrow().clone())?;
         let (id, qualified) = {
-            let mut driver = driver.borrow_mut();
+            let mut driver = lock(&driver);
             if driver.broken {
                 return None;
             }
@@ -199,7 +266,7 @@ impl Graph {
             let qualified = if driver.prefer {
                 None
             } else {
-                serde_json::from_value::<(Vec<Descriptor>, Option<String>)>(receipt)
+                serde_json::from_value::<Choice>(receipt)
                     .ok()
                     .filter(|(_, unit)| {
                         unit.as_ref().is_none_or(|unit| driver.units.contains(unit))
@@ -220,7 +287,8 @@ impl Graph {
                 .iter()
                 .map(|output| output.name().to_owned())
                 .collect(),
-            qualified,
+            qualified: Arc::new(Mutex::new(qualified)),
+            tried: false,
         })
     }
 
@@ -251,15 +319,17 @@ impl Graph {
         &mut self,
         inputs: SessionInputs<'i, 'v, N>,
         mut cpu: impl FnMut(SessionInputs<'i, 'v, N>) -> Result<Vec<Tensor>, enzimos_ai_ipc::Failure>,
-        allowed: impl Fn() -> bool,
+        current: &Arc<Current>,
     ) -> Result<Vec<Tensor>, enzimos_ai_ipc::Failure> {
-        let mut driver = self.driver.borrow_mut();
-        if driver.broken
-            || self
-                .qualified
-                .as_ref()
-                .is_some_and(|(_, unit)| unit.is_none())
-        {
+        let choice = lock(&self.qualified).clone();
+        if self.tried && choice.is_none() || matches!(choice, Some((_, None))) {
+            return cpu(inputs);
+        }
+        // A trial holds the driver only while a unit prepares or runs.
+        let Ok(mut driver) = self.driver.try_lock() else {
+            return cpu(inputs);
+        };
+        if driver.broken || choice.is_none() && driver.trials.is_none() {
             return cpu(inputs);
         }
         let preparation = Instant::now();
@@ -274,82 +344,129 @@ impl Graph {
             .map(|input| input.descriptor.clone())
             .collect();
         let mut request = json!({"graph": self.id, "inputs": descriptors, "outputs": self.outputs});
-        if let Some((shape, choice)) = &self.qualified {
-            if shape == &descriptors
-                && let Some(unit) = choice
-            {
+        if let Some((shape, Some(unit))) = choice {
+            if shape == descriptors {
                 request["device"] = json!(unit);
                 match driver.run(&request, &tensors) {
                     Some(Some(output)) if output.len() == self.outputs.len() => return Ok(output),
                     None => driver.disable(),
-                    _ => self.qualified = None,
+                    _ => *lock(&self.qualified) = None,
                 }
             }
+            drop(driver);
             return cpu(inputs);
         }
 
+        let trials = driver.trials.clone();
+        drop(driver);
         let preparation = preparation.elapsed();
         let started = Instant::now();
-        let baseline = cpu(inputs)?;
-        let mut best = started.elapsed();
-        let mut winner = None;
-        let mut output = baseline.clone();
-        let units = driver.units.clone();
-        for unit in units {
-            if !allowed() {
-                break;
-            }
-            request["device"] = json!(unit);
-            // The first pass compiles the shape. Only the next pass is timed.
-            match driver.run(&request, &tensors) {
-                Some(Some(_)) => {}
-                Some(None) => continue,
-                None => {
-                    driver.disable();
-                    break;
-                }
-            }
-            let started = Instant::now();
-            let measured = driver.run(&request, &tensors);
-            let elapsed = preparation + started.elapsed();
-            match measured {
-                Some(Some(candidate))
-                    if (driver.prefer || elapsed < best) && equivalent(&candidate, &baseline) =>
-                {
-                    best = elapsed;
-                    winner = Some(unit);
-                    output = candidate;
-                }
-                None => {
-                    driver.disable();
-                    break;
-                }
-                _ => {}
-            }
-            if driver
-                .send(&json!({"graph": self.id, "retain": winner.as_deref().unwrap_or("")}))
-                .is_none()
-            {
-                driver.disable();
-                break;
-            }
+        let output = cpu(inputs)?;
+        self.tried = true;
+        if let Some(trials) = trials {
+            let _ = trials.send(Trial {
+                driver: Arc::clone(&self.driver),
+                current: Arc::clone(current),
+                qualified: Arc::clone(&self.qualified),
+                request,
+                tensors,
+                preparation,
+                cpu: started.elapsed(),
+                baseline: output.clone(),
+            });
         }
-        if winner.is_some() {
-            eprintln!(
-                "enzimos-ai-onnx: selected OpenVINO {}",
-                winner.as_deref().unwrap_or_default()
-            );
-        }
-        if !driver.prefer && !driver.broken && allowed() {
-            let saved = driver
-                .send(&json!({"graph": self.id, "save": [descriptors, winner]}))
-                .and_then(|()| driver.reply());
-            if saved.is_none() {
-                driver.disable();
-            }
-        }
-        self.qualified = Some((descriptors, winner));
         Ok(output)
+    }
+}
+
+/// One graph's comparison of the processing units, on the input of a job the
+/// CPU has already answered.
+struct Trial {
+    driver: Arc<Mutex<Driver>>,
+    current: Arc<Current>,
+    qualified: Arc<Mutex<Option<Choice>>>,
+    request: Json,
+    tensors: Vec<Input>,
+    preparation: Duration,
+    cpu: Duration,
+    baseline: Vec<Tensor>,
+}
+
+impl Trial {
+    /// Waits for a pause between jobs before every step. `None` when the
+    /// driver failed.
+    fn run(mut self) -> Option<()> {
+        let (units, prefer) = {
+            let driver = lock(&self.driver);
+            (driver.units.clone(), driver.prefer)
+        };
+        let mut best = self.cpu;
+        let mut winner = None;
+        for unit in units {
+            self.request["device"] = json!(unit);
+            self.current.wait_idle();
+            // The first pass compiles the shape. Only the next pass is timed.
+            let started = Instant::now();
+            if self.pass(PREPARE_TIMEOUT)?.is_none() {
+                continue;
+            }
+            // A job that uses this unit in a new worker has to prepare it again.
+            let usable = started.elapsed() < REPLY_TIMEOUT;
+            let (measured, elapsed) = loop {
+                let jobs = self.current.wait_idle();
+                let started = Instant::now();
+                let measured = self.pass(REPLY_TIMEOUT)?;
+                let elapsed = self.preparation + started.elapsed();
+                if self.current.jobs() == jobs {
+                    break (measured, elapsed);
+                }
+            };
+            if usable
+                && (prefer || elapsed < best)
+                && measured.is_some_and(|output| equivalent(&output, &self.baseline))
+            {
+                best = elapsed;
+                winner = Some(unit);
+            }
+            let retain =
+                json!({"graph": self.request["graph"], "retain": winner.as_deref().unwrap_or("")});
+            self.command(|driver| driver.send(&retain))?;
+        }
+        if let Some(unit) = &winner {
+            eprintln!("enzimos-ai-onnx: selected OpenVINO {unit}");
+        }
+        let descriptors: Vec<_> = self
+            .tensors
+            .iter()
+            .map(|input| input.descriptor.clone())
+            .collect();
+        if !prefer {
+            let save = json!({"graph": self.request["graph"], "save": [&descriptors, &winner]});
+            self.command(|driver| driver.send(&save).and_then(|()| driver.reply()))?;
+        }
+        *lock(&self.qualified) = Some((descriptors, winner));
+        Some(())
+    }
+
+    fn pass(&self, timeout: Duration) -> Option<Option<Vec<Tensor>>> {
+        self.command(|driver| {
+            driver.patience = timeout;
+            let output = driver.run(&self.request, &self.tensors)?;
+            driver.patience = REPLY_TIMEOUT;
+            Some(output)
+        })
+    }
+
+    fn command<T>(&self, action: impl FnOnce(&mut Driver) -> Option<T>) -> Option<T> {
+        let mut driver = lock(&self.driver);
+        if driver.broken {
+            return None;
+        }
+        let done = action(&mut driver);
+        if done.is_none() {
+            driver.disable();
+        }
+        done
     }
 }
 
@@ -362,4 +479,30 @@ fn equivalent(candidate: &[Tensor], baseline: &[Tensor]) -> bool {
                     x.is_finite() && y.is_finite() && (x - y).abs() <= 0.02 + 0.05 * y.abs()
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trials_wait_for_charge_only_on_battery() {
+        let supplies = std::env::temp_dir().join(format!("supplies-{}", std::process::id()));
+        let battery = supplies.join("BAT0");
+        std::fs::create_dir_all(&battery).expect("directory");
+        let set = |status: &str, capacity: &str| {
+            for (name, value) in [
+                ("type", "Battery"),
+                ("status", status),
+                ("capacity", capacity),
+            ] {
+                std::fs::write(battery.join(name), format!("{value}\n")).expect("write");
+            }
+            battery_low(&supplies)
+        };
+        assert!(set("Discharging", "29"));
+        assert!(!set("Discharging", "30"));
+        assert!(!set("Charging", "5"));
+        std::fs::remove_dir_all(&supplies).expect("remove");
+    }
 }

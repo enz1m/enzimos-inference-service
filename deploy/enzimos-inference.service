@@ -27,7 +27,7 @@ MemorySwapMax=0
 Delegate=yes
 # OOM selection should target workers because they hold the model memory.
 OOMScoreAdjust=100
-TasksMax=64
+TasksMax=256
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX
 PrivateTmp=yes

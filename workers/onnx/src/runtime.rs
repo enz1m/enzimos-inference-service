@@ -8,7 +8,10 @@ use ort::{
 };
 use std::{
     os::fd::OwnedFd,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -133,6 +136,7 @@ struct Active {
 pub struct Current {
     active: Mutex<Option<Active>>,
     wake: Condvar,
+    jobs: AtomicU64,
 }
 
 impl Current {
@@ -146,6 +150,7 @@ impl Current {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.jobs.fetch_add(1, Ordering::Relaxed);
         *active = Some(Active {
             id,
             deadline,
@@ -165,6 +170,26 @@ impl Current {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.wake.notify_all();
+    }
+
+    /// How many jobs have started.
+    pub(crate) fn jobs(&self) -> u64 {
+        self.jobs.load(Ordering::Relaxed)
+    }
+
+    /// Blocks while a job runs; returns how many have started.
+    pub(crate) fn wait_idle(&self) -> u64 {
+        let _idle = self
+            .wake
+            .wait_while(
+                self.active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                |active| active.is_some(),
+            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.jobs()
     }
 
     fn stop_with(&self, id: Option<u64>, why: Stop) {
@@ -280,7 +305,7 @@ impl Ctx {
         let output_limit = session.output_limit;
         let run = |inputs| self.run_cpu(cpu, inputs, output_limit);
         let result = if let Some(device) = &mut session.device {
-            device.run(inputs, run, || self.check().is_ok())
+            device.run(inputs, run, &self.current)
         } else {
             self.run_cpu(cpu, inputs, output_limit)
         };

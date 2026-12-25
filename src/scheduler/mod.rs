@@ -41,6 +41,8 @@ pub const MAX_KEEP_WARM_SECONDS: u32 = 300;
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Measured peaks get this margin before they are used for admission.
 const MEASURED_MARGIN_PERCENT: u64 = 10;
+/// Keeps a worker without saved OpenVINO results while it compares the units.
+const TRIAL_WARM: Duration = Duration::from_secs(60);
 
 /// A worker's `memory.max`: half again its expected peak, and never below
 /// the peak its verified manifest declares. A peak measured on small inputs
@@ -940,14 +942,24 @@ impl Scheduler {
             String::new()
         };
         let mut env = self.cfg.worker_env.clone();
+        let mut trial = false;
         if let Some(path) = self.legacy().and_then(|legacy| {
-            legacy.openvino_onnx_cache(model, &onnx_devices, worker_limit_mib(expected, model, cap))
+            // The measured peak changes between starts, which would discard the result.
+            let limit = worker_limit_mib(model.fallback_peak_mib(), model, cap);
+            legacy.openvino_onnx_cache(model, &onnx_devices, limit)
         }) {
+            trial = std::fs::read_dir(&path).is_ok_and(|mut saved| saved.next().is_none());
             env.push(("ENZIMOS_AI_ONNX_RECEIPTS".into(), path));
         }
         let spawn = worker::Spawn {
             exe,
-            cpus: self.cfg.cpus.clone(),
+            // OpenVINO bounds its own threads. A mask of only low-power cores
+            // rules out its GPU plugin.
+            cpus: if onnx_devices.is_empty() {
+                self.cfg.cpus.clone()
+            } else {
+                crate::policy::allowed_cpus()
+            },
             env,
             leaf,
             onnx_devices,
@@ -973,6 +985,7 @@ impl Scheduler {
                 let mut inner = lock(&self.inner);
                 if let Some(lane) = inner.lanes.get_mut(&model.id) {
                     lane.loaded_at = Instant::now();
+                    lane.keep_warm_until = trial.then(|| lane.loaded_at + TRIAL_WARM);
                 }
                 Ok(worker)
             }
