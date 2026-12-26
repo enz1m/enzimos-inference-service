@@ -924,6 +924,8 @@ pub fn server_command(
         s("--no-webui"),
         s("--no-ui-mcp-proxy"),
         s("--jinja"),
+        s("--reasoning-format"),
+        s("deepseek"),
         s("--min-p"),
         s("0"),
         s("--temp"),
@@ -1067,7 +1069,7 @@ pub fn list_gpus(config: &Value) -> Vec<Gpu> {
         .collect()
 }
 
-const RESERVED: [&str; 14] = [
+const RESERVED: [&str; 15] = [
     "id_slot",
     "slot_id",
     "save_prompt",
@@ -1082,6 +1084,7 @@ const RESERVED: [&str; 14] = [
     "n_probs",
     "logprobs",
     "response_fields",
+    "reasoning_format",
 ];
 
 /// Bound a text request: known endpoint and model, 1–512 output tokens, no
@@ -1319,6 +1322,7 @@ pub(crate) mod tests {
             json!({"messages": [], "max_tokens": 513}),
             json!({"messages": [], "n_predict": 5}),
             json!({"messages": [], "slot_id": 0}),
+            json!({"messages": [], "reasoning_format": "deepseek-legacy"}),
             json!({"model": "x", "messages": []}),
         ] {
             assert!(
