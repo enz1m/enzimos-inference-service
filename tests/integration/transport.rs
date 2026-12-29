@@ -130,6 +130,7 @@ async fn prompt_cache_shares_only_the_static_prefix_between_conversations() {
         (Some("a"), "shared guidance", "private A"),
         (Some("a"), "shared guidance", "follow-up A"),
         (Some("b"), "shared guidance", "private B"),
+        (Some("d"), "shared guidance", "needs another tool"),
         (Some("c"), "different guidance", "rejected by native"),
         (Some("c"), "different guidance", "private C"),
         (None, "different guidance", "unspecified conversation"),
@@ -141,6 +142,13 @@ async fn prompt_cache_shares_only_the_static_prefix_between_conversations() {
             ],
             "tools": [{"type": "function", "function": {"name": "lookup"}}],
         });
+        if conversation == Some("d") {
+            let extra = json!({"type": "function", "function": {"name": "extra"}});
+            body["tools"].as_array_mut().unwrap().push(extra);
+        }
+        if system == "shared guidance" {
+            body["public_prefix"] = json!(1);
+        }
         if let Some(id) = conversation {
             body["conversation_id"] = json!(id);
         }
@@ -151,7 +159,10 @@ async fn prompt_cache_shares_only_the_static_prefix_between_conversations() {
         .iter()
         .map(|b| b["cache_prompt"].as_bool().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(flags, [false, true, true, true, false, false, false]);
+    assert_eq!(
+        flags,
+        [false, true, true, true, true, true, false, false, false]
+    );
     let prefix = &requests[2];
     assert_eq!(prefix["max_tokens"], 1);
     assert_eq!(prefix["add_generation_prompt"], false);
@@ -162,10 +173,12 @@ async fn prompt_cache_shares_only_the_static_prefix_between_conversations() {
     );
     assert_eq!(prefix["tools"], requests[1]["tools"]);
     assert_eq!(requests[3]["messages"][1]["content"], "private B");
+    assert_eq!(&requests[4], prefix);
+    assert_eq!(requests[5]["tools"].as_array().unwrap().len(), 2);
     assert!(
-        requests
-            .iter()
-            .all(|body| body.get("conversation_id").is_none())
+        requests.iter().all(
+            |body| body.get("conversation_id").is_none() && body.get("public_prefix").is_none()
+        )
     );
 }
 

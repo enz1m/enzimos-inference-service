@@ -112,6 +112,7 @@ struct CacheKey {
 
 const PREFIX_LIMIT: usize = 32 * 1024;
 /// Set by a client when the system text and tools are the same before any user input.
+/// A number instead of `true` limits this to the first tools of a chat.
 const PUBLIC_PREFIX: &str = "public_prefix";
 
 fn static_prefix(path: &str, body: &Map<String, Value>) -> Option<Value> {
@@ -1140,7 +1141,7 @@ impl Supervisor {
         let Ok(_job) = self.admit() else {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         };
-        let public = body.remove(PUBLIC_PREFIX) == Some(json!(true));
+        let public = body.remove(PUBLIC_PREFIX).unwrap_or_default();
         let session = body.remove("conversation_id");
         let session = match session {
             None => None,
@@ -1197,9 +1198,18 @@ impl Supervisor {
             "/tokenize" => None,
             _ => session.map(|session| CacheKey {
                 session: Some(session),
-                prefix: static_prefix(path, body.as_object().unwrap()),
+                prefix: static_prefix(path, body.as_object().unwrap()).map(|mut prefix| {
+                    // The tools after this count belong to one request only.
+                    if let (Some(count), Some(tools)) =
+                        (public.as_u64(), prefix["tools"].as_array_mut())
+                    {
+                        tools.truncate(count as usize);
+                    }
+                    prefix
+                }),
             }),
         };
+        let public = public == true || public.is_u64();
         let _boost = (path != "/tokenize").then(Boost::while_processing);
         if path != "/tokenize" {
             let mut reuse = engine
@@ -1221,8 +1231,9 @@ impl Supervisor {
                     && previous.prefix.as_ref() == Some(prefix)
                 {
                     // Replace the old slot's private tail before comparing it to a different chat.
+                    // Reading the whole prompt again would take far longer than this limit.
                     reuse = tokio::time::timeout(
-                        Duration::from_secs(2),
+                        Duration::from_secs(10),
                         crate::calibrate::native_request(&self.engine_socket(), path, prefix),
                     )
                     .await
