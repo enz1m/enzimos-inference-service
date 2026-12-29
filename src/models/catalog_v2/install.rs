@@ -26,6 +26,16 @@ pub const REGISTRY: &str = "ai-models.json";
 /// Catalog cache name in the user's `enzimos-inference` state folder.
 pub const CACHE: &str = "model-catalog-v2.json";
 const STAGING: &str = ".v2-staging-";
+
+/// The held store lock. A process started meanwhile shares the open file until
+/// it runs its own program, so closing the file alone may not release the lock.
+struct Lock(std::fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 const LOCK: &str = "ai-models.lock";
 
 /// One file of an installed bundle.
@@ -461,7 +471,7 @@ impl Store {
         }
     }
 
-    fn lock(&self) -> Result<std::fs::File, String> {
+    fn lock(&self) -> Result<Lock, String> {
         let parent = self
             .registry
             .parent()
@@ -470,7 +480,7 @@ impl Store {
         let lock =
             std::fs::File::create(parent.join(LOCK)).map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
-        Ok(lock)
+        Ok(Lock(lock))
     }
 
     fn save(&self, registry: &Registry) -> Result<(), String> {
@@ -599,8 +609,11 @@ impl Store {
         let Some(parent) = self.registry.parent() else {
             return;
         };
-        let lock = std::fs::File::create(parent.join(LOCK));
-        if lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok()) {
+        let Ok(lock) = std::fs::File::create(parent.join(LOCK)) else {
+            return;
+        };
+        if lock.try_lock().is_ok() {
+            let _lock = Lock(lock);
             self.remove_staging(|path| {
                 let begun = std::fs::symlink_metadata(path).and_then(|m| m.modified());
                 begun.is_ok_and(|begun| begun.elapsed().unwrap_or_default() >= age)
