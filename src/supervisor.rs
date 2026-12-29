@@ -104,10 +104,15 @@ pub struct Engine {
     embeddings: bool,
 }
 
+#[derive(Clone)]
 struct CacheKey {
     session: Option<String>,
     prefix: Option<Value>,
 }
+
+const PREFIX_LIMIT: usize = 32 * 1024;
+/// Set by a client when the system text and tools are the same before any user input.
+const PUBLIC_PREFIX: &str = "public_prefix";
 
 fn static_prefix(path: &str, body: &Map<String, Value>) -> Option<Value> {
     if path != "/v1/chat/completions" {
@@ -128,7 +133,7 @@ fn static_prefix(path: &str, body: &Map<String, Value>) -> Option<Value> {
             {"role": "system", "content": system["content"]},
             {"role": "user", "content": ""},
         ],
-        "chat_template_kwargs": body["chat_template_kwargs"],
+        "chat_template_kwargs": body.get("chat_template_kwargs"),
         "add_generation_prompt": false,
         "cache_prompt": true,
         "max_tokens": 1,
@@ -139,7 +144,7 @@ fn static_prefix(path: &str, body: &Map<String, Value>) -> Option<Value> {
             prefix[key] = value.clone();
         }
     }
-    (prefix.to_string().len() <= 16 * 1024).then_some(prefix)
+    (prefix.to_string().len() <= PREFIX_LIMIT).then_some(prefix)
 }
 
 pub struct Supervisor {
@@ -974,6 +979,9 @@ impl Supervisor {
             .loaded
             .clone();
         let same_model = loaded.as_deref() == Some(model.as_str());
+        let public = seed
+            .as_ref()
+            .is_some_and(|seed| seed[PUBLIC_PREFIX] == true);
         let prefix = if let Some(Value::Object(mut seed)) = seed {
             seed.insert("model".into(), json!(model));
             static_prefix("/v1/chat/completions", &seed).filter(|_| {
@@ -1014,16 +1022,25 @@ impl Supervisor {
         abort.armed = false;
         let mut prefetched = false;
         if let Some(prefix) = prefix {
+            let key = CacheKey {
+                session: None,
+                prefix: Some(prefix.clone()),
+            };
+            // The slot of a fresh worker holds only this prompt, even when warm-up is cut short.
             engine.cache_key = None;
             if same_model {
                 engine.snapshot = None;
+            } else {
+                engine.cache_key = Some(key.clone());
             }
-            prefetched = engine.seed(&self.engine_socket(), &prefix).await;
+            prefetched = tokio::time::timeout(
+                Duration::from_secs(40),
+                engine.seed(&self.engine_socket(), &prefix, public),
+            )
+            .await
+            .unwrap_or(false);
             if prefetched {
-                engine.cache_key = Some(CacheKey {
-                    session: None,
-                    prefix: Some(prefix),
-                });
+                engine.cache_key = Some(key);
             }
         }
         engine.preloaded = !same_model || engine.preloaded;
@@ -1123,6 +1140,7 @@ impl Supervisor {
         let Ok(_job) = self.admit() else {
             return Ok(Some((429, json!({"error": "local inference busy"}))));
         };
+        let public = body.remove(PUBLIC_PREFIX) == Some(json!(true));
         let session = body.remove("conversation_id");
         let session = match session {
             None => None,
@@ -1184,13 +1202,14 @@ impl Supervisor {
         };
         let _boost = (path != "/tokenize").then(Boost::while_processing);
         if path != "/tokenize" {
-            let mut reuse = false;
-            if let Some(snapshot) = engine.snapshot.take()
-                && let Some(prefix) = key.as_ref().and_then(|k| k.prefix.as_ref())
-                && prefix::stock(prefix)
-            {
-                reuse = snapshot.restore(&self.engine_socket()).await.is_some();
-            }
+            let mut reuse = engine
+                .seed_first_chat(
+                    &self.engine_socket(),
+                    key.as_ref()
+                        .and_then(|k| k.prefix.as_ref())
+                        .filter(|_| public),
+                )
+                .await;
             if let (Some(current), Some(previous)) = (&key, engine.cache_key.take()) {
                 // An idle seed has never seen a user turn. The worker compares
                 // tokens, so a catalog truncated for warmup can still help.
@@ -2172,7 +2191,7 @@ impl Supervisor {
         } else if path == "/v1/config/apply" {
             256 * 1024
         } else if path == "/v1/models/warmup" {
-            8192
+            PREFIX_LIMIT
         } else {
             3 * 1024 * 1024
         };

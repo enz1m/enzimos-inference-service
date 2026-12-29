@@ -224,18 +224,21 @@ A model-only request loads the worker without generating a reply. The optional
 `prefix` contains a system message, an empty user message, tool definitions
 and template options. The worker processes this input with a one-token limit
 and discards the output. The response includes `prefix_cached` when a seed
-was attempted. A chat may extend the tool list beyond the warm-up frame.
-The worker reuses only matching tokens. Between different conversations the
+was attempted. The worker reuses only matching tokens. Between different conversations the
 supervisor still replaces the private tail before allowing cache reuse.
 
 On the packaged CPU and Vulkan runtimes, a new worker may save one empty
-desktop seed for the default LFM3 weights under the private state directory
-in `assistant-prefix/`. The digest allowlist covers the complete stock prompt
-and tools with a variable local date. Custom prompts and conversation tails
-are ineligible. A later worker verifies the runtime identity, arguments and
-snapshot checksum before restoring it. The runtime compares tokens against
-the live request, including the current date. Deleting the directory while
-the service is stopped simply causes another prefill on the next warm-up.
+desktop seed under the private state directory in `assistant-prefix/`. The
+client asks for it with `"public_prefix": true`, in the chat or in the warm-up
+`prefix`, when its system text and tools are the ones it uses before any user
+input. The service removes the mark and builds the seed itself with an empty
+user message, so a conversation is never saved. If a chat arrives before
+warm-up, the worker prepares and saves the seed before processing the user
+message. A later worker verifies the model, runtime, arguments, prompt and
+checksum before restoring it. A changed prompt, including a new local date,
+replaces the seed. Several parallel slots turn seeds off,
+and so does a model whose cache needs more than 32 KiB per token. Deleting the
+directory while the service is stopped only costs another prefill.
 
 A preload expires after at most 30 idle seconds. After a real
 request, the configured idle limit applies. Either idle worker can be released

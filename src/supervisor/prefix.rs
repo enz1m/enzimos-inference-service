@@ -1,48 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! One replaceable, public desktop seed. Never serialize a conversation slot.
 use super::*;
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
 };
 
-const MODEL: &str = "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb";
-// SHA-256 of static_prefix from the stock desktop catalog, with the local
-// date replaced by DATE. Catalog changes deliberately require a fresh review.
-const STOCK: &str = "27437fbea06bf0f94f8da7bb074480c532f49788bc14c057907cf3596ae8806b";
-
-pub(super) fn stock(seed: &Value) -> bool {
-    let Some(text) = seed["messages"][0]["content"].as_str() else {
-        return false;
-    };
-    let Some((before, rest)) = text.split_once("Local date: ") else {
-        return false;
-    };
-    let Some((date, after)) = rest.split_once(". ") else {
-        return false;
-    };
-    let Some((day, ymd)) = date.split_once(", ") else {
-        return false;
-    };
-    if !matches!(
-        day,
-        "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
-    ) || ymd.len() != 10
-        || !ymd.bytes().enumerate().all(|(i, b)| {
-            if i == 4 || i == 7 {
-                b == b'-'
-            } else {
-                b.is_ascii_digit()
-            }
-        })
-    {
-        return false;
-    }
-    let mut normalized = seed.clone();
-    normalized["messages"][0]["content"] = json!(format!("{before}Local date: DATE. {after}"));
-    format!("{:x}", Sha256::digest(normalized.to_string())) == STOCK
-}
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) struct Snapshot {
     dir: PathBuf,
@@ -56,9 +20,16 @@ impl Snapshot {
         args: &mut Vec<String>,
         uid: u32,
     ) -> Option<Self> {
-        if config["models"][model]["sha256"] != MODEL {
+        // The seed of a model with a larger cache would not fit MAX_BYTES.
+        if policy::max_concurrent(config) != 1
+            || policy::model_limits(config, model)?.kv_bytes_per_token > 32 * 1024
+        {
             return None;
         }
+        let weights = config["models"][model]["sha256"]
+            .as_str()
+            .filter(|digest| policy::hex64(digest))?;
+        let file = Path::new(config["models"][model]["path"].as_str()?);
         let server = Path::new(args.first()?);
         let runtime = server.parent()?;
         if !matches!(
@@ -77,8 +48,8 @@ impl Snapshot {
             return None;
         }
         let key = policy::fingerprint(&json!([
-            MODEL,
-            STOCK,
+            weights,
+            policy::file_identity(file)?,
             args,
             policy::file_identity(server)?,
             policy::file_identity(&runtime.join("libllama.so"))?,
@@ -88,10 +59,19 @@ impl Snapshot {
         Some(Self { dir, key })
     }
 
+    /// The prefix holds the system text and tools of a request and an empty user
+    /// message, so a wrong mark could never save a conversation.
+    fn for_prefix(&self, prefix: &Value) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            key: policy::fingerprint(&json!([self.key, prefix])),
+        }
+    }
+
     fn digest(&self, name: &str) -> Option<String> {
         let path = self.dir.join(name);
         let info = path.symlink_metadata().ok()?;
-        if !info.is_file() || !(1..=64 * 1024 * 1024).contains(&info.len()) {
+        if !info.is_file() || !(1..=MAX_BYTES).contains(&info.len()) {
             return None;
         }
         policy::file_sha256(&path).ok()
@@ -133,7 +113,10 @@ impl Snapshot {
         if result["n_saved"].as_u64()? == 0 {
             return None;
         }
-        let digest = self.digest("pending.bin")?;
+        let Some(digest) = self.digest("pending.bin") else {
+            let _ = fs::remove_file(&temporary);
+            return None;
+        };
         fs::rename(temporary, self.dir.join("seed.bin")).ok()?;
         let mut file = tempfile::NamedTempFile::new_in(&self.dir).ok()?;
         std::io::Write::write_all(&mut file, format!("{} {digest}", self.key).as_bytes()).ok()?;
@@ -143,60 +126,56 @@ impl Snapshot {
 }
 
 impl Engine {
-    // Take the capability before the first request. Even cancellation or a
-    // failed prefill cannot make a later private slot eligible for saving.
-    pub(super) async fn seed(&mut self, socket: &Path, prefix: &Value) -> bool {
-        let snapshot = self.snapshot.take().filter(|_| stock(prefix));
-        if let Some(cache) = &snapshot
-            && cache.restore(socket).await.is_some()
-        {
-            return true;
+    /// Prepares the shared prompt of a fresh worker before its first chat.
+    /// Any other chat gives up the snapshot handle.
+    pub(super) async fn seed_first_chat(&mut self, socket: &Path, prefix: Option<&Value>) -> bool {
+        match prefix {
+            Some(prefix) if self.snapshot.is_some() => self.seed(socket, prefix, true).await,
+            _ => {
+                self.snapshot = None;
+                false
+            }
         }
-        let ok = tokio::time::timeout(
-            Duration::from_secs(40),
-            crate::calibrate::native_request(socket, "/v1/chat/completions", prefix),
-        )
-        .await
-        .is_ok_and(|r| r.is_ok());
-        if ok && let Some(cache) = snapshot {
-            let _ = cache.save(socket).await;
-        }
-        ok
     }
+
+    /// Cancelled work keeps the snapshot handle, so the next chat can finish it.
+    pub(super) async fn seed(&mut self, socket: &Path, prefix: &Value, public: bool) -> bool {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .filter(|_| public)
+            .map(|snapshot| snapshot.for_prefix(prefix));
+        let ready = seed_slot(socket, prefix, snapshot).await;
+        self.snapshot = None;
+        ready
+    }
+}
+
+// Only a worker without a private turn can supply a snapshot handle.
+async fn seed_slot(socket: &Path, prefix: &Value, snapshot: Option<Snapshot>) -> bool {
+    if let Some(cache) = &snapshot
+        && cache.restore(socket).await.is_some()
+    {
+        return true;
+    }
+    let ok = crate::calibrate::native_request(socket, "/v1/chat/completions", prefix)
+        .await
+        .is_ok();
+    if ok && let Some(cache) = snapshot {
+        let _ = cache.save(socket).await;
+    }
+    ok
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn seed() -> Value {
-        let mut request: Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/desktop-seed.json")).unwrap();
-        request["model"] = json!("lfm3-vl-2b");
+        let request = json!({"model": "lfm3-vl-2b", "messages": [
+            {"role": "system", "content": "Local date: Tuesday, 2026-12-29."},
+            {"role": "user", "content": "private"},
+        ], "tools": []});
         static_prefix("/v1/chat/completions", request.as_object().unwrap()).unwrap()
-    }
-
-    #[test]
-    fn only_known_empty_desktop_prompt_can_be_persisted() {
-        let mut prompt = seed();
-        assert!(stock(&prompt));
-        let content = prompt["messages"][0]["content"].as_str().unwrap();
-        prompt["messages"][0]["content"] =
-            json!(content.replace("Sunday, 2026-12-13", "Monday, 2026-12-14"));
-        assert!(stock(&prompt));
-        for path in [
-            "/messages/1/content",
-            "/messages/0/content",
-            "/tools/0/function/description",
-            "/model",
-        ] {
-            let mut custom = prompt.clone();
-            *custom.pointer_mut(path).unwrap() = json!("private");
-            assert!(!stock(&custom));
-        }
-        let text = prompt["messages"][0]["content"].as_str().unwrap();
-        prompt["messages"][0]["content"] =
-            json!(text.replace("Monday, 2026-12-14", "Monday, secret"));
-        assert!(!stock(&prompt));
     }
 
     #[tokio::test]
@@ -211,13 +190,24 @@ mod tests {
         let path = tmp.path().to_owned();
         let server = tokio::spawn(async move {
             for (action, reply) in [
+                ("prefill", "{}"),
                 ("save", r#"{"n_saved":1652}"#),
                 ("restore", r#"{"n_restored":1652}"#),
             ] {
                 let (mut client, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0; 4096];
-                let n = client.read(&mut buf).await.unwrap();
-                assert!(buf[..n].starts_with(format!("POST /slots/0?action={action} ").as_bytes()));
+                let request = if action == "prefill" {
+                    http::post("/v1/chat/completions", "localhost", &[], &seed())
+                } else {
+                    http::post(
+                        &format!("/slots/0?action={action}"),
+                        "localhost",
+                        &[],
+                        &json!({"filename": if action == "save" { "pending.bin" } else { "seed.bin" }}),
+                    )
+                };
+                let mut buf = vec![0; request.len()];
+                client.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, request);
                 if action == "save" {
                     fs::write(path.join("pending.bin"), b"fixture").unwrap();
                 }
@@ -234,7 +224,26 @@ mod tests {
             }
             listener
         });
-        cache.save(&socket).await.unwrap();
+        let mut engine = Engine {
+            snapshot: Some(Snapshot {
+                dir: cache.dir.clone(),
+                key: cache.key.clone(),
+            }),
+            ..Engine::default()
+        };
+        assert!(!seed().to_string().contains("private"));
+        assert!(engine.seed_first_chat(&socket, Some(&seed())).await);
+        assert!(engine.snapshot.is_none());
+        let mut tomorrow = seed();
+        tomorrow["messages"][0]["content"] = json!(
+            tomorrow["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .replace("Tuesday, 2026-12-29", "Wednesday, 2026-12-30")
+        );
+        let next = cache.for_prefix(&tomorrow);
+        let cache = cache.for_prefix(&seed());
+        assert_ne!(next.key, cache.key);
         cache.restore(&socket).await.unwrap();
         let listener = server.await.unwrap();
         let other = Snapshot {
