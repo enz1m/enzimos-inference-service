@@ -1220,6 +1220,18 @@ impl Supervisor {
             armed: true,
         };
         let has_image = openvino::body_has_image(&body);
+        // A worker that read pictures cannot go back to the shared prompt. A new one
+        // restores it from disk and does without the picture weights.
+        if engine.projector.is_some()
+            && !has_image
+            && (public == true || public.is_u64())
+            && engine
+                .cache_key
+                .as_ref()
+                .is_none_or(|key| key.session != session)
+        {
+            self.stop(&mut engine).await;
+        }
         let mut native_openvino = if need_embeddings {
             false
         } else {
