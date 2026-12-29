@@ -129,7 +129,8 @@ preserved.
 ## Request contract
 
 - `GET /health`, `/status`, `/v1/models` do not load a model.
-- `POST /v1/chat/completions`: native chat/tool schema, output limit 512 tokens;
+- `POST /v1/chat/completions`: native chat/tool schema, at most 2,048 output tokens,
+  also the default;
   `chat_template_kwargs.enable_thinking=false` is the interactive default.
 - `POST /completion`: native prompt/token-array interface, same output limit.
 - `POST /tokenize`: tokenization for context budgeting.

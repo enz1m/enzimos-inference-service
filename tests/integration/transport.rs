@@ -96,7 +96,7 @@ async fn health_does_not_load_and_streaming_applies_model_policy() {
             body["cache_prompt"].as_bool(),
             body["model"].as_str()
         ),
-        (Some(256), Some(false), Some("m"))
+        (Some(2048), Some(false), Some("m"))
     );
     assert_eq!(status(&run.socket).await["loaded_model"], "m");
     let prefetch = send(

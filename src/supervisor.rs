@@ -2304,6 +2304,11 @@ impl Supervisor {
         if path == "/v1/calibration/run" {
             return self.request_manual_calibration().await;
         }
+        // A slow computer needs a while for a long answer. The gateway waits as long.
+        let limit = Duration::from_secs(match path {
+            "/v1/chat/completions" | "/completion" => 1800,
+            _ => 600,
+        });
         let operation = async {
             match path {
                 "/v1/audio/transcriptions" => self.transcribe(body, false).await,
@@ -2313,7 +2318,7 @@ impl Supervisor {
             }
         };
         tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(600), operation) => result.map_err(|_| unavailable("request timed out"))?,
+            result = tokio::time::timeout(limit, operation) => result.map_err(|_| unavailable("request timed out"))?,
             () = client_gone(reader) => Err(Failure::Closed),
         }
     }

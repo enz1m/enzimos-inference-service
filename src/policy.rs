@@ -1156,11 +1156,12 @@ pub fn check_request(
             return Err(format!("model {model} does not support reasoning effort"));
         }
         let thinking = matches!(effort.as_deref(), Some("low" | "medium" | "high"));
-        let max_output = if thinking { 4096 } else { 512 };
+        let max_output = if thinking { 4096 } else { 2048 };
         let default_output = match effort.as_deref() {
             Some("high") => 3072,
             Some("low" | "medium") => 2048,
-            _ => 256,
+            // Room for a long answer; the model ends a normal one by itself.
+            _ => 2048,
         };
         let key = if path == "/completion" {
             "n_predict"
@@ -1320,14 +1321,14 @@ pub(crate) mod tests {
         );
         assert_eq!(
             (body["max_tokens"].as_u64(), body["cache_prompt"].as_bool()),
-            (Some(256), Some(false))
+            (Some(2048), Some(false))
         );
         assert_eq!(
             body["chat_template_kwargs"],
             json!({"enable_thinking": false})
         );
         for bad in [
-            json!({"messages": [], "max_tokens": 513}),
+            json!({"messages": [], "max_tokens": 2049}),
             json!({"messages": [], "n_predict": 5}),
             json!({"messages": [], "slot_id": 0}),
             json!({"messages": [], "reasoning_format": "deepseek-legacy"}),
