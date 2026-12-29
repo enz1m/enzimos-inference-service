@@ -14,6 +14,11 @@ const COMPACT_VULKAN_CONTEXT: u64 = 4096;
 const WORKER_HEADROOM: &str = "worker has insufficient memory headroom";
 const WORKER_OOM: &str = "worker exceeded its memory limit";
 const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Preparing a GPU for its first use can take longer than running the model.
+const REPEAT_STAGE_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_ATTEMPTS: u32 = 3;
+const TIMED_OUT: &str = "calibration timed out";
+const HOST_PRESSURE: &str = "host memory pressure during calibration";
 const PROMPT_TOKENS: usize = 256;
 const OUTPUT_TOKENS: u64 = 16;
 const MAX_RECEIPTS: usize = 16;
@@ -53,7 +58,25 @@ enum Outcome {
     },
     Failed {
         reason: String,
+        #[serde(default)]
+        attempts: u32,
     },
+}
+
+impl Outcome {
+    /// The checks already made, if the failure says nothing lasting about the
+    /// hardware and is worth another check.
+    fn repeatable(&self) -> Option<u32> {
+        match self {
+            Self::Failed { reason, attempts }
+                if matches!(reason.as_str(), TIMED_OUT | HOST_PRESSURE)
+                    && *attempts < MAX_ATTEMPTS =>
+            {
+                Some((*attempts).max(1))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -381,6 +404,15 @@ impl Supervisor {
         };
         let full_context = policy::context_for_model(config, model);
         let cached = self.auto_vulkan.lock().unwrap().get(&key);
+        let earlier = cached.as_ref().and_then(Outcome::repeatable);
+        let cached = cached.filter(|_| earlier.is_none());
+        let attempts = earlier.unwrap_or(0) + 1;
+        let timeout = if earlier.is_some() {
+            REPEAT_STAGE_TIMEOUT
+        } else {
+            STAGE_TIMEOUT
+        };
+        let measured_before = cached.is_some();
         let mut gpu_config = config.clone();
         let outcome = match cached {
             Some(Outcome::Qualified {
@@ -405,7 +437,7 @@ impl Supervisor {
                         &vulkan,
                         &scheduler,
                         &leaf,
-                        false,
+                        None,
                         gpu_cap,
                     )
                     .await
@@ -417,6 +449,7 @@ impl Supervisor {
                     },
                     Err(reason) => Outcome::Failed {
                         reason: reason.into(),
+                        attempts,
                     },
                 }
             }
@@ -426,12 +459,23 @@ impl Supervisor {
                     return false;
                 };
                 let cpu = self
-                    .check_worker(engine, model, config, cpu, &scheduler, &leaf, true, None)
+                    .check_worker(
+                        engine,
+                        model,
+                        config,
+                        cpu,
+                        &scheduler,
+                        &leaf,
+                        Some(timeout),
+                        None,
+                    )
                     .await;
                 self.stop(engine).await;
                 let measured = match cpu {
                     Ok(cpu) => self
-                        .qualify_gpu_context(engine, model, config, &vulkan, &scheduler, gpu_cap)
+                        .qualify_gpu_context(
+                            engine, model, config, &vulkan, &scheduler, timeout, gpu_cap,
+                        )
                         .await
                         .map(|result| result.map(|(context, gpu)| (context, cpu, gpu))),
                     Err(reason) => Err(reason),
@@ -452,6 +496,7 @@ impl Supervisor {
                     Ok(None) => return false,
                     Err(reason) => Outcome::Failed {
                         reason: reason.into(),
+                        attempts,
                     },
                 }
             }
@@ -467,7 +512,7 @@ impl Supervisor {
         } else {
             self.stop(engine).await;
         }
-        if !qualified || self.auto_vulkan.lock().unwrap().get(&key).is_none() {
+        if !qualified || !measured_before {
             self.auto_vulkan.lock().unwrap().record(key, outcome);
         }
         qualified
@@ -480,6 +525,7 @@ impl Supervisor {
         config: &Value,
         profile: &Value,
         scheduler: &Scheduler,
+        timeout: Duration,
         gpu_cap: Option<u64>,
     ) -> Result<Option<(u64, Measurement)>, &'static str> {
         let budget = policy::memory_mib(config) as u64;
@@ -489,7 +535,14 @@ impl Supervisor {
         };
         let first = self
             .check_worker(
-                engine, model, config, profile, scheduler, &leaf, true, gpu_cap,
+                engine,
+                model,
+                config,
+                profile,
+                scheduler,
+                &leaf,
+                Some(timeout),
+                gpu_cap,
             )
             .await;
         if !first
@@ -505,7 +558,14 @@ impl Supervisor {
         let mut compact = config.clone();
         compact["context"] = json!(COMPACT_VULKAN_CONTEXT);
         self.check_worker(
-            engine, model, &compact, profile, scheduler, &leaf, true, gpu_cap,
+            engine,
+            model,
+            &compact,
+            profile,
+            scheduler,
+            &leaf,
+            Some(timeout),
+            gpu_cap,
         )
         .await
         .map(|measurement| Some((COMPACT_VULKAN_CONTEXT, measurement)))
@@ -519,7 +579,7 @@ impl Supervisor {
         profile: &Value,
         scheduler: &Scheduler,
         leaf: &Leaf,
-        benchmark: bool,
+        benchmark: Option<Duration>,
         gpu_cap: Option<u64>,
     ) -> Result<Measurement, &'static str> {
         let mut memory = Memory::new(leaf).map_err(|_| "worker memory accounting unavailable")?;
@@ -540,7 +600,7 @@ impl Supervisor {
                         "calibration worker could not load"
                     }
                 })?;
-            if benchmark {
+            if benchmark.is_some() {
                 workload(&socket).await
             } else {
                 Ok((0.0, 0.0))
@@ -552,13 +612,13 @@ impl Supervisor {
                 return Err(WORKER_HEADROOM);
             }
             if scheduler.chat_qualification_under_pressure() {
-                return Err("host memory pressure during calibration");
+                return Err(HOST_PRESSURE);
             }
             Ok(())
         };
         let (prompt_ms, generation_ms) = tokio::select! {
-            measured = tokio::time::timeout(STAGE_TIMEOUT, work) => {
-                measured.map_err(|_| "calibration timed out")??
+            measured = tokio::time::timeout(benchmark.unwrap_or(STAGE_TIMEOUT), work) => {
+                measured.map_err(|_| TIMED_OUT)??
             },
             error = async {
                 loop {
@@ -636,6 +696,7 @@ impl Supervisor {
                 key,
                 Outcome::Failed {
                     reason: reason.into(),
+                    attempts: 1,
                 },
             );
         }
@@ -648,19 +709,42 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
+    fn a_check_that_only_ran_out_of_time_is_repeated_a_few_times() {
+        let saved = |row| serde_json::from_value::<Outcome>(row).unwrap().repeatable();
+        assert_eq!(
+            saved(json!({"result": "failed", "reason": TIMED_OUT})),
+            Some(1)
+        );
+        assert_eq!(
+            saved(json!({"result": "failed", "reason": TIMED_OUT, "attempts": MAX_ATTEMPTS})),
+            None
+        );
+        assert_eq!(
+            saved(json!({"result": "failed", "reason": WORKER_OOM, "attempts": 1})),
+            None
+        );
+    }
+
+    #[test]
     fn remembers_failures_privately_for_each_fingerprint() {
         let directory = tempfile::tempdir().unwrap();
         let path = Some(directory.path());
         let mut store = Store::open(path);
         for key in ["driver-a", "driver-b"] {
-            store.record(key.into(), Outcome::Failed { reason: key.into() });
+            store.record(
+                key.into(),
+                Outcome::Failed {
+                    reason: key.into(),
+                    attempts: 1,
+                },
+            );
         }
         let restored = Store::open(path);
         assert!(
-            matches!(restored.get("driver-a"), Some(Outcome::Failed { reason }) if reason == "driver-a")
+            matches!(restored.get("driver-a"), Some(Outcome::Failed { reason, .. }) if reason == "driver-a")
         );
         assert!(
-            matches!(restored.get("driver-b"), Some(Outcome::Failed { reason }) if reason == "driver-b")
+            matches!(restored.get("driver-b"), Some(Outcome::Failed { reason, .. }) if reason == "driver-b")
         );
         assert!(restored.get("driver-c").is_none());
         let receipt = directory.path().join("chat-auto-vulkan.json");
