@@ -11,6 +11,125 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) struct Snapshot {
     dir: PathBuf,
     key: String,
+    change: Option<Change>,
+}
+
+/// Names everything that can put a saved prompt out of date, without starting a worker.
+#[derive(Clone)]
+pub(super) struct Change {
+    dir: PathBuf,
+    key: String,
+}
+
+impl Change {
+    pub(super) fn of(config: &Value, model: &str, uid: u32) -> Option<Self> {
+        let weights = supported(config, model)?;
+        let runtimes = ["cpu", "vulkan"].map(|runtime| {
+            let runtime = Path::new(RUNTIMES).join(runtime);
+            ["llama-server", "libllama.so", "libllama-server-impl.so"]
+                .map(|file| policy::file_identity(&runtime.join(file)))
+        });
+        let settings = [
+            "context",
+            "backend",
+            "gpu_device",
+            "processing_unit",
+            "cpu_threads",
+            "memory_mib",
+        ]
+        .map(|key| &config[key]);
+        let key = policy::fingerprint(&json!([
+            weights,
+            policy::file_identity(Path::new(config["models"][model]["path"].as_str()?))?,
+            runtimes,
+            settings,
+        ]));
+        Some(Self {
+            dir: directory(uid)?,
+            key,
+        })
+    }
+
+    pub(super) fn for_prefix(&self, prefix: &Value) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            key: policy::fingerprint(&json!([self.key, prefix])),
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.join("prepared")
+    }
+
+    /// The tries started for this prompt. `None` once it is done, and when the
+    /// record cannot be read.
+    fn tries(&self) -> Option<u32> {
+        let text = match fs::read_to_string(self.file()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(0),
+            Err(_) => return None,
+        };
+        let (key, tries) = text.split_once(' ')?;
+        if key == self.key {
+            tries.parse().ok()
+        } else {
+            policy::hex64(key).then_some(0)
+        }
+    }
+
+    pub(super) fn may_start(&self) -> bool {
+        match self.tries() {
+            Some(0) => true,
+            Some(tries) if tries < MAX_TRIES => fs::metadata(self.file())
+                .and_then(|file| file.modified())
+                .is_ok_and(|last| last.elapsed().is_ok_and(|passed| passed >= TRY_AGAIN)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn start(&self) -> Option<()> {
+        self.write(&(self.tries()? + 1).to_string())
+    }
+
+    pub(super) fn done(&self) -> Option<()> {
+        self.write(DONE)
+    }
+
+    fn write(&self, state: &str) -> Option<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.dir).ok()?;
+        std::io::Write::write_all(&mut file, format!("{} {state}", self.key).as_bytes()).ok()?;
+        file.persist(self.file()).ok()?;
+        Some(())
+    }
+}
+
+const DONE: &str = "done";
+const MAX_TRIES: u32 = 3;
+const TRY_AGAIN: Duration = Duration::from_secs(30 * 60);
+
+const RUNTIMES: &str = "/usr/lib/enzimos-inference";
+
+/// The weights' digest, when a prompt of this model can be saved.
+fn supported<'a>(config: &'a Value, model: &str) -> Option<&'a str> {
+    // The seed of a model with a larger cache would not fit MAX_BYTES.
+    if policy::max_concurrent(config) != 1
+        || policy::model_limits(config, model)?.kv_bytes_per_token > 32 * 1024
+    {
+        return None;
+    }
+    config["models"][model]["sha256"]
+        .as_str()
+        .filter(|digest| policy::hex64(digest))
+}
+
+fn directory(uid: u32) -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("STATE_DIRECTORY")?).join("assistant-prefix");
+    if !dir.is_absolute() {
+        return None;
+    }
+    let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+    let info = dir.symlink_metadata().ok()?;
+    (info.is_dir() && info.uid() == uid && info.mode() & 0o077 == 0).then_some(dir)
 }
 
 impl Snapshot {
@@ -20,33 +139,17 @@ impl Snapshot {
         args: &mut Vec<String>,
         uid: u32,
     ) -> Option<Self> {
-        // The seed of a model with a larger cache would not fit MAX_BYTES.
-        if policy::max_concurrent(config) != 1
-            || policy::model_limits(config, model)?.kv_bytes_per_token > 32 * 1024
-        {
-            return None;
-        }
-        let weights = config["models"][model]["sha256"]
-            .as_str()
-            .filter(|digest| policy::hex64(digest))?;
+        let weights = supported(config, model)?;
         let file = Path::new(config["models"][model]["path"].as_str()?);
         let server = Path::new(args.first()?);
         let runtime = server.parent()?;
-        if !matches!(
-            runtime.to_str()?,
-            "/usr/lib/enzimos-inference/cpu" | "/usr/lib/enzimos-inference/vulkan"
-        ) {
+        if !["cpu", "vulkan"]
+            .iter()
+            .any(|name| runtime == Path::new(RUNTIMES).join(name))
+        {
             return None;
         }
-        let dir = PathBuf::from(std::env::var_os("STATE_DIRECTORY")?).join("assistant-prefix");
-        if !dir.is_absolute() {
-            return None;
-        }
-        let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
-        let info = dir.symlink_metadata().ok()?;
-        if !info.is_dir() || info.uid() != uid || info.mode() & 0o077 != 0 {
-            return None;
-        }
+        let dir = directory(uid)?;
         let key = policy::fingerprint(&json!([
             weights,
             policy::file_identity(file)?,
@@ -56,7 +159,11 @@ impl Snapshot {
             policy::file_identity(&runtime.join("libllama-server-impl.so"))?
         ]));
         args.extend(["--slot-save-path".into(), dir.to_str()?.into()]);
-        Some(Self { dir, key })
+        Some(Self {
+            dir,
+            key,
+            change: Change::of(config, model, uid),
+        })
     }
 
     /// The prefix holds the system text and tools of a request and an empty user
@@ -65,6 +172,7 @@ impl Snapshot {
         Self {
             dir: self.dir.clone(),
             key: policy::fingerprint(&json!([self.key, prefix])),
+            change: self.change.as_ref().map(|change| change.for_prefix(prefix)),
         }
     }
 
@@ -156,6 +264,7 @@ async fn seed_slot(socket: &Path, prefix: &Value, snapshot: Option<Snapshot>) ->
     if let Some(cache) = &snapshot
         && cache.restore(socket).await.is_some()
     {
+        let _ = cache.change.as_ref().and_then(Change::done);
         return true;
     }
     let ok = crate::calibrate::native_request(socket, "/v1/chat/completions", prefix)
@@ -163,6 +272,7 @@ async fn seed_slot(socket: &Path, prefix: &Value, snapshot: Option<Snapshot>) ->
         .is_ok();
     if ok && let Some(cache) = snapshot {
         let _ = cache.save(socket).await;
+        let _ = cache.change.as_ref().and_then(Change::done);
     }
     ok
 }
@@ -178,12 +288,37 @@ mod tests {
         static_prefix("/v1/chat/completions", request.as_object().unwrap()).unwrap()
     }
 
+    #[test]
+    fn a_prompt_is_tried_three_times_with_a_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let change = |key: &str| Change {
+            dir: tmp.path().into(),
+            key: key.repeat(64),
+        };
+        let (prompt, next) = (change("a"), change("b"));
+        for _ in 0..MAX_TRIES {
+            assert!(prompt.may_start());
+            prompt.start().unwrap();
+            assert!(!prompt.may_start());
+            let file = fs::File::open(prompt.file()).unwrap();
+            file.set_modified(std::time::SystemTime::now() - TRY_AGAIN)
+                .unwrap();
+        }
+        assert!(!prompt.may_start());
+        assert!(next.may_start());
+        next.done().unwrap();
+        assert!(!next.may_start());
+        fs::write(next.file(), "damaged").unwrap();
+        assert!(!prompt.may_start());
+    }
+
     #[tokio::test]
     async fn save_restore_and_reject_invalid_snapshots() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Snapshot {
             dir: tmp.path().into(),
             key: "a".repeat(64),
+            change: None,
         };
         let socket = tmp.path().join("test.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -228,6 +363,7 @@ mod tests {
             snapshot: Some(Snapshot {
                 dir: cache.dir.clone(),
                 key: cache.key.clone(),
+                change: None,
             }),
             ..Engine::default()
         };
@@ -249,6 +385,7 @@ mod tests {
         let other = Snapshot {
             dir: cache.dir.clone(),
             key: "b".repeat(64),
+            change: None,
         };
         assert!(other.restore(&socket).await.is_none());
         fs::write(tmp.path().join("seed.bin"), b"changed").unwrap();

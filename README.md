@@ -235,10 +235,18 @@ input. The service removes the mark and builds the seed itself with an empty
 user message, so a conversation is never saved. If a chat arrives before
 warm-up, the worker prepares and saves the seed before processing the user
 message. A later worker verifies the model, runtime, arguments, prompt and
-checksum before restoring it. A changed prompt, including a new local date,
-replaces the seed. Several parallel slots turn seeds off,
+checksum before restoring it. A changed prompt replaces the seed. Several parallel slots turn seeds off,
 and so does a model whose cache needs more than 32 KiB per token. Deleting the
 directory while the service is stopped only costs another prefill.
+
+With `"background": true` the service prepares and saves the public prompt
+only on mains power, while other programs use less than 0.4 processor cores,
+no worker is resident and the model's memory limit plus 768 MiB is free. It
+stops the worker when done, and at once when other programs need more than one
+core, memory runs short or the computer goes to battery power. A chat or an
+ordinary warm-up takes over the running worker and saves the prompt when it is
+read. Each combination of model, runtime, settings and prompt gets up to three
+tries at least 30 minutes apart; `prepared` in the seed folder counts them.
 
 A preload expires after at most 30 idle seconds. After a real
 request, the configured idle limit applies. Either idle worker can be released

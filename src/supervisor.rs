@@ -173,6 +173,7 @@ pub struct Supervisor {
     acceleration_hardware: std::sync::OnceLock<Option<Vec<openvino::HardwareUnit>>>,
     openvino_receipts: Mutex<openvino::Receipts>,
     openvino_preempt: Arc<tokio::sync::Notify>,
+    preparing: std::sync::atomic::AtomicBool,
     openvino_requested: Arc<tokio::sync::Notify>,
 }
 
@@ -201,6 +202,7 @@ const PREFERENCE_KEYS: [&str; 8] = [
 mod power_boost;
 use power_boost::Boost;
 mod prefix;
+mod prepare;
 mod process;
 use process::{driver_ram_mib, spawn};
 pub(crate) use process::{harden, rss_mib};
@@ -391,6 +393,7 @@ impl Supervisor {
             acceleration_hardware: std::sync::OnceLock::new(),
             openvino_receipts: Mutex::default(),
             openvino_preempt: Arc::new(tokio::sync::Notify::new()),
+            preparing: std::sync::atomic::AtomicBool::new(false),
             openvino_requested: Arc::new(tokio::sync::Notify::new()),
         }))
     }
@@ -955,13 +958,19 @@ impl Supervisor {
     async fn warmup(&self, mut body: Map<String, Value>) -> Result<Option<(u16, Value)>, Failure> {
         if body
             .keys()
-            .any(|key| !matches!(key.as_str(), "model" | "prefix"))
+            .any(|key| !matches!(key.as_str(), "model" | "prefix" | "background"))
         {
             return Err(bad("invalid warm-up request"));
         }
+        let background = body.remove("background") == Some(json!(true));
         let seed = body.remove("prefix");
         let skipped = Ok(Some((200, json!({"warmed": false}))));
-        let Ok(mut engine) = self.engine.try_write() else {
+        let engine = match self.engine.try_write() {
+            Ok(engine) => Some(engine),
+            Err(_) if background => None,
+            Err(_) => self.take_over_preparation().await,
+        };
+        let Some(mut engine) = engine else {
             return skipped;
         };
         let config = {
@@ -993,7 +1002,18 @@ impl Supervisor {
         } else {
             None
         };
+        if background {
+            drop(engine);
+            let prepared = match &prefix {
+                Some(prefix) if public => self.prepare(&model, prefix, &config).await,
+                _ => false,
+            };
+            return Ok(Some((200, json!({"warmed": false, "prepared": prepared}))));
+        }
+        // A fresh worker whose prompt was cut short still has its snapshot handle.
+        let unfinished = same_model && engine.snapshot.is_some();
         if same_model
+            && !(unfinished && prefix.is_some())
             && (prefix.is_none()
                 || engine
                     .cache_key
@@ -1029,7 +1049,7 @@ impl Supervisor {
             };
             // The slot of a fresh worker holds only this prompt, even when warm-up is cut short.
             engine.cache_key = None;
-            if same_model {
+            if same_model && !unfinished {
                 engine.snapshot = None;
             } else {
                 engine.cache_key = Some(key.clone());

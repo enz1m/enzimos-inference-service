@@ -110,7 +110,7 @@ fn local_ai_enabled_at(disabled_marker: Option<&Path>) -> bool {
     disabled_marker.is_none_or(|path| !path.exists())
 }
 
-fn local_ai_enabled() -> bool {
+pub(super) fn local_ai_enabled() -> bool {
     local_ai_enabled_at(local_ai_disabled_path().as_deref())
 }
 
