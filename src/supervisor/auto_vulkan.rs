@@ -623,7 +623,9 @@ impl Supervisor {
         }
         // Keep the prompt intact and let the full-context runtime apply its
         // normal size error if the request also exceeds that context.
-        self.start_on(engine, model, Some("cpu")).await?;
+        let has_image = openvino::body_has_image(body.as_object().unwrap_or(&Map::new()));
+        self.start_inner(engine, model, Some("cpu"), false, has_image, false)
+            .await?;
         engine.context_fallback = true;
         Ok(())
     }

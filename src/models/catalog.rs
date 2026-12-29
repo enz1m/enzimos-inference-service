@@ -560,6 +560,25 @@ const VARIANTS: [Variant; 5] = [
     },
 ];
 
+/// The projector a text model needs to read pictures, pinned to the exact model file.
+#[must_use]
+pub fn projector(model_sha: &str) -> Option<Offer> {
+    (model_sha == "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb").then(|| Offer {
+        id: "lfm3-vl-2b-projector".into(),
+        title: "LFM3-VL-2B pictures".into(),
+        description: "Lets LFM3-VL-2B read pictures".into(),
+        license: "LFM Open License v1.0".into(),
+        kind: Kind::Vision,
+        url: "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/1add221a5ea6c047fcf1eaaf2d247939d7cf8849/mmproj-LFM3-VL-2B-Q8_0.gguf".into(),
+        sha256: "c5c5b58d544a18da919172d2d0368090ea1a4a351b6feb7f8a326a264a5918ab".into(),
+        bytes: 203_031_872,
+        default: false,
+        runtime: Runtime::LlamaCpu {
+            architecture: "clip".into(),
+        },
+    })
+}
+
 /// Whether the package provides the offer instead of the network index.
 pub fn package_offer(id: &str) -> bool {
     VARIANTS.iter().any(|v| v.id == id)

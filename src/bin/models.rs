@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID | catalog-v2 refresh | catalog-v2 install ID [--allow-metered] | catalog-v2 remove ID | catalog-v2 discard-unfinished | catalog-v2 recommended";
+const USAGE: &str = "usage: enzimos-inference-models setup | list | catalog | refresh-catalog | fetch-projectors | add PATH [--id ID] [--sha256 HEX] [--default] [--system] | fetch ID [--default] | default ID | remove ID | catalog-v2 refresh | catalog-v2 install ID [--allow-metered] | catalog-v2 remove ID | catalog-v2 discard-unfinished | catalog-v2 recommended";
 
 fn home(var: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(var)
@@ -29,13 +29,14 @@ fn home(var: &str, fallback: &str) -> Option<PathBuf> {
 
 /// Continues a partial `file` where the server allows it. `StorageFull` when
 /// curl could not write it.
-fn download(url: &str, file: &std::path::Path, bytes: u64) -> io::Result<()> {
+/// `part` is what the whole download has before this file, and its full size.
+fn download(url: &str, file: &std::path::Path, bytes: u64, part: (u64, u64)) -> io::Result<()> {
     const WRITE_ERROR: i32 = 23;
     const NO_RANGES: i32 = 33;
-    let mut status = curl(url, file, bytes)?;
+    let mut status = curl(url, file, bytes, part)?;
     if status.code() == Some(NO_RANGES) {
         std::fs::remove_file(file)?;
-        status = curl(url, file, bytes)?;
+        status = curl(url, file, bytes, part)?;
     }
     if status.success() {
         let _ = writeln!(io::stdout(), "verifying");
@@ -53,7 +54,12 @@ fn download(url: &str, file: &std::path::Path, bytes: u64) -> io::Result<()> {
 }
 
 /// Runs curl and reports how much of `file` is there.
-fn curl(url: &str, file: &std::path::Path, bytes: u64) -> io::Result<std::process::ExitStatus> {
+fn curl(
+    url: &str,
+    file: &std::path::Path,
+    bytes: u64,
+    (before, total): (u64, u64),
+) -> io::Result<std::process::ExitStatus> {
     let mut curl = catalog::curl()
         .args([
             "--speed-limit",
@@ -76,9 +82,9 @@ fn curl(url: &str, file: &std::path::Path, bytes: u64) -> io::Result<std::proces
             return Ok(status);
         }
         if let Ok(meta) = file.metadata() {
-            let done = meta.len().min(bytes);
+            let done = before + meta.len().min(bytes);
             if previous != Some(done) {
-                let _ = writeln!(std::io::stdout(), "progress\t{done}\t{bytes}");
+                let _ = writeln!(std::io::stdout(), "progress\t{done}\t{total}");
                 previous = Some(done);
             }
         }
@@ -313,10 +319,21 @@ fn main() -> ExitCode {
 
     if args == ["refresh-catalog"] {
         return if fixture || unmetered() {
+            // The refresh has a short time limit, so larger downloads run beside it.
+            let _ = std::process::Command::new("/usr/bin/systemd-run")
+                .args(["--user", "--quiet", "--collect", "--no-block"])
+                .args(["--unit=enzimos-model-projectors", "--property=UMask=0077"])
+                .args(["/usr/bin/enzimos-inference-models", "fetch-projectors"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
             report(catalog.refresh(&cache))
         } else {
             ExitCode::SUCCESS
         };
+    }
+    if args == ["fetch-projectors"] {
+        return report(fetch_projectors(&config_dir));
     }
     if args.first().map(String::as_str) == Some("catalog-v2") {
         let result = catalog_v2_command(&args[1..], &state_home, fixture || unmetered());
@@ -382,7 +399,11 @@ fn main() -> ExitCode {
                         &streaming_store,
                         &store.join(".catalog-download"),
                         offer,
-                        |_, path| catalog::download_to(&store, offer, path, download),
+                        |_, path| {
+                            catalog::download_to(&store, offer, path, |url, file, bytes| {
+                                download(url, file, bytes, (0, bytes))
+                            })
+                        },
                     )
                 })()
             }
@@ -426,7 +447,7 @@ fn main() -> ExitCode {
         }
     };
     models::adopt_runtimes(&mut config, std::path::Path::new(models::RUNTIMES));
-    let mut removed = None;
+    let (mut removed, mut projector) = (None, None);
     let result = match args.first().map(String::as_str) {
         Some("list") if args.len() == 1 => {
             let mut out = std::io::stdout();
@@ -527,7 +548,7 @@ fn main() -> ExitCode {
                     "{}\t{}\t{} MB\t{}\t{state}\t{}\t{}",
                     offer.id,
                     offer.title,
-                    offer.bytes.div_ceil(1_000_000),
+                    (offer.bytes + projector_bytes(offer)).div_ceil(1_000_000),
                     offer.description,
                     match offer.kind {
                         catalog::Kind::Speech => "speech",
@@ -595,6 +616,7 @@ fn main() -> ExitCode {
         }
         Some("remove") if args.len() == 2 => {
             let item = &config["models"][&args[1]];
+            projector = models::projector(item).map(|(_, path)| path);
             removed = item["path"].as_str().map(PathBuf::from).filter(|path| {
                 let Some(digest) = item["sha256"]
                     .as_str()
@@ -640,6 +662,9 @@ fn main() -> ExitCode {
                 {
                     eprintln!("enzimos-inference-models: could not reclaim model storage: {error}");
                 }
+                if let Some(projector) = projector {
+                    let _ = std::fs::remove_file(projector);
+                }
             }
             let _ = writeln!(std::io::stdout(), "{message}");
             // Restart so inference reparses the registry.
@@ -658,6 +683,42 @@ fn main() -> ExitCode {
     }
 }
 
+/// Completes models that were downloaded before their projector was offered.
+fn fetch_projectors(config_dir: &std::path::Path) -> Result<(), String> {
+    let raw = match std::fs::read(config_dir.join("inference.json")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        raw => raw.map_err(|error| error.to_string())?,
+    };
+    let config: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    for item in config["models"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(_, item)| item)
+    {
+        if item["catalog_download"] == true {
+            models::fetch_projector(item, |url, file, bytes| {
+                download(url, file, bytes, (0, bytes))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn projector_bytes(offer: &catalog::Offer) -> u64 {
+    catalog::projector(&offer.sha256).map_or(0, |projector| projector.bytes)
+}
+
+/// The model answers text without its projector, so a failure is only reported.
+fn complete(item: &serde_json::Value, before: u64) {
+    let result = models::fetch_projector(item, |url, file, bytes| {
+        download(url, file, bytes, (before, before + bytes))
+    });
+    if let Err(error) = result {
+        warn(&format!("the model cannot read pictures yet: {error}"));
+    }
+}
+
 fn fetch(
     config: &mut serde_json::Value,
     store: &std::path::Path,
@@ -670,6 +731,7 @@ fn fetch(
         if default {
             models::set_default(config, id)?;
         }
+        complete(&config["models"][id], 0);
         return Ok(format!("added {id}"));
     }
     let offers = if catalog::package_offer(id) {
@@ -687,10 +749,14 @@ fn fetch(
     std::fs::create_dir_all(store).map_err(|error| error.to_string())?;
     let scratch = store.join(".catalog-download");
     discard_scratch(store)?;
-    models::fetch(config, store, &scratch, offer, default, |_, path| {
-        catalog::download_to(store, offer, path, download)
-    })
-    .map(|alias| format!("added {alias}"))
+    let total = offer.bytes + projector_bytes(offer);
+    let alias = models::fetch(config, store, &scratch, offer, default, |_, path| {
+        catalog::download_to(store, offer, path, |url, file, bytes| {
+            download(url, file, bytes, (0, total))
+        })
+    })?;
+    complete(&config["models"][&alias], offer.bytes);
+    Ok(format!("added {alias}"))
 }
 
 fn discard_scratch(store: &std::path::Path) -> Result<(), String> {

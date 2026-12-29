@@ -817,6 +817,39 @@ pub fn fetch(
     Ok(alias)
 }
 
+/// Where the projector of registered model `item` belongs: beside the model file.
+#[must_use]
+pub fn projector(item: &Value) -> Option<(catalog::Offer, PathBuf)> {
+    let offer = catalog::projector(item["sha256"].as_str()?)?;
+    let path = Path::new(item["path"].as_str()?).with_file_name(format!("{}.gguf", offer.sha256));
+    Some((offer, path))
+}
+
+/// Downloads the projector of model `item` unless it is there.
+///
+/// # Errors
+/// The download fails, does not match, or cannot be kept.
+pub fn fetch_projector(
+    item: &Value,
+    download: impl FnOnce(&str, &Path, u64) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let Some((offer, path)) = projector(item) else {
+        return Ok(());
+    };
+    if policy::digest_matches(&path, &offer.sha256).unwrap_or(false) {
+        return Ok(());
+    }
+    let staged = path.with_extension("partial");
+    let store = path.parent().ok_or("the model has no folder")?;
+    catalog::download_to(store, &offer, &staged, download)?;
+    verify_weight(&offer, &staged)
+        .and_then(|()| set_mode(&staged, 0o444))
+        .and_then(|()| std::fs::rename(&staged, &path).map_err(|error| error.to_string()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
+}
+
 /// Checks the exact downloaded bytes against a verified catalog offer.
 ///
 /// # Errors
@@ -1526,6 +1559,25 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"lmggfake");
         catalog::discard_unfinished(&store, std::time::Duration::ZERO);
         assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_projector_with_other_bytes_is_refused_and_the_model_stays_text_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb";
+        let config = json!({"models": {
+            "lfm3-vl-2b": {"path": dir.path().join("model.gguf"), "sha256": sha},
+            "other": {"path": dir.path().join("other.gguf"), "sha256": "0".repeat(64)},
+        }});
+        let item = &config["models"]["lfm3-vl-2b"];
+        fetch_projector(item, |_, file, bytes| {
+            std::fs::File::create(file)?.set_len(bytes)
+        })
+        .unwrap_err();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::write(projector(item).unwrap().1, "other").unwrap();
+        assert!(policy::projector(&config, "lfm3-vl-2b").is_none());
+        fetch_projector(&config["models"]["other"], |_, _, _| unreachable!()).unwrap();
     }
 
     fn write_gguf_str(out: &mut Vec<u8>, s: &str) {

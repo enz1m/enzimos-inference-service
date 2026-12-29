@@ -102,6 +102,7 @@ pub struct Engine {
     openvino_leaf: Option<openvino::RemoveLeaf>,
     openvino_cache: Option<openvino::CompileCache>,
     embeddings: bool,
+    projector: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -484,6 +485,7 @@ impl Supervisor {
         engine.openvino_leaf = None;
         engine.openvino_cache = None;
         engine.embeddings = false;
+        engine.projector = None;
         let _ = std::fs::remove_file(self.engine_socket());
     }
 
@@ -579,6 +581,13 @@ impl Supervisor {
             .child
             .as_mut()
             .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        // Loaded only for pictures: it costs memory that a text answer does not need.
+        let projector = if has_image {
+            let config = self.state.lock().unwrap().config.clone();
+            policy::projector(&config, model)
+        } else {
+            None
+        };
         let saved_winner_mismatch = if qualify && runtime.is_none() && alive {
             let (cfg, loaded_backend, loaded_profile) = {
                 let s = self.state.lock().unwrap();
@@ -605,6 +614,7 @@ impl Supervisor {
             && alive
             && engine.openvino_leaf.is_none()
             && engine.embeddings == need_embeddings
+            && (projector.is_none() || engine.projector == projector)
             && !saved_winner_mismatch
             && !(qualify
                 && (engine.context_fallback
@@ -730,7 +740,23 @@ impl Supervisor {
                 .try_auto_vulkan(engine, model, &config, &hw, &cpu_plan)
                 .await
             {
-                return Ok(());
+                if projector.is_none() {
+                    return Ok(());
+                }
+                let profile = self.state.lock().unwrap().profile.clone();
+                let compact = engine.compact_context;
+                let mut config = config.clone();
+                config["context"] = profile["context"].clone();
+                self.stop(engine).await;
+                engine.projector.clone_from(&projector);
+                if self
+                    .launch_text(engine, model, &config, &profile, None)
+                    .await
+                    .is_ok()
+                {
+                    engine.compact_context = compact;
+                    return Ok(());
+                }
             }
             // If Vulkan qualification ran and found Vulkan slower or failed, do not
             // force uncalibrated Vulkan; fall back to a proper CPU plan.
@@ -778,6 +804,7 @@ impl Supervisor {
                 if need_embeddings {
                     profile["embeddings"] = json!(true);
                 }
+                engine.projector.clone_from(&projector);
                 match self
                     .launch_text(engine, model, &config, &profile, None)
                     .await
@@ -824,6 +851,12 @@ impl Supervisor {
         )
         .map_err(bad)?;
         engine.snapshot = prefix::Snapshot::configure(config, model, &mut args, self.uid);
+        if let Some(projector) = &engine.projector {
+            // A prepared prompt fits both kinds of worker, so these stay out of its key.
+            // A repacked copy of the weights would not fit the default limit beside the projector.
+            args.extend(["--mmproj".into(), projector.to_string_lossy().into_owned()]);
+            args.extend(["--no-warmup", "--no-repack"].map(String::from));
+        }
         let mut env = [
             "PATH",
             "LANG",
@@ -1265,6 +1298,11 @@ impl Supervisor {
         let mut allow_retry = true;
         let mut openvino_input_rejected = false;
         loop {
+            // The engine reads a picture to its end, even for a caller that has left.
+            let mut reading = Abort {
+                supervisor: self,
+                armed: has_image,
+            };
             let relay = async {
                 let mut native = UnixStream::connect(self.engine_socket())
                     .await
@@ -1319,6 +1357,7 @@ impl Supervisor {
                         return Err(unavailable("runtime response exceeds limit"));
                     }
                     *started = true;
+                    reading.armed = false;
                     writer.write_all(data).await.map_err(|_| Failure::Closed)?;
                 }
                 if total == 0 {
@@ -1328,6 +1367,7 @@ impl Supervisor {
                 Ok(status == OK)
             }
             .await;
+            reading.armed = false;
             match relay {
                 Ok(accepted) => {
                     if accepted && path != "/tokenize" {
@@ -2178,6 +2218,10 @@ impl Supervisor {
                             } else {
                                 entry["supports_reasoning"] = json!(false);
                             }
+                            if policy::projector(&config, id).is_some() {
+                                entry["vision"] = json!(true);
+                                entry["image_side"] = json!(image_side(&effective_backend, context));
+                            }
                             entry["supports_embeddings"] =
                                 json!(policy::supports_embeddings(&config, id));
                         }
@@ -2404,6 +2448,23 @@ fn live_profile_matches_winner(
         }
     }
     true
+}
+
+/// The longer side a picture is best reduced to. Shared-memory GPUs read larger ones too slowly,
+/// and a smaller context has no room for them.
+fn image_side(backend: &str, context: u64) -> u32 {
+    let own_memory = || {
+        let machine = crate::scheduler::memory_policy::Machine::detect();
+        machine
+            .gpus
+            .iter()
+            .any(|gpu| !gpu.unified && gpu.vram_total_mib >= 4096)
+    };
+    if backend != "cpu" && context >= 8192 && own_memory() {
+        1536
+    } else {
+        1024
+    }
 }
 
 fn large_worker_cap(

@@ -126,6 +126,14 @@ pub(crate) fn model_capabilities(
     caps
 }
 
+/// The verified projector of `model`. Without one the model reads text only.
+pub fn projector(config: &Value, model: &str) -> Option<std::path::PathBuf> {
+    let (offer, path) = crate::models::projector(&config["models"][model])?;
+    digest_matches(&path, &offer.sha256)
+        .unwrap_or(false)
+        .then_some(path)
+}
+
 /// Whether `model` can serve `/v1/embeddings` via `llama-server --embeddings`.
 pub fn supports_embeddings(config: &Value, model: &str) -> bool {
     if kind(config, model) != "llm" {

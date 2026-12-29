@@ -1379,6 +1379,9 @@ impl Supervisor {
                 }
                 profile["context"] = cfg["context"].clone();
             }
+            if matches!(task, ChatTask::Image) {
+                engine.projector = policy::projector(config, model);
+            }
             if self
                 .launch_text(engine, model, &cfg, &profile, Some(&leaf.0))
                 .await
@@ -1434,7 +1437,7 @@ impl Supervisor {
             // If GGUF has an mmproj, failing every candidate is transient: abort & retry.
             // If GGUF has no mmproj and no OpenVINO unit worked, record unsupported tied to
             // this input fingerprint so it retries automatically if models/drivers change.
-            if config["models"][model]["mmproj"].is_string() {
+            if policy::projector(config, model).is_some() {
                 return None;
             }
             return Some(Receipt {

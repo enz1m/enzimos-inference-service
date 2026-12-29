@@ -77,6 +77,9 @@ connection. `enzimos-inference-models refresh-catalog` runs the same check.
 The client verifies the signature against the installed archive key and
 records the last verified sequence and catalog together. `fetch ID` verifies
 the exact byte count, SHA-256 and model format before registering the model.
+LFM3-VL also gets its picture file, stored beside the model by its digest. An
+installed model without it fetches it after a catalog refresh and answers text
+until then.
 Installed models remain available when an offer disappears from the catalog.
 
 `--default` on a speech model, or `default ID`, records `default_speech_model`;
