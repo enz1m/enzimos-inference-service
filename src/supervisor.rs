@@ -324,6 +324,29 @@ fn build_preferences_validator(checked: Value) -> preferences::Validate {
     })
 }
 
+// Server pools are managed by the system service. Neither the dashboard nor
+// inference can create a store or publish an arbitrary model on a pool.
+fn pool_model(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(store) = path.parent() else {
+        return false;
+    };
+    let Some(private) = store.parent() else {
+        return false;
+    };
+    let Some(pool) = private.parent() else {
+        return false;
+    };
+    std::env::var_os("ENZIMOS_SERVER_MODEL_POOLS").is_some()
+        && pool.parent() == Some(Path::new("/srv/pools"))
+        && private.file_name().is_some_and(|s| s == ".enzimos-models")
+        && path.extension().is_some_and(|s| s == "gguf")
+        && [pool, private, store, path].iter().all(|p| {
+            p.symlink_metadata()
+                .is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+        })
+}
+
 impl Supervisor {
     #[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
     pub fn new(
@@ -577,6 +600,12 @@ impl Supervisor {
         has_image: bool,
         need_embeddings: bool,
     ) -> Result<(), Failure> {
+        if self.state.lock().unwrap().config["models"][model]["path"]
+            .as_str()
+            .is_some_and(|p| policy::pool_blocked(Path::new(p)))
+        {
+            return Err(unavailable("Model pool unavailable"));
+        }
         let alive = engine
             .child
             .as_mut()
@@ -1203,6 +1232,12 @@ impl Supervisor {
         };
         let config = self.state.lock().unwrap().config.clone();
         let model = check_request(path, &mut body, &config).map_err(bad)?;
+        if config["models"][&model]["path"]
+            .as_str()
+            .is_some_and(|p| policy::pool_blocked(Path::new(p)))
+        {
+            return Err(unavailable("Model pool unavailable"));
+        }
         let need_embeddings = path == "/v1/embeddings";
         let parallel = policy::max_concurrent(&config) > 1;
         if parallel {
@@ -1990,6 +2025,7 @@ impl Supervisor {
         {
             return Err(bad("invalid GPU device"));
         }
+        let mut skipped_default = false;
         if let Some(models) = req.models {
             let store = self
                 .effective_models_dir()
@@ -1997,13 +2033,17 @@ impl Supervisor {
             let mut registry = prev["models"].as_object().cloned().unwrap_or_default();
             registry.retain(|_, entry| entry["kind"] == "speech");
             for (id, model) in models {
+                if policy::pool_blocked(&model.path) {
+                    skipped_default |= req.default_model.as_ref() == Some(&id);
+                    continue;
+                }
                 if registry.contains_key(&id) || model.kind.as_deref().is_some_and(|k| k != "llm") {
                     return Err(bad("only text models can be managed"));
                 }
                 let root = store
                     .as_deref()
                     .ok_or_else(|| bad("model store unavailable"))?;
-                if model.path.parent() != Some(root)
+                if (model.path.parent() != Some(root) && !pool_model(&model.path))
                     || model.path.canonicalize().ok().as_ref() != Some(&model.path)
                     || !model.path.is_file()
                 {
@@ -2018,7 +2058,15 @@ impl Supervisor {
                 .as_str()
                 .is_some_and(|id| config_val["models"].get(id).is_none())
         {
-            config_val["default_model"] = json!(req.default_model);
+            config_val["default_model"] = if skipped_default {
+                json!(
+                    config_val["models"]
+                        .as_object()
+                        .and_then(|m| m.keys().find(|k| policy::kind(&config_val, k) == "llm"))
+                )
+            } else {
+                json!(req.default_model)
+            };
         }
         if let Some(v) = req.memory_mib {
             config_val["memory_mib"] = json!(v);
@@ -2185,7 +2233,7 @@ impl Supervisor {
                             s.backend.clone(),
                         )
                     };
-                    let data = config["models"].as_object().into_iter().flatten().map(|(id, m)| {
+                    let data = config["models"].as_object().into_iter().flatten().filter(|(_,m)| !m["path"].as_str().is_some_and(|p|policy::pool_blocked(Path::new(p)))).map(|(id, m)| {
                         let mut entry = json!({"id": id, "object": "model", "kind": m.get("kind").cloned().unwrap_or_else(|| json!("llm"))});
                         if entry["kind"] == "llm" {
                             let effective_backend = if loaded.as_deref() == Some(id.as_str()) {
@@ -2259,7 +2307,11 @@ impl Supervisor {
                         }
                         entry
                     }).collect::<Vec<_>>();
-                    Ok(Some((200, json!({"object": "list", "data": data}))))
+                    let mut response = json!({"object": "list", "data": data});
+                    if std::env::var_os("ENZIMOS_SERVER_MODEL_POOLS").is_some() {
+                        response["pool_models"] = json!(true);
+                    }
+                    Ok(Some((200, response)))
                 }
                 _ => Err(bad("unsupported request")),
             };

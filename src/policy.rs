@@ -582,6 +582,25 @@ pub fn validate(config: &Value, verify: bool) -> Result<(), String> {
     Ok(())
 }
 
+// The Smart mount alias is itself a digest of pool and area. Classic
+// pools carry their filesystem identity in the parent directory.
+pub(crate) fn pool_blocked(path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix("/srv/pools") else {
+        return false;
+    };
+    let mut parts = relative.iter();
+    let (Some(pool), Some(private), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if private != ".enzimos-models" {
+        return false;
+    }
+    let fence = Path::new("/run/enzimos-server-ai-fence");
+    std::env::var_os("ENZIMOS_SERVER_MODEL_POOLS").is_none()
+        || fence.join(id).exists()
+        || fence.join(pool).exists()
+}
+
 fn validate_model(name: &str, item: &Value, verify: bool) -> Result<(), String> {
     if !alias(name) {
         return Err("invalid model alias".into());
@@ -602,6 +621,9 @@ fn validate_model(name: &str, item: &Value, verify: bool) -> Result<(), String> 
         return Err("unsupported speech model architecture".into());
     }
     let path = Path::new(item["path"].as_str().unwrap_or_default());
+    if pool_blocked(path) {
+        return Err("model pool unavailable".into());
+    }
     let regular = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
     if !path.is_absolute() || !regular {
         return Err("invalid model path".into());
