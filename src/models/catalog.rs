@@ -560,10 +560,19 @@ const VARIANTS: [Variant; 5] = [
     },
 ];
 
+// A language-only adapter leaves the vision tower and projector unchanged.
+// Pin each validated text artifact separately, even when it shares the model id.
+const LFM3_VL_TEXT_MODELS: &[&str] = &[
+    "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb",
+    // The local round-four fixture is never offered for download.
+    #[cfg(feature = "catalog-fixture")]
+    "f9b4e1171645148cabb2a256c39c4da2596feab006784b6b62be75b6e56ca13b",
+];
+
 /// The projector a text model needs to read pictures, pinned to the exact model file.
 #[must_use]
 pub fn projector(model_sha: &str) -> Option<Offer> {
-    (model_sha == "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb").then(|| Offer {
+    LFM3_VL_TEXT_MODELS.contains(&model_sha).then(|| Offer {
         id: "lfm3-vl-2b-projector".into(),
         title: "LFM3-VL-2B pictures".into(),
         description: "Lets LFM3-VL-2B read pictures".into(),
@@ -712,4 +721,16 @@ pub fn include_optional(offers: &mut Vec<Offer>, config: &Value) {
             },
         });
     }
+}
+
+#[test]
+fn projector_requires_an_exact_catalogued_digest() {
+    let stock = projector(LFM3_VL_TEXT_MODELS[0]).unwrap();
+    let fixture = projector("f9b4e1171645148cabb2a256c39c4da2596feab006784b6b62be75b6e56ca13b");
+    assert_eq!(fixture.is_some(), cfg!(feature = "catalog-fixture"));
+    if let Some(tuned) = fixture {
+        assert_eq!(tuned.sha256, stock.sha256);
+    }
+    assert!(projector("lfm3-vl-2b").is_none());
+    assert!(projector(&LFM3_VL_TEXT_MODELS[0][..63]).is_none());
 }
