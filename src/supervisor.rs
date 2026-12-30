@@ -94,6 +94,9 @@ pub struct Engine {
     child: Option<Child>,
     snapshot: Option<prefix::Snapshot>,
     cache_key: Option<CacheKey>,
+    /// Whether the worker keeps earlier prompts, and whose, newest last.
+    keeps: bool,
+    kept: Vec<CacheKey>,
     preloaded: bool,
     auto_vulkan_key: Option<String>,
     compact_context: Option<u64>,
@@ -109,6 +112,36 @@ pub struct Engine {
 struct CacheKey {
     session: Option<String>,
     prefix: Option<Value>,
+}
+
+const MOST_KEPT: usize = 32;
+
+impl Engine {
+    /// The earlier request that `key` can go on from: the same chat, or one with
+    /// the same system text and tools.
+    fn earlier(&mut self, key: &CacheKey) -> Option<CacheKey> {
+        let newest = self.cache_key.take();
+        let same = |old: &&CacheKey| old.session.is_some() && old.session == key.session;
+        let alike = |old: &&CacheKey| old.prefix.is_some() && old.prefix == key.prefix;
+        let kept = self.kept.iter();
+        kept.clone()
+            .rfind(same)
+            .or_else(|| kept.clone().rfind(alike))
+            .cloned()
+            .or(newest)
+    }
+
+    fn keep(&mut self, key: &CacheKey) {
+        if !self.keeps {
+            return;
+        }
+        self.kept
+            .retain(|old| old.session != key.session || old.prefix != key.prefix);
+        self.kept.push(key.clone());
+        if self.kept.len() > MOST_KEPT {
+            self.kept.remove(0);
+        }
+    }
 }
 
 const PREFIX_LIMIT: usize = 32 * 1024;
@@ -481,6 +514,8 @@ impl Supervisor {
         let child = engine.child.take();
         engine.snapshot = None;
         engine.cache_key = None;
+        engine.keeps = false;
+        engine.kept.clear();
         engine.preloaded = false;
         engine.auto_vulkan_key = None;
         engine.compact_context = None;
@@ -879,6 +914,9 @@ impl Supervisor {
             cpus.len(),
         )
         .map_err(bad)?;
+        engine.keeps = args
+            .windows(2)
+            .any(|pair| pair[0] == "--cache-ram" && pair[1] != "0");
         engine.snapshot = prefix::Snapshot::configure(config, model, &mut args, self.uid);
         if let Some(projector) = &engine.projector {
             // A prepared prompt fits both kinds of worker, so these stay out of its key.
@@ -1320,7 +1358,11 @@ impl Supervisor {
                         .filter(|_| public),
                 )
                 .await;
-            if let (Some(current), Some(previous)) = (&key, engine.cache_key.take()) {
+            let previous = match &key {
+                Some(key) => engine.earlier(key),
+                None => engine.cache_key.take(),
+            };
+            if let (Some(current), Some(previous)) = (&key, previous) {
                 // An idle seed has never seen a user turn. The worker compares
                 // tokens, so a catalog truncated for warmup can still help.
                 if previous.session == current.session
@@ -1418,6 +1460,9 @@ impl Supervisor {
             match relay {
                 Ok(accepted) => {
                     if accepted && path != "/tokenize" {
+                        if let Some(key) = &key {
+                            engine.keep(key);
+                        }
                         engine.cache_key = key;
                     }
                     return Ok(None);

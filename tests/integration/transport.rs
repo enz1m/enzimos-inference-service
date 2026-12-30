@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The supervisor over its real socket, with a fake native runtime.
+use enzimos_inference_service::policy::server_command;
 use enzimos_inference_service::supervisor::{Supervisor, bind};
 use serde_json::{Value, json};
 use std::{
@@ -121,6 +122,54 @@ async fn health_does_not_load_and_streaming_applies_model_policy() {
     )
     .await;
     assert!(dup.starts_with("HTTP/1.1 400"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_goes_on_with_a_chat_after_another_request_when_memory_allows() {
+    let turns = [
+        (Some("a"), "guidance"),
+        (Some("checks"), "short check"),
+        (Some("checks"), "other check"),
+        (None, "one request"),
+        (Some("a"), "guidance"),
+        (Some("checks"), "short check"),
+    ];
+    for (server, expected) in [
+        (true, [false, false, true, false, true, true]),
+        (false, [false, false, true, false, false, false]),
+    ] {
+        let run = start(|config, _| config["keep_prompts"] = json!(server)).await;
+        for (conversation, system) in turns {
+            let mut body = json!({"messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "hello"},
+            ]});
+            if let Some(id) = conversation {
+                body["conversation_id"] = json!(id);
+            }
+            send(&run.socket, post("/v1/chat/completions", &body)).await;
+        }
+        let requests = logged(run._dir.path());
+        let reused = requests.iter().map(|b| b["cache_prompt"] == true);
+        assert_eq!(reused.collect::<Vec<_>>(), expected);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    let model = std::fs::File::create(dir.path().join("model.gguf")).unwrap();
+    model.set_len(1050 << 20).unwrap();
+    for (server, limit, kept) in [
+        (true, 3072, "128"),
+        (true, 1942, "80"),
+        (true, 1900, "0"),
+        (false, 3072, "0"),
+    ] {
+        config["keep_prompts"] = json!(server);
+        config["memory_mib"] = json!(limit);
+        let args = server_command(&config, "m", "cpu", Path::new("/s"), None, 4).unwrap();
+        let at = args.iter().position(|arg| arg == "--cache-ram").unwrap();
+        assert_eq!(args[at + 1], kept, "{limit}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

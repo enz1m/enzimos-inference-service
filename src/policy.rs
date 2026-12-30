@@ -82,6 +82,51 @@ pub(crate) fn parallel_slots(config: &Value, context: u64) -> u64 {
     max_concurrent(config).min((context / MIN_SLOT_CONTEXT).max(1))
 }
 
+/// Most memory for prompts kept next to the one in use: a long chat and a few
+/// short prompts.
+const KEPT_PROMPTS_MIB: u64 = 128;
+/// Less than this would not hold one chat.
+const LEAST_KEPT_PROMPTS_MIB: u64 = 64;
+/// What a worker needs besides its weights and its cache, checkpoints included.
+const WORKER_MIB: u64 = 112;
+
+/// How much memory a server's worker may use to keep earlier prompts, so that a
+/// chat goes on where it was after another request. It is part of the worker's
+/// memory limit. Always zero on a desktop.
+fn kept_prompts_mib(
+    config: &Value,
+    model: &str,
+    context: u64,
+    cache: &str,
+    repack: bool,
+) -> u64 {
+    let server = config["keep_prompts"]
+        .as_bool()
+        .unwrap_or_else(|| std::env::var_os("ENZIMOS_SERVER_MODEL_POOLS").is_some());
+    if !server || max_concurrent(config) > 1 {
+        return 0;
+    }
+    let weights = config["models"][model]["path"]
+        .as_str()
+        .and_then(|path| fs::metadata(path).ok())
+        .map_or(0, |file| file.len() >> 20);
+    // Up to two thirds of the weights are held a second time.
+    let repacked = if repack { weights * 2 / 3 } else { 0 };
+    let full = model_limits(config, model).map_or(0, |limits| {
+        limits.kv_bytes_per_token.saturating_mul(context) >> 20
+    });
+    // q8_0 stores 32 values in 34 bytes instead of 64.
+    let cache = if cache == "q8_0" { full * 17 / 32 } else { full };
+    let room = (memory_mib(config) as u64)
+        .saturating_sub(weights + repacked + cache + WORKER_MIB)
+        .min(KEPT_PROMPTS_MIB);
+    if room < LEAST_KEPT_PROMPTS_MIB {
+        0
+    } else {
+        room
+    }
+}
+
 pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
     let backend = match config["backend"].as_str() {
         Some("cpu") => "cpu",
@@ -915,6 +960,8 @@ pub fn server_command(
     } else {
         128
     };
+    let repack = backend == "cpu" && options["repack"] != json!(false);
+    let kept = kept_prompts_mib(config, model, context, cache, repack);
     let s = |v: &str| v.to_owned();
     let mut args = vec![
         s(runtime["server"].as_str().unwrap_or_default()),
@@ -950,7 +997,7 @@ pub fn server_command(
         s("--flash-attn"),
         s("on"),
         s("--cache-ram"),
-        s("0"),
+        kept.to_string(),
         s("--no-webui"),
         s("--no-ui-mcp-proxy"),
         s("--jinja"),
