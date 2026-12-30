@@ -6,9 +6,8 @@ use std::sync::atomic::Ordering;
 
 const QUIET_FOR: Duration = Duration::from_secs(2);
 const WATCH: Duration = Duration::from_secs(1);
-/// Processor cores other programs may use when the work starts, and before it stops.
+const WAIT_FOR_IDLE: Duration = Duration::from_secs(45);
 const QUIET_CORES: f64 = 0.4;
-const BUSY_CORES: f64 = 1.0;
 const DEADLINE: Duration = Duration::from_secs(300);
 
 enum End {
@@ -34,17 +33,15 @@ fn on_mains(supplies: &Path) -> bool {
     !battery
 }
 
-/// Processor time in clock ticks: everything that ran, and what the worker used.
+/// Processor time in clock ticks before the worker starts.
 struct Ticks {
     all: u64,
     busy: u64,
-    worker: u64,
-    pid: Option<u32>,
     cores: usize,
 }
 
 impl Ticks {
-    fn read(pid: Option<u32>) -> Option<Self> {
+    fn read() -> Option<Self> {
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         // Guest time is already part of user time.
         let times: Vec<u64> = stat
@@ -65,18 +62,9 @@ impl Ticks {
         let all = times.iter().sum::<u64>();
         // Idle and waiting for a disk.
         let idle = times.get(3)? + times.get(4)?;
-        let worker = pid
-            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
-            .and_then(|stat| {
-                let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
-                Some(fields.next()?.parse::<u64>().ok()? + fields.next()?.parse::<u64>().ok()?)
-            })
-            .unwrap_or_default();
         Some(Self {
             all,
             busy: all - idle,
-            worker,
-            pid,
             cores,
         })
     }
@@ -84,12 +72,7 @@ impl Ticks {
     /// Cores used by other programs since `before`.
     fn other_cores(&self, before: &Self) -> f64 {
         let passed = self.all.saturating_sub(before.all).max(1) as f64;
-        let worker = if self.pid == before.pid {
-            self.worker.saturating_sub(before.worker)
-        } else {
-            self.worker
-        };
-        let other = self.busy.saturating_sub(before.busy).saturating_sub(worker);
+        let other = self.busy.saturating_sub(before.busy);
         other as f64 / passed * self.cores as f64
     }
 }
@@ -123,27 +106,29 @@ impl Supervisor {
 
     /// Resolves once the computer is needed for something else.
     async fn needed_elsewhere(&self) {
-        let ticks = || {
-            let pid = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pid;
-            Ticks::read(pid)
-        };
-        let mut before = ticks();
         loop {
             tokio::time::sleep(WATCH).await;
-            let now = ticks();
-            let busy = match (&before, &now) {
-                (Some(before), Some(now)) => now.other_cores(before) > BUSY_CORES,
-                _ => true,
-            };
-            if busy || !self.may_prepare() {
+            if !self.may_prepare() {
                 return;
+            }
+        }
+    }
+
+    async fn wait_for_idle(&self) -> bool {
+        let Some(mut before) = Ticks::read() else {
+            return false;
+        };
+        while self.may_prepare() && self.jobs() == 0 {
+            tokio::time::sleep(QUIET_FOR).await;
+            let Some(now) = Ticks::read() else {
+                return false;
+            };
+            if now.other_cores(&before) <= QUIET_CORES {
+                return self.may_prepare();
             }
             before = now;
         }
+        false
     }
 
     /// Lets an engine at work on a preparation go to the request that needs it.
@@ -162,15 +147,12 @@ impl Supervisor {
             return false;
         };
         let change = change.for_prefix(prefix);
-        let Some(before) = Ticks::read(None) else {
-            return false;
-        };
-        if !change.may_start() || !self.may_prepare() {
-            return false;
-        }
-        tokio::time::sleep(QUIET_FOR).await;
-        if !self.may_prepare()
-            || Ticks::read(None).is_none_or(|now| now.other_cores(&before) > QUIET_CORES)
+        // Wait before taking the engine or spending a try. Once started, the
+        // worker yields CPU time at nice 15 without losing its prefill.
+        if !change.may_start()
+            || !tokio::time::timeout(WAIT_FOR_IDLE, self.wait_for_idle())
+                .await
+                .unwrap_or(false)
         {
             return false;
         }

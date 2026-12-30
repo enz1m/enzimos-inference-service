@@ -246,8 +246,9 @@ directory while the service is stopped only costs another prefill.
 With `"background": true` the service prepares and saves the public prompt
 only on mains power, while other programs use less than 0.4 processor cores,
 no worker is resident and the model's memory limit plus 768 MiB is free. It
-stops the worker when done, and at once when other programs need more than one
-core, memory runs short or the computer goes to battery power. A chat or an
+waits up to 45 seconds for quiet before counting a try. Once running, the
+worker yields CPU time at nice 15. It stops when done, when memory runs short
+or when the computer goes to battery power. A chat or an
 ordinary warm-up takes over the running worker and saves the prompt when it is
 read. Each combination of model, runtime, settings and prompt gets up to three
 tries at least 30 minutes apart; `prepared` in the seed folder counts them.
