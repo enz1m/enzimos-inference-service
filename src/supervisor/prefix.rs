@@ -253,7 +253,11 @@ impl Engine {
             .as_ref()
             .filter(|_| public)
             .map(|snapshot| snapshot.for_prefix(prefix));
-        let ready = seed_slot(socket, prefix, snapshot).await;
+        let mut prefix = prefix.clone();
+        if self.two_places {
+            prefix["id_slot"] = json!(0);
+        }
+        let ready = seed_slot(socket, &prefix, snapshot).await;
         self.snapshot = None;
         ready
     }

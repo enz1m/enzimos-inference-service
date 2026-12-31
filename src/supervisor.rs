@@ -94,9 +94,9 @@ pub struct Engine {
     child: Option<Child>,
     snapshot: Option<prefix::Snapshot>,
     cache_key: Option<CacheKey>,
-    /// Whether the worker keeps earlier prompts, and whose, newest last.
-    keeps: bool,
-    kept: Vec<CacheKey>,
+    /// Whether the worker has a second place, for all but the chats, and what it holds.
+    two_places: bool,
+    second_key: Option<CacheKey>,
     preloaded: bool,
     auto_vulkan_key: Option<String>,
     compact_context: Option<u64>,
@@ -112,36 +112,6 @@ pub struct Engine {
 struct CacheKey {
     session: Option<String>,
     prefix: Option<Value>,
-}
-
-const MOST_KEPT: usize = 32;
-
-impl Engine {
-    /// The earlier request that `key` can go on from: the same chat, or one with
-    /// the same system text and tools.
-    fn earlier(&mut self, key: &CacheKey) -> Option<CacheKey> {
-        let newest = self.cache_key.take();
-        let same = |old: &&CacheKey| old.session.is_some() && old.session == key.session;
-        let alike = |old: &&CacheKey| old.prefix.is_some() && old.prefix == key.prefix;
-        let kept = self.kept.iter();
-        kept.clone()
-            .rfind(same)
-            .or_else(|| kept.clone().rfind(alike))
-            .cloned()
-            .or(newest)
-    }
-
-    fn keep(&mut self, key: &CacheKey) {
-        if !self.keeps {
-            return;
-        }
-        self.kept
-            .retain(|old| old.session != key.session || old.prefix != key.prefix);
-        self.kept.push(key.clone());
-        if self.kept.len() > MOST_KEPT {
-            self.kept.remove(0);
-        }
-    }
 }
 
 const PREFIX_LIMIT: usize = 32 * 1024;
@@ -514,8 +484,8 @@ impl Supervisor {
         let child = engine.child.take();
         engine.snapshot = None;
         engine.cache_key = None;
-        engine.keeps = false;
-        engine.kept.clear();
+        engine.two_places = false;
+        engine.second_key = None;
         engine.preloaded = false;
         engine.auto_vulkan_key = None;
         engine.compact_context = None;
@@ -914,9 +884,7 @@ impl Supervisor {
             cpus.len(),
         )
         .map_err(bad)?;
-        engine.keeps = args
-            .windows(2)
-            .any(|pair| pair[0] == "--cache-ram" && pair[1] != "0");
+        engine.two_places = args.iter().any(|arg| arg == "--kv-unified");
         engine.snapshot = prefix::Snapshot::configure(config, model, &mut args, self.uid);
         if let Some(projector) = &engine.projector {
             // A prepared prompt fits both kinds of worker, so these stay out of its key.
@@ -1348,6 +1316,7 @@ impl Supervisor {
             }),
         };
         let public = public == true || public.is_u64();
+        let second = engine.two_places && !public;
         let _boost = (path != "/tokenize").then(Boost::while_processing);
         if path != "/tokenize" {
             let mut reuse = engine
@@ -1358,9 +1327,10 @@ impl Supervisor {
                         .filter(|_| public),
                 )
                 .await;
-            let previous = match &key {
-                Some(key) => engine.earlier(key),
-                None => engine.cache_key.take(),
+            let previous = if second {
+                engine.second_key.take()
+            } else {
+                engine.cache_key.take()
             };
             if let (Some(current), Some(previous)) = (&key, previous) {
                 // An idle seed has never seen a user turn. The worker compares
@@ -1374,15 +1344,22 @@ impl Supervisor {
                 {
                     // Replace the old slot's private tail before comparing it to a different chat.
                     // Reading the whole prompt again would take far longer than this limit.
+                    let mut prefix = prefix.clone();
+                    if engine.two_places {
+                        prefix["id_slot"] = json!(u8::from(second));
+                    }
                     reuse = tokio::time::timeout(
                         Duration::from_secs(10),
-                        crate::calibrate::native_request(&self.engine_socket(), path, prefix),
+                        crate::calibrate::native_request(&self.engine_socket(), path, &prefix),
                     )
                     .await
                     .is_ok_and(|result| result.is_ok());
                 }
             }
             body["cache_prompt"] = json!(reuse);
+            if engine.two_places {
+                body["id_slot"] = json!(u8::from(second));
+            }
         }
         let mut allow_retry = true;
         let mut openvino_input_rejected = false;
@@ -1460,10 +1437,11 @@ impl Supervisor {
             match relay {
                 Ok(accepted) => {
                     if accepted && path != "/tokenize" {
-                        if let Some(key) = &key {
-                            engine.keep(key);
+                        if second {
+                            engine.second_key = key;
+                        } else {
+                            engine.cache_key = key;
                         }
-                        engine.cache_key = key;
                     }
                     return Ok(None);
                 }

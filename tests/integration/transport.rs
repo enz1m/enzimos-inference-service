@@ -125,7 +125,7 @@ async fn health_does_not_load_and_streaming_applies_model_policy() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_server_goes_on_with_a_chat_after_another_request_when_memory_allows() {
+async fn a_server_keeps_the_chat_ready_beside_short_requests_when_memory_allows() {
     let turns = [
         (Some("a"), "guidance"),
         (Some("checks"), "short check"),
@@ -135,7 +135,7 @@ async fn a_server_goes_on_with_a_chat_after_another_request_when_memory_allows()
         (Some("checks"), "short check"),
     ];
     for (server, expected) in [
-        (true, [false, false, true, false, true, true]),
+        (true, [false, false, true, false, true, false]),
         (false, [false, false, true, false, false, false]),
     ] {
         let run = start(|config, _| config["keep_prompts"] = json!(server)).await;
@@ -147,28 +147,36 @@ async fn a_server_goes_on_with_a_chat_after_another_request_when_memory_allows()
             if let Some(id) = conversation {
                 body["conversation_id"] = json!(id);
             }
+            if conversation == Some("a") {
+                body["public_prefix"] = json!(true);
+            }
             send(&run.socket, post("/v1/chat/completions", &body)).await;
         }
         let requests = logged(run._dir.path());
         let reused = requests.iter().map(|b| b["cache_prompt"] == true);
         assert_eq!(reused.collect::<Vec<_>>(), expected);
+        let places = requests.iter().map(|b| b["id_slot"].as_u64());
+        let expected = [0, 1, 1, 1, 0, 1].map(|place| server.then_some(place));
+        assert_eq!(places.collect::<Vec<_>>(), expected);
     }
 
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path());
     let model = std::fs::File::create(dir.path().join("model.gguf")).unwrap();
     model.set_len(1050 << 20).unwrap();
-    for (server, limit, kept) in [
-        (true, 3072, "128"),
-        (true, 1942, "80"),
-        (true, 1900, "0"),
-        (false, 3072, "0"),
+    config["context"] = json!(8192);
+    for (server, limit, places, context) in [
+        (true, 3072, "2", "10240"),
+        (true, 1900, "1", "8192"),
+        (false, 3072, "1", "8192"),
     ] {
         config["keep_prompts"] = json!(server);
         config["memory_mib"] = json!(limit);
         let args = server_command(&config, "m", "cpu", Path::new("/s"), None, 4).unwrap();
-        let at = args.iter().position(|arg| arg == "--cache-ram").unwrap();
-        assert_eq!(args[at + 1], kept, "{limit}");
+        for (name, expected) in [("--parallel", places), ("--ctx-size", context)] {
+            let at = args.iter().position(|arg| arg == name).unwrap();
+            assert_eq!(args[at + 1], expected, "{limit}");
+        }
     }
 }
 

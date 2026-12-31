@@ -82,29 +82,24 @@ pub(crate) fn parallel_slots(config: &Value, context: u64) -> u64 {
     max_concurrent(config).min((context / MIN_SLOT_CONTEXT).max(1))
 }
 
-/// Most memory for prompts kept next to the one in use: a long chat and a few
-/// short prompts.
-const KEPT_PROMPTS_MIB: u64 = 128;
-/// Less than this would not hold one chat.
-const LEAST_KEPT_PROMPTS_MIB: u64 = 64;
-/// What a worker needs besides its weights and its cache, checkpoints included.
+/// Checkpoints of one place with [`keeps_chat`]. A hybrid model needs one to go on
+/// with a chat, and a long chat would otherwise collect them without a useful end.
+const PLACE_CHECKPOINTS: u64 = 16;
+/// Tokens of the second place, on top of the chat's context. When the shared
+/// context is full, the worker drops the chat to make room.
+const SECOND_PLACE_CONTEXT: u64 = 2048;
+/// What a worker needs besides its weights, its cache and its checkpoints.
 const WORKER_MIB: u64 = 112;
 
-/// How much memory a server's worker may use to keep earlier prompts, so that a
-/// chat goes on where it was after another request. It is part of the worker's
-/// memory limit. Always zero on a desktop.
-fn kept_prompts_mib(
-    config: &Value,
-    model: &str,
-    context: u64,
-    cache: &str,
-    repack: bool,
-) -> u64 {
+/// Whether a server's worker gets a second place for short requests, so that the
+/// chat stays ready beside them. The memory limit has to hold both. Never on a
+/// desktop.
+fn keeps_chat(config: &Value, model: &str, context: u64, cache: &str, repack: bool) -> bool {
     let server = config["keep_prompts"]
         .as_bool()
         .unwrap_or_else(|| std::env::var_os("ENZIMOS_SERVER_MODEL_POOLS").is_some());
     if !server || max_concurrent(config) > 1 {
-        return 0;
+        return false;
     }
     let weights = config["models"][model]["path"]
         .as_str()
@@ -113,18 +108,17 @@ fn kept_prompts_mib(
     // Up to two thirds of the weights are held a second time.
     let repacked = if repack { weights * 2 / 3 } else { 0 };
     let full = model_limits(config, model).map_or(0, |limits| {
-        limits.kv_bytes_per_token.saturating_mul(context) >> 20
+        limits
+            .kv_bytes_per_token
+            .saturating_mul(context + SECOND_PLACE_CONTEXT)
+            >> 20
     });
     // q8_0 stores 32 values in 34 bytes instead of 64.
     let cache = if cache == "q8_0" { full * 17 / 32 } else { full };
-    let room = (memory_mib(config) as u64)
-        .saturating_sub(weights + repacked + cache + WORKER_MIB)
-        .min(KEPT_PROMPTS_MIB);
-    if room < LEAST_KEPT_PROMPTS_MIB {
-        0
-    } else {
-        room
-    }
+    // A checkpoint of a hybrid model grows with its weights. A full chat and a
+    // short prompt hold about three tenths of them.
+    let checkpoints = weights * 3 / 10;
+    weights + repacked + cache + WORKER_MIB + checkpoints <= memory_mib(config) as u64
 }
 
 pub(crate) fn context_for_model(config: &Value, model: &str) -> u64 {
@@ -948,7 +942,7 @@ pub fn server_command(
         return Err("unqualified KV cache type".into());
     }
     let context = context_for_model_on_backend(config, model, backend);
-    let slots = parallel_slots(config, context);
+    let mut slots = parallel_slots(config, context);
     // An embedded text must fit in one batch.
     let embeddings = options["embeddings"] == json!(true);
     let ubatch: u64 = if embeddings {
@@ -961,7 +955,12 @@ pub fn server_command(
         128
     };
     let repack = backend == "cpu" && options["repack"] != json!(false);
-    let kept = kept_prompts_mib(config, model, context, cache, repack);
+    let second = keeps_chat(config, model, context, cache, repack);
+    let mut total = context;
+    if second {
+        slots = 2;
+        total += SECOND_PLACE_CONTEXT;
+    }
     let s = |v: &str| v.to_owned();
     let mut args = vec![
         s(runtime["server"].as_str().unwrap_or_default()),
@@ -972,7 +971,7 @@ pub fn server_command(
         s("--host"),
         socket.to_string_lossy().into_owned(),
         s("--ctx-size"),
-        context.to_string(),
+        total.to_string(),
         s("--parallel"),
         slots.to_string(),
         s("--threads"),
@@ -997,7 +996,7 @@ pub fn server_command(
         s("--flash-attn"),
         s("on"),
         s("--cache-ram"),
-        kept.to_string(),
+        s("0"),
         s("--no-webui"),
         s("--no-ui-mcp-proxy"),
         s("--jinja"),
@@ -1024,6 +1023,10 @@ pub fn server_command(
                 .to_string()
         },
     ];
+    if second {
+        args.push(s("--kv-unified"));
+        args.extend([s("--ctx-checkpoints"), PLACE_CHECKPOINTS.to_string()]);
+    }
     if large_gpu && opt.is_some_and(|v| v.disable_ctx_checkpoints) {
         args.extend([s("--ctx-checkpoints"), s("0")]);
     }
