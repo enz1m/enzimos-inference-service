@@ -304,6 +304,10 @@ of an integrated one.
 header declares them, `max_context`, `kv_bytes_per_token` (16-bit cache) and
 `file_mib`, so a client can show what a longer context costs.
 
+## Community
+
+Questions, ideas or something to show? Join the [enzimOS forum](https://forum.enzim.dev).
+
 ## License
 
 MIT; see [LICENSE](LICENSE). External runtimes and models retain their own licenses.
