@@ -217,17 +217,35 @@ fn warn(message: &str) {
     }
 }
 
+fn recent(file: &std::fs::Metadata, interval: Duration) -> bool {
+    file.modified()
+        .and_then(|time| time.elapsed().map_err(std::io::Error::other))
+        .is_ok_and(|age| age < interval)
+}
+
+fn catalogs_recent(state: &std::path::Path) -> bool {
+    ["model-catalog.json", models::catalog_v2::install::CACHE]
+        .iter()
+        .all(|name| {
+            state
+                .join(name)
+                .metadata()
+                .is_ok_and(|metadata| recent(&metadata, Duration::from_secs(86_400)))
+        })
+}
+
+#[test]
+fn fetching_service_models_first_does_not_delay_the_chat_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    std::fs::write(state.join(models::catalog_v2::install::CACHE), []).unwrap();
+    assert!(!catalogs_recent(state));
+    std::fs::write(state.join("model-catalog.json"), []).unwrap();
+    assert!(catalogs_recent(state));
+}
+
 fn refresh_catalog_on_browse(state: &std::path::Path) -> std::io::Result<()> {
-    let v2 = state.join(models::catalog_v2::install::CACHE);
-    let recent = |file: &std::fs::Metadata, interval| {
-        file.modified()
-            .and_then(|time| time.elapsed().map_err(std::io::Error::other))
-            .is_ok_and(|age| age < interval)
-    };
-    if v2
-        .metadata()
-        .is_ok_and(|metadata| recent(&metadata, Duration::from_secs(86_400)))
-    {
+    if catalogs_recent(state) {
         return Ok(());
     }
 
@@ -524,11 +542,23 @@ fn main() -> ExitCode {
             .map(|alias| format!("added {alias}"))
         }
         Some("catalog") if args.len() == 1 => {
+            // Optional models supplement the signed catalogue. Alone they
+            // have neither a recommended chat model nor Voice Typing.
+            let offers = catalog.offers(&cache).or_else(|error| {
+                if fixture || !unmetered() {
+                    return Err(error);
+                }
+                catalog.refresh(&cache)?;
+                catalog.offers(&cache)
+            });
+            let mut offers = match offers {
+                Ok(offers) => offers,
+                Err(error) => return report(Err(error)),
+            };
             if !fixture && let Some(state) = cache.parent() {
                 let _ = refresh_catalog_on_browse(state);
             }
             let mut out = std::io::stdout();
-            let mut offers = catalog.offers(&cache).unwrap_or_default();
             if !fixture {
                 catalog::include_optional(&mut offers, &config);
             }

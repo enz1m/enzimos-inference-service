@@ -581,7 +581,15 @@ fn fingerprint(
 }
 
 pub(crate) fn companion_offer(id: &str) -> bool {
-    matches!(id, TEXT_BUNDLE | SPEECH_BUNDLE)
+    companion_base(id).is_some()
+}
+
+pub(crate) fn companion_base(id: &str) -> Option<&'static str> {
+    match id {
+        TEXT_BUNDLE => Some(TEXT_LEGACY),
+        SPEECH_BUNDLE => Some(LEGACY),
+        _ => None,
+    }
 }
 
 pub(crate) fn installed_companions() -> Vec<Installed> {

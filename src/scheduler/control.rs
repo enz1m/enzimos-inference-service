@@ -317,6 +317,11 @@ impl Scheduler {
                 .values()
                 .any(|m| m.id == offer.id || m.id.starts_with(&format!("{}.", offer.id)));
             let accelerator_bundle = offer.runtime.engine == "openvino";
+            let has_base =
+                crate::supervisor::openvino::companion_base(&offer.id).is_none_or(|id| {
+                    out.iter()
+                        .any(|row| row["id"] == id && row["installed"] == true)
+                });
             if installed
                 || (accelerator_bundle && out.iter().any(|row| row["id"] == offer.id))
                 || service.is_some_and(|s| !offer.capabilities.iter().any(|c| c == s))
@@ -325,7 +330,7 @@ impl Scheduler {
             }
             out.push(json!({
                 "id": offer.id, "title": offer.title, "services": offer.capabilities,
-                "installed": false, "downloadable": !accelerator_bundle || openvino, "source": "catalog",
+                "installed": false, "downloadable": !accelerator_bundle || (openvino && has_base), "source": "catalog",
                 "selected_for": [], "bytes": offer.bytes(),
                 "memory_mib": offer.memory.peak_mib, "license": offer.license,
                 "license_url": offer.license_url, "attribution": offer.attribution,
