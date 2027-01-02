@@ -187,6 +187,20 @@ impl Scheduler {
                     .find(|row| row["id"] == "chat")
                     .cloned()
                     .unwrap_or_else(|| json!({"runtimes": [], "languages": []}));
+                let runtime = inner
+                    .services
+                    .choices
+                    .runtime
+                    .get(id)
+                    .map_or("auto", String::as_str);
+                entry["runtime"] = json!(runtime);
+                if let Some(supervisor) = self.legacy() {
+                    let runtimes =
+                        supervisor.text_runtimes(entry["model"].as_str().unwrap_or_default());
+                    entry["runtimes"] = Value::Array(runtimes.iter().map(|name| json!({
+                        "id": name, "available": true, "qualified": name == "cpu", "selected": name == runtime
+                    })).collect());
+                }
                 entry["id"] = json!(id);
                 entry["title"] = json!(title(capability));
                 entry["state"] = json!(self.state_of(&inner, capability));
@@ -418,16 +432,17 @@ impl Scheduler {
     fn set_runtime(&self, args: &Map<String, Value>) -> Result<Value, Failure> {
         let service = arg_str(args, "service")?;
         let runtime = arg_str(args, "runtime")?;
-        if matches!(
-            Capability::from_id(service),
-            Some(Capability::Text | Capability::Chat)
-        ) {
-            return Err(unsupported(
-                "Writing Tools uses the Assistant's local runtime",
-            ));
-        }
         worker_service(service).ok_or_else(|| unsupported("service not managed here"))?;
         let allowed = matches!(runtime, "auto" | "cpu")
+            || (service == "text"
+                && self.legacy().is_some_and(|supervisor| {
+                    supervisor.app_text_model().is_some_and(|model| {
+                        supervisor
+                            .text_runtimes(&model)
+                            .iter()
+                            .any(|id| id == runtime)
+                    })
+                }))
             || (service == "transcription"
                 && self.legacy().is_some_and(|legacy| {
                     legacy
@@ -515,5 +530,39 @@ impl Scheduler {
         }
         self.emit(&["memory"]);
         Ok(self.memory_policy())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt as _, sync::Arc};
+
+    #[test]
+    fn writing_runtime_survives_restart_without_changing_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let open = || {
+            let scheduler = Scheduler::new(crate::scheduler::Config::installed(Some(
+                dir.path().to_owned(),
+            )));
+            scheduler
+                .set_external_services(Arc::new(|| vec![json!({"id":"chat", "runtime":"vulkan"})]));
+            scheduler
+        };
+        let args = json!({"service":"text","runtime":"cpu"});
+        open().set_runtime(args.as_object().unwrap()).unwrap();
+        let services = open().list_services();
+        let runtime = |id| {
+            services
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap()["runtime"]
+                .clone()
+        };
+        assert_eq!(runtime("text"), "cpu");
+        assert_eq!(runtime("chat"), "vulkan");
     }
 }

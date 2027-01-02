@@ -96,31 +96,86 @@ impl Supervisor {
             armed: true,
         };
         let loading = Instant::now();
-        self.start_on(&mut engine, model, runtime).await?;
+        let mut config = self.state.lock().unwrap().config.clone();
+        if let Some(id) = runtime {
+            config["backend"] = json!(id);
+        }
+        let native = config["backend"]
+            .as_str()
+            .and_then(super::openvino::text_unit)
+            .is_some();
+        let mut request = json!({"messages": [{"role":"user","content":PROMPT}], "model": model,
+            "max_tokens": 1, "temperature": 0, "stream": false, "chat_template_kwargs": {"enable_thinking": false}});
+        if native {
+            self.stop(&mut engine).await;
+            if !self
+                .try_openvino_text(
+                    &mut engine,
+                    &config,
+                    model,
+                    "/v1/chat/completions",
+                    request.as_object().unwrap(),
+                )
+                .await
+            {
+                return Err(unavailable(
+                    "The model could not start on the selected processing unit.",
+                ));
+            }
+        } else {
+            self.start_on(&mut engine, model, runtime).await?;
+        }
         let load = loading.elapsed();
         abort.armed = runtime.is_some();
         engine.cache_key = None;
         engine.preloaded = false;
-        let request = json!({"prompt": PROMPT, "n_predict": 48, "temperature": 0,
-            "cache_prompt": false, "stream": false});
         let socket = self.engine_socket();
         let started = Instant::now();
-        let (reply, memory) = measure_memory(
-            self,
-            crate::calibrate::native_request(&socket, "/completion", &request),
-        )
-        .await;
-        let reply = reply.map_err(|_| unavailable("The model could not finish the benchmark."))?;
-        let timings = &reply["timings"];
-        let (Some(first_ms), Some(rate)) = (
-            timings["prompt_ms"]
-                .as_f64()
-                .filter(|ms| ms.is_finite() && *ms >= 0.0),
-            timings["predicted_per_second"]
-                .as_f64()
-                .filter(|rate| *rate > 0.0),
-        ) else {
-            return Err(unavailable("The runtime did not report benchmark timings."));
+        let (first_ms, rate, memory) = if native {
+            let path = "/v1/chat/completions";
+            let failed = || unavailable("The model could not finish the benchmark.");
+            crate::calibrate::native_request(&socket, path, &request)
+                .await
+                .map_err(|_| failed())?;
+            let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+            request["max_tokens"] = json!(48);
+            let generation = Instant::now();
+            let (reply, memory) = measure_memory(
+                self,
+                crate::calibrate::native_request(&socket, path, &request),
+            )
+            .await;
+            let tokens = reply.map_err(|_| failed())?["usage"]["completion_tokens"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(failed)?;
+            (
+                first_ms,
+                tokens as f64 / generation.elapsed().as_secs_f64().max(0.001),
+                memory,
+            )
+        } else {
+            let request = json!({"prompt": PROMPT, "n_predict": 48, "temperature": 0,
+            "cache_prompt": false, "stream": false});
+            let (reply, memory) = measure_memory(
+                self,
+                crate::calibrate::native_request(&socket, "/completion", &request),
+            )
+            .await;
+            let reply =
+                reply.map_err(|_| unavailable("The model could not finish the benchmark."))?;
+            let timings = &reply["timings"];
+            let (Some(first_ms), Some(rate)) = (
+                timings["prompt_ms"]
+                    .as_f64()
+                    .filter(|ms| ms.is_finite() && *ms >= 0.0),
+                timings["predicted_per_second"]
+                    .as_f64()
+                    .filter(|rate| *rate > 0.0),
+            ) else {
+                return Err(unavailable("The runtime did not report benchmark timings."));
+            };
+            (first_ms, rate, memory)
         };
         if runtime.is_none() {
             return Ok(json!({

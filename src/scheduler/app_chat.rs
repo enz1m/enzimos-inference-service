@@ -36,10 +36,19 @@ impl Scheduler {
         let timeout = Duration::from_millis(u64::from(job.timeout_ms))
             .clamp(Duration::from_secs(1), Duration::from_secs(120));
         progress(out, id, Phase::Queued);
-        let chat =
-            supervisor.generate_app_text(self, job.capability, body, out, id, |path, body| {
-                crate::supervisor::app_chat::stream(path, body, output)
-            });
+        let runtime = self
+            .service_runtime("text")
+            .unwrap_or_else(|| "auto".into());
+        let choice = body.get("tools").is_none().then_some(runtime.as_str());
+        let chat = supervisor.generate_app_text(
+            self,
+            job.capability,
+            body,
+            out,
+            id,
+            choice,
+            |path, body| crate::supervisor::app_chat::stream(path, body, output),
+        );
         let ((), model) = tokio::select! {
             biased;
             () = until_cancelled(cancel) => return Err(Failure::new(ErrorName::Cancelled, "cancelled")),

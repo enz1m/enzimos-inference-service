@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const WORKER: &str = "/usr/lib/enzimos-inference/openvino/enzimos-openvino";
 const SPEECH_BUNDLE: &str = "whisper-base-fp16-openvino";
 const TEXT_BUNDLE: &str = "lfm3-vl-2b-openvino";
-const TEXT_LEGACY: &str = "lfm3-vl-2b";
+pub(super) const TEXT_LEGACY: &str = "lfm3-vl-2b";
 const COLD_COMPILE_TIMEOUT: Duration = Duration::from_secs(90);
 const WARM_LOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const LEGACY: &str = "whisper-base";
@@ -606,10 +606,14 @@ pub(crate) fn installed_companions() -> Vec<Installed> {
 }
 
 fn bundle(id: &str, profile: &str) -> Option<Installed> {
+    verified_bundle(id, |candidate| candidate == profile)
+}
+
+fn verified_bundle(id: &str, accepts: impl FnOnce(&str) -> bool) -> Option<Installed> {
     let store = Store::for_user().ok()?;
     let item = store.registry().ok()?.models.remove(id)?;
     if item.runtime.engine != "openvino"
-        || item.profile != profile
+        || !accepts(&item.profile)
         || !item.usable()
         || !item.path.is_absolute()
         || item.files.iter().any(|file| {
@@ -661,46 +665,21 @@ async fn discover_hardware(
     }
 }
 
-fn companion_text_id(model: &str) -> String {
-    if model == TEXT_LEGACY {
-        TEXT_BUNDLE.to_owned()
-    } else {
-        format!("{model}-openvino")
-    }
+const TEXT_RUNTIMES: [(&str, &str); 2] = [("openvino-gpu", "GPU"), ("openvino-npu", "NPU")];
+
+pub(super) fn text_unit(backend: &str) -> Option<&'static str> {
+    TEXT_RUNTIMES
+        .into_iter()
+        .find(|(id, _)| *id == backend)
+        .map(|(_, unit)| unit)
 }
 
 fn companion_text_bundle(model: &str) -> Option<Installed> {
-    let id = companion_text_id(model);
-    let store = Store::for_user().ok()?;
-    let item = store.registry().ok()?.models.remove(&id)?;
-    if item.runtime.engine != "openvino"
-        || !matches!(
-            item.profile.as_str(),
-            "openvino-vlm" | "openvino-llm" | "openvino-chat"
-        )
-        || !item.usable()
-        || !item.path.is_absolute()
-        || item.files.iter().any(|file| {
-            Path::new(&file.name)
-                .file_name()
-                .and_then(|name| name.to_str())
-                != Some(file.name.as_str())
-        })
-        || item.verify().is_err()
-    {
-        return None;
-    }
-    // GenAI opens companion files by name. Reject any unlisted file in the
-    // bundle directory so nothing can alter the graph, tokenizer, or config.
-    let mut count = 0;
-    for entry in std::fs::read_dir(&item.path).ok()? {
-        let name = entry.ok()?.file_name();
-        if !item.files.iter().any(|file| name == file.name.as_str()) {
-            return None;
-        }
-        count += 1;
-    }
-    (count == item.files.len()).then_some(item)
+    let id = format!("{model}-openvino");
+    verified_bundle(&id, |profile| {
+        (model == TEXT_LEGACY && profile == "openvino-lfm3-vl")
+            || matches!(profile, "openvino-vlm" | "openvino-llm" | "openvino-chat")
+    })
 }
 
 fn auto_chat_units(saved: Option<&[String]>, devices: &Devices) -> Vec<String> {
@@ -912,6 +891,29 @@ impl Supervisor {
                 json!({"unit": row.unit, "package": row.package, "state": state})
             })
             .collect()
+    }
+
+    /// Lists installed text runtimes compatible with the selected model.
+    pub(crate) fn text_runtimes(&self, model: &str) -> Vec<String> {
+        let config = self.state.lock().unwrap().config.clone();
+        let mut runtimes: Vec<_> = config["runtimes"]
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.keys().cloned())
+            .collect();
+        if let Some(devices) = self.openvino_devices(&config)
+            && let Some(item) = companion_text_bundle(model)
+            && u64::from(item.memory.peak_mib) + DRIVER_RESERVE_MIB
+                <= policy::memory_mib(&config) as u64
+        {
+            runtimes.extend(
+                TEXT_RUNTIMES
+                    .into_iter()
+                    .filter(|(_, unit)| devices.supports(unit))
+                    .map(|(id, _)| id.to_owned()),
+            );
+        }
+        runtimes
     }
 
     /// Available speech runtimes detected on this machine for the active default speech model,
@@ -1631,18 +1633,25 @@ impl Supervisor {
             return false;
         };
         let key = ChatTask::from_body(body).receipt(&key);
-        let units = match config["processing_unit"].as_str().unwrap_or("auto") {
-            "auto"
-                if config["backend"].as_str().unwrap_or("auto") == "auto"
-                    && config["gpu_device"].is_null() =>
-            {
-                let receipts = self.openvino_receipts.lock().unwrap();
-                auto_chat_units(receipts.get(&key), &devices)
+        let backend = config["backend"].as_str().unwrap_or("auto");
+        let units = if let Some(unit) = text_unit(backend) {
+            vec![unit.to_owned()]
+        } else if backend != "auto" {
+            return false;
+        } else {
+            match config["processing_unit"].as_str().unwrap_or("auto") {
+                "auto" if config["gpu_device"].is_null() => {
+                    let receipts = self.openvino_receipts.lock().unwrap();
+                    auto_chat_units(receipts.get(&key), &devices)
+                }
+                "auto" => Vec::new(),
+                unit => vec![unit.to_ascii_uppercase()],
             }
-            "auto" => Vec::new(),
-            unit => vec![unit.to_ascii_uppercase()],
         };
         for unit in units {
+            if unit == "NPU" && body.get("enzimos_skip_npu") == Some(&Value::Bool(true)) {
+                continue;
+            }
             if !devices.supports(&unit) {
                 continue;
             }
@@ -1657,12 +1666,15 @@ impl Supervisor {
                 return true;
             }
             self.stop(engine).await;
-            if self
-                .launch_openvino_text(engine, &scheduler, config, &item, model, &unit)
-                .await
-            {
-                engine.openvino_key = Some(key.clone());
-                return true;
+            let attempts = if config["backend"] == backend { 2 } else { 1 };
+            for _ in 0..attempts {
+                if self
+                    .launch_openvino_text(engine, &scheduler, config, &item, model, &unit)
+                    .await
+                {
+                    engine.openvino_key = Some(key.clone());
+                    return true;
+                }
             }
             self.remove_openvino_unit(&key, &unit);
         }
@@ -1909,6 +1921,10 @@ fn compatible_chat(path: &str, body: &Map<String, Value>) -> bool {
                     | "temperature"
                     | "top_p"
                     | "top_k"
+                    | "seed"
+                    | "stop_token_ids"
+                    | "repetition_penalty"
+                    | "enzimos_skip_npu"
                     | "cache_prompt"
                     | "chat_template_kwargs"
             )

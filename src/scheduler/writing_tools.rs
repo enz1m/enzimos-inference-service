@@ -80,6 +80,8 @@ fn prompt(job: &Job) -> Result<Value, Failure> {
         )
     };
     Ok(json!({
+        "enzimos_selection_chars": text.chars().count(),
+        "enzimos_friendly": kind == Some("friendlier"),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},

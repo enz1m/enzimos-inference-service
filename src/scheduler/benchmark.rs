@@ -54,7 +54,7 @@ impl Scheduler {
                 return Err(Failure::new(ErrorName::Disabled, "service is disabled"));
             }
             let speech = matches!(service, "transcription" | "dictation");
-            let (model, non_speech_runtime_ok) = {
+            let model = {
                 let state = lock(&supervisor.state);
                 let default = if speech {
                     "default_speech_model"
@@ -69,9 +69,7 @@ impl Scheduler {
                 if !valid {
                     return Err(unavailable());
                 }
-                let non_speech_runtime_ok =
-                    runtime == "auto" || state.config["runtimes"].get(runtime).is_some();
-                (model.to_owned(), non_speech_runtime_ok)
+                model.to_owned()
             };
             let runtime_ok = if speech {
                 matches!(runtime, "cpu" | "auto")
@@ -79,8 +77,17 @@ impl Scheduler {
                         .speech_runtimes_for_model(&model)
                         .iter()
                         .any(|(id, _)| *id == runtime)
+            } else if service == "chat" {
+                runtime == "auto"
+                    || lock(&supervisor.state).config["runtimes"]
+                        .get(runtime)
+                        .is_some()
             } else {
-                non_speech_runtime_ok
+                runtime == "auto"
+                    || supervisor
+                        .text_runtimes(&model)
+                        .iter()
+                        .any(|id| id == runtime)
             };
             if !runtime_ok {
                 return Err(unsupported());

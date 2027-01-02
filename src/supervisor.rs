@@ -545,7 +545,7 @@ impl Supervisor {
         line[..n].windows(5).any(|w| w == b" 200 ")
     }
 
-    /// Load `model`, falling back from a GPU backend to CPU if it cannot start.
+    /// Load `model`. Automatic selection may retry on the CPU.
     pub async fn start(&self, engine: &mut Engine, model: &str) -> Result<(), Failure> {
         self.start_for_request(engine, model, false).await
     }
@@ -678,6 +678,8 @@ impl Supervisor {
             let memory_constrained = s.worker_memory_mib() < policy::memory_mib(&config);
             if let Some(budget) = s.app_text_memory_mib {
                 config["memory_mib"] = json!(budget);
+                config["backend"] = json!("auto");
+                config["gpu_device"] = Value::Null;
             }
             (config, s.hw.clone(), memory_constrained)
         };
@@ -692,6 +694,7 @@ impl Supervisor {
         {
             return Err(unavailable("model file changed since it was verified"));
         }
+        let automatic = config["backend"].as_str().is_none_or(|id| id == "auto");
         let variant = policy::optional_profile(&config, model);
         let file_mib = std::fs::metadata(entry["path"].as_str().unwrap_or_default())
             .ok()
@@ -800,7 +803,7 @@ impl Supervisor {
         }
         let selected = plan["backend"].as_str().unwrap_or("cpu").to_owned();
         let mut candidates = vec![selected.clone()];
-        if selected != "cpu" && runtime.is_none() {
+        if selected != "cpu" && runtime.is_none() && automatic {
             candidates.push("cpu".into());
         }
         let mut load_error = None;
@@ -2389,6 +2392,11 @@ impl Supervisor {
                 "/v1/audio/transcriptions" => self.transcribe(body, false).await,
                 "/v1/models/benchmark" => self.benchmark(body).await,
                 "/v1/models/warmup" => self.warmup(body).await,
+                "/v1/chat/completions"
+                    if body.get("enzimos_writing") == Some(&Value::Bool(true)) =>
+                {
+                    self.writing_completion(body).await
+                }
                 _ => self.proxy(path, body, writer, started).await,
             }
         };
@@ -2591,6 +2599,9 @@ fn resolve_launch_plan(
     let auto_no_device = config["backend"].as_str().unwrap_or("auto") == "auto"
         && matches!(config["processing_unit"].as_str(), None | Some("auto"))
         && config["gpu_device"].is_null();
+    if config["backend"].as_str().is_some_and(|id| id != "auto") {
+        config["processing_unit"] = json!("auto");
+    }
     let mut saved_profile: Option<Value> = None;
     if let Some(runtime) = runtime {
         config["backend"] = json!(runtime);
